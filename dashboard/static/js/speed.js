@@ -172,7 +172,12 @@ export function deriveEvalStatus(data) {
     : Math.max(attrRate, Number(rates.parts_attr) || 0, compactRate, Number(rates.parts_compact) || 0);
   const pgWorkers = pg.active_workers || [];
   const pgActiveWorkers = pgWorkers.length
-    ? pgWorkers.filter((w) => (Number(w.claimed) || 0) > (Number(w.expired) || 0)).length
+    ? new Set(
+        pgWorkers
+          .filter((w) => (Number(w.claimed) || 0) > (Number(w.expired) || 0))
+          .map((w) => w.worker)
+          .filter(Boolean)
+      ).size
     : (Number(pg.active_worker_count ?? queue.active_workers ?? activeWriters) || 0);
   const freshLock = locks.some((l) => l.heartbeat_age_s == null || Number(l.heartbeat_age_s) <= 180);
   const gwFresh = (data.gateways?.items || []).some((g) => g.ok && g.active_ago_s != null && Number(g.active_ago_s) <= 90);
@@ -565,7 +570,8 @@ function renderPgSchedule(root, data) {
   setText(root, "spSchedTitle", "网关与实时调度");
   const summaryParts = [];
   if (items.length) summaryParts.push(`${g.healthy} / ${g.count} 健康${ctrl.paused ? " · 已暂停" : ""}`);
-  summaryParts.push(workers.length ? `${num(workers.length)} 活跃 worker · 持有 ${num(claimed)} 条` : "队列空闲");
+  const distinctWorkers = new Set(workers.map((w) => w.worker).filter(Boolean)).size || workers.length;
+  summaryParts.push(distinctWorkers ? `${num(distinctWorkers)} 活跃 worker · 持有 ${num(claimed)} 条` : "队列空闲");
   setText(root, "spGwSummary", summaryParts.join(" · "));
 
   setText(root, "spKpiLbl1", "网关 RPM");

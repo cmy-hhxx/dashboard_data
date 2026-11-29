@@ -451,3 +451,66 @@ test("reeval date board and decoupled pipeline idle classes stay consistent", as
   assert.equal(classes.has("is-cluster-idle"), false);
   ctl.destroy();
 });
+
+test("distinct active_workers deduplicates multi-model hosts across banner and summary", () => {
+  const workers = [
+    { worker: "va-0", model: "aime_fast", claimed: 32, expired: 0, age_s: 2 },
+    { worker: "va-1", model: "aime_fast", claimed: 32, expired: 0, age_s: 3 },
+    { worker: "va-2", model: "aime_fast", claimed: 33, expired: 0, age_s: 4 },
+    { worker: "va-2", model: "aime_expert", claimed: 1, expired: 0, age_s: 4 },
+  ];
+  const pgMultiModelPayload = {
+    ok: true,
+    mode: "pg",
+    input_traces: 1000,
+    remaining_traces: 98,
+    new_remaining_traces: 0,
+    reeval_remaining_traces: 98,
+    rates: { attr: 10, cluster: 10 },
+    pg_pipeline: {
+      eval_rate_5m: 10,
+      cluster_rate_5m: 10,
+      active_workers: workers,
+      active_worker_count: 3,
+    },
+    queue: { running: 98, reeval_pending: 98, failed: 0, skipped: 0 },
+    cluster: { traces: 800, pending: 20 },
+    gateways: { control: {}, items: [] },
+    models: [],
+  };
+  const st = deriveEvalStatus(pgMultiModelPayload);
+  assert.equal(st.label, "重评中");
+  assert.equal(st.detail, "3 实例");
+
+  const byId = new Map();
+  const makeNode = (id) => {
+    const el = {
+      id, className: "", textContent: "", _html: "", hidden: false, disabled: false,
+      style: { setProperty() {} }, dataset: {}, attributes: {},
+      classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+      set innerHTML(v) { this._html = String(v); },
+      get innerHTML() { return this._html; },
+      setAttribute(k, v) { this.attributes[k] = String(v); },
+      getAttribute(k) { return this.attributes[k]; },
+      appendChild() {}, replaceChildren() {}, addEventListener() {},
+      querySelectorAll() { return []; }, querySelector() { return null; },
+      getBoundingClientRect() { return { width: 960, height: 256, left: 0, top: 0, right: 960, bottom: 256 }; },
+    };
+    byId.set(id, el);
+    return el;
+  };
+  for (const id of new Set(speedJs.match(/id="(sp[A-Za-z0-9]+)"/g).map((x) => x.slice(4, -1)))) makeNode(id);
+  globalThis.document = {
+    documentElement: { dataset: { view: "speed" }, classList: { add() {}, remove() {}, contains() { return false; } } },
+    hidden: true,
+    createElementNS: (_ns, tag) => makeNode(`ns-${tag}-${Math.random()}`),
+    querySelectorAll: () => [],
+  };
+  const root = {
+    querySelector(sel) { return sel.startsWith("#") ? byId.get(sel.slice(1)) || null : null; },
+    querySelectorAll() { return []; },
+  };
+  applyData(root, pgMultiModelPayload);
+  assert.equal(byId.get("spEvalStateText").textContent, "重评中 · 3 实例");
+  assert.equal(byId.get("spGwSummary").textContent, "3 活跃 worker · 持有 98 条");
+});

@@ -510,6 +510,9 @@ def main() -> int:
 def _resolve_dc_url(explicit: str | None) -> str:
     if explicit:
         return explicit.rstrip("/")
+    env_url = os.environ.get("DATA_CORE_URL", "").strip()
+    if env_url:
+        return env_url.rstrip("/")
     ep = Path(os.environ.get("AIME_DATA_ROOT", "/mnt/aime_eval_ssd/1_aime")) / ".runtime" / "pg_endpoint.json"
     if ep.is_file():
         try:
@@ -520,7 +523,7 @@ def _resolve_dc_url(explicit: str | None) -> str:
                 return f"http://{h}:{port}"
         except Exception:  # noqa: BLE001
             pass
-    return os.environ.get("DATA_CORE_URL", "http://127.0.0.1:5003").rstrip("/")
+    return "http://127.0.0.1:5003"
 
 
 def _dc_http(url: str, payload: dict | None = None, *, token: str = "") -> dict:
@@ -548,24 +551,38 @@ def run_pg_mode(args) -> int:
     hex_skipped = 0
 
     if not direct_pg:
-        qs_parts = [f"skip_hex32={'1' if args.skip_hex else '0'}"]
-        if args.since:
-            qs_parts.append(f"biz_day_from={args.since}")
-        elif args.days:
-            qs_parts.append(f"biz_day_from={(date.today() - timedelta(days=int(args.days))).isoformat()}")
         if args.dates:
-            qs_parts.append(f"dates={args.dates}")
-        lim = int(args.limit) if args.limit else 5000
-        qs_parts.append(f"limit={max(1, min(lim, 5000))}")
-        pending_res = _dc_http(f"{dc_url}/api/v1/data-core/categories/pending?{'&'.join(qs_parts)}", token=token)
-        for r in pending_res.get("items") or []:
-            todo.append({
-                "input_id": int(r["input_id"]),
-                "model": r["model"],
-                "trace_id": str(r["trace_id"]),
-                "day": str(r["biz_day"]),
-                "turn": int(r.get("turn_index") or 0),
-            })
+            day_list = sorted({d.strip() for d in args.dates.split(",") if d.strip()}, reverse=True)
+        else:
+            d_end = date.today()
+            if args.since:
+                d_start = date.fromisoformat(args.since)
+            elif args.days:
+                d_start = d_end - timedelta(days=int(args.days))
+            else:
+                d_start = date(2026, 8, 1)
+            day_list = []
+            cur_d = d_end
+            while cur_d >= d_start:
+                day_list.append(cur_d.isoformat())
+                cur_d -= timedelta(days=1)
+
+        total_cap = int(args.limit) if args.limit and int(args.limit) > 0 else None
+        for d_iso in day_list:
+            if total_cap is not None and len(todo) >= total_cap:
+                break
+            rem = (total_cap - len(todo)) if total_cap is not None else 5000
+            day_lim = max(1, min(rem, 5000))
+            qs = f"skip_hex32={'1' if args.skip_hex else '0'}&dates={d_iso}&limit={day_lim}"
+            pending_res = _dc_http(f"{dc_url}/api/v1/data-core/categories/pending?{qs}", token=token)
+            for r in pending_res.get("items") or []:
+                todo.append({
+                    "input_id": int(r["input_id"]),
+                    "model": r["model"],
+                    "trace_id": str(r["trace_id"]),
+                    "day": str(r["biz_day"]),
+                    "turn": int(r.get("turn_index") or 0),
+                })
     else:
         for p in (os.environ.get("PG_DATA_CORE_PATH") or "", "/opt/pg_data_core", str(Path(__file__).resolve().parent.parent)):
             if p and os.path.isdir(p) and p not in sys.path:
