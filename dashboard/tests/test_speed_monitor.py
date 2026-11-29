@@ -684,6 +684,7 @@ class SpeedMonitorTests(unittest.TestCase):
 
         day_sql = next(s for s in seen_sql if "GROUP BY i.model, i.biz_day" in s)
         self.assertIn("i.eval_status = 'evaluated' AND o.output_id IS NOT NULL", day_sql)
+        self.assertIn("'retrying'", day_sql)
         self.assertIn("pending_reeval_cnt", day_sql)
         uncl_sql = next(s for s in seen_sql if "WHERE p.cluster_code IS NULL" in s)
         self.assertIn("i.eval_status = 'evaluated'", uncl_sql)

@@ -18,11 +18,77 @@ from zoneinfo import ZoneInfo
 
 NY_TZ = ZoneInfo("America/New_York")
 NUMERIC_RE = re.compile(r"^\d+$")
+MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+HEX32_RE = re.compile(r"^[0-9a-f]{32}$")
 SPACES_RE = re.compile(r"[\s\u3000]+")
 PUNCT_RE = re.compile(r"[，。！？；：、·…—\-－（）()\[\]【】《》\"'“”‘’,.!?;:]+")
 SEVERITY_ORDER = ("P0", "P1", "P2", "P3", "P4")
 SEVERITY_RANK = {"P0": 0, "P1": 1, "P2": 2, "P3": 3, "P4": 4, "GOLD": 5}
 MODEL_SUFFIX = {"aime_expert": "expert", "aime_fast": "fast"}
+
+
+def validate_model_name(model: str | None) -> str:
+    """Validate model identifier against safe filesystem/SQL pattern."""
+    m = (model or "").strip()
+    if not m or not MODEL_NAME_RE.match(m):
+        raise ValueError(f"Invalid model={model!r}; expected ^[A-Za-z0-9_.-]+$")
+    return m
+
+
+def is_hex32_trace_id(value: str | None) -> bool:
+    """Return True for legacy 32-char hex trace IDs (contains a-f, not all-digit)."""
+    s = (value or "").strip()
+    return bool(HEX32_RE.match(s)) and not s.isdigit()
+
+
+def validate_daily_input_record(
+    record: Any,
+    *,
+    max_message_bytes: int = 2 * 1024 * 1024,
+    require_messages: bool = False,
+) -> tuple[bool, str | None]:
+    """Lightweight pre-ingest structural & message-size gate for daily input records."""
+    if not isinstance(record, dict):
+        return False, "record must be a JSON object"
+    meta = record.get("meta") if isinstance(record.get("meta"), dict) else {}
+    traces = record.get("traces") if isinstance(record.get("traces"), list) else []
+    t0 = traces[0] if traces and isinstance(traces[0], dict) else {}
+    t0_meta = t0.get("meta") if isinstance(t0.get("meta"), dict) else {}
+
+    tid = (
+        clean_str(record.get("trace_id"))
+        or clean_str(meta.get("trace_id"))
+        or clean_str(t0_meta.get("trace_id"))
+        or clean_str(t0.get("trace_id"))
+        or clean_str(meta.get("lf_trace_id"))
+    )
+    if not tid:
+        return False, "missing_trace_id"
+
+    msg_total = 0
+    containers: list[Any] = []
+    if isinstance(record.get("messages"), list):
+        containers.append(record["messages"])
+    if isinstance(record.get("message_pool"), list):
+        containers.append(record["message_pool"])
+    for tr in traces:
+        if isinstance(tr, dict):
+            if isinstance(tr.get("messages"), list):
+                containers.append(tr["messages"])
+            if isinstance(tr.get("message_pool"), list):
+                containers.append(tr["message_pool"])
+
+    for lst in containers:
+        for msg in lst:
+            msg_total += 1
+            if max_message_bytes > 0 and isinstance(msg, (dict, list, str)):
+                encoded_len = len(json.dumps(msg, ensure_ascii=False, separators=(",", ":")).encode("utf-8", "replace"))
+                if encoded_len > max_message_bytes:
+                    return False, f"message_too_large: {encoded_len} > {max_message_bytes}"
+
+    if require_messages and msg_total == 0:
+        return False, "empty_messages"
+    return True, None
 
 ATTR_PROBLEM_HR_FIELDS = ("label", "problem_phenomena", "reason", "severity_reason")
 COMPACT_HR_SPECS = (

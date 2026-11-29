@@ -23,24 +23,42 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import psycopg
 from psycopg.types.json import Jsonb
 
 from .config import load_config
 from .core import DataCore, emit_trace_changes
-from .db import connect_direct, get_or_init_db_epoch
+from .db import apply_migrations, connect_direct, get_or_init_db_epoch
 from .etl.migrate_cluster import DELIVERABLE_FILES, _flatten_cluster_nodes
 from .etl.migrate_users import migrate_users
-from .models import clean_str, parse_timestamp, split_cluster_code
+from .models import clean_str, parse_timestamp, split_cluster_code, validate_model_name
 from .reconcile import reconcile_tails
 from .zst_pack import json_loads_bytes, pread_json
-
-MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 
 
 def cmd_ingest_inputs(args: argparse.Namespace) -> dict[str, Any]:
     cfg = load_config(role="rw", data_root=args.data_root)
+    model = validate_model_name(args.model)
     src = Path(args.file)
-    inserted = dedup = errors = 0
+    inserted = dedup = rejected = errors = 0
+    batch: list[dict[str, Any]] = []
+    batch_size = max(1, min(int(getattr(args, "batch_size", 200) or 200), 500))
+
+    def _flush(dc: DataCore) -> None:
+        nonlocal inserted, dedup, rejected, batch
+        if not batch:
+            return
+        res = dc.ingest_daily_inputs_batch(
+            batch,
+            model,
+            source=args.source,
+            fallback_day=args.fallback_day,
+        )
+        inserted += int(res.get("inserted") or 0)
+        dedup += int(res.get("deduplicated") or 0)
+        rejected += int(res.get("rejected") or 0)
+        batch = []
+
     with DataCore(cfg, min_pool=1, max_pool=4) as dc:
         with src.open("rb", buffering=4 << 20) as fh:
             for raw in fh:
@@ -48,23 +66,34 @@ def cmd_ingest_inputs(args: argparse.Namespace) -> dict[str, Any]:
                     continue
                 try:
                     rec = json_loads_bytes(raw)
-                    res = dc.ingest_daily_input(rec, args.model, source=args.source, fallback_day=args.fallback_day)
-                    if res.get("deduplicated"):
-                        dedup += 1
-                    else:
-                        inserted += 1
                 except Exception:  # noqa: BLE001
                     errors += 1
-    return {"cmd": "ingest-inputs", "model": args.model, "inserted": inserted, "deduplicated": dedup, "errors": errors}
+                    continue
+                if isinstance(rec, dict):
+                    batch.append(rec)
+                    if len(batch) >= batch_size:
+                        _flush(dc)
+                else:
+                    errors += 1
+            _flush(dc)
+    return {
+        "cmd": "ingest-inputs",
+        "model": model,
+        "inserted": inserted,
+        "deduplicated": dedup,
+        "rejected": rejected,
+        "errors": errors,
+    }
 
 
 def cmd_export_pending(args: argparse.Namespace) -> dict[str, Any]:
     cfg = load_config(role="rw", data_root=args.data_root)
+    model = validate_model_name(args.model)
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     exported = 0
     with DataCore(cfg, min_pool=1, max_pool=4) as dc:
-        claimed = dc.claim_pending_inputs(args.model, args.worker, limit=args.limit, lease_seconds=args.lease_seconds)
+        claimed = dc.claim_pending_inputs(model, args.worker, limit=args.limit, lease_seconds=args.lease_seconds)
         if claimed:
             fids = sorted({int(c["input_file_id"]) for c in claimed if c.get("input_file_id") is not None})
             with dc.db.connection() as conn:
@@ -85,6 +114,7 @@ def cmd_export_pending(args: argparse.Namespace) -> dict[str, Any]:
 
 def cmd_commit_outputs(args: argparse.Namespace) -> dict[str, Any]:
     cfg = load_config(role="rw", data_root=args.data_root)
+    model = validate_model_name(args.model)
     comp_by_tid: dict[str, dict[str, Any]] = {}
     if args.compact and Path(args.compact).is_file():
         with Path(args.compact).open("rb", buffering=4 << 20) as fh:
@@ -120,7 +150,7 @@ def cmd_commit_outputs(args: argparse.Namespace) -> dict[str, Any]:
                     comp = comp_by_tid.get(tid) if tid else None
                     oids = dc.commit_daily_output(
                         attr,
-                        args.model,
+                        model,
                         compact_record=comp,
                         evaluator_version=args.evaluator_version,
                         judge_model=args.judge_model,
@@ -128,7 +158,7 @@ def cmd_commit_outputs(args: argparse.Namespace) -> dict[str, Any]:
                     committed += len(oids)
                 except Exception:  # noqa: BLE001
                     errors += 1
-    return {"cmd": "commit-outputs", "model": args.model, "committed": committed, "errors": errors}
+    return {"cmd": "commit-outputs", "model": model, "committed": committed, "errors": errors}
 
 
 def cmd_sync_human_read(args: argparse.Namespace) -> dict[str, Any]:
@@ -233,9 +263,7 @@ def cmd_publish_cluster(args: argparse.Namespace) -> dict[str, Any]:
     """Publish one model's cluster output dir into versioned `cluster_tree/` + PG + `eval_problems`."""
     cfg = load_config(role="rw", data_root=args.data_root)
     src_dir = Path(args.cluster_dir)
-    model = str(args.model or "").strip()
-    if not MODEL_NAME_RE.match(model):
-        raise ValueError(f"Invalid --model={model!r}; expected ^[A-Za-z0-9_.-]+$")
+    model = validate_model_name(args.model)
     skip_bind = bool(getattr(args, "skip_bind", False))
 
     tree_file = src_dir / "cluster_tree.json"
@@ -427,20 +455,27 @@ def cmd_reconcile(args: argparse.Namespace) -> dict[str, Any]:
     return {"cmd": "reconcile", **rec}
 
 
+def cmd_migrate(args: argparse.Namespace) -> dict[str, Any]:
+    cfg = load_config(role="admin", data_root=args.data_root)
+    applied = apply_migrations(cfg)
+    return {"cmd": "migrate", "applied": applied, "count": len(applied)}
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="AIME PG 16 + Multi-Frame Zstd writer CLI")
     ap.add_argument("--data-root", default=None)
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p1 = sub.add_parser("ingest-inputs")
-    p1.add_argument("--model", required=True, choices=["aime_expert", "aime_fast"])
+    p1.add_argument("--model", required=True)
     p1.add_argument("--file", required=True)
     p1.add_argument("--source", default="prelaunch")
     p1.add_argument("--fallback-day", default=None)
+    p1.add_argument("--batch-size", type=int, default=200)
     p1.set_defaults(func=cmd_ingest_inputs)
 
     p2 = sub.add_parser("export-pending")
-    p2.add_argument("--model", required=True, choices=["aime_expert", "aime_fast"])
+    p2.add_argument("--model", required=True)
     p2.add_argument("--worker", required=True)
     p2.add_argument("--limit", type=int, default=50)
     p2.add_argument("--lease-seconds", type=int, default=900)
@@ -448,10 +483,10 @@ def main(argv: list[str] | None = None) -> int:
     p2.set_defaults(func=cmd_export_pending)
 
     p3 = sub.add_parser("commit-outputs")
-    p3.add_argument("--model", required=True, choices=["aime_expert", "aime_fast"])
+    p3.add_argument("--model", required=True)
     p3.add_argument("--attr", required=True)
     p3.add_argument("--compact", default=None)
-    p3.add_argument("--evaluator-version", default="v1")
+    p3.add_argument("--evaluator-version", default=None)
     p3.add_argument("--judge-model", default=None)
     p3.set_defaults(func=cmd_commit_outputs)
 
@@ -474,6 +509,9 @@ def main(argv: list[str] | None = None) -> int:
     p7 = sub.add_parser("reconcile")
     p7.add_argument("--no-refresh-views", action="store_true")
     p7.set_defaults(func=cmd_reconcile)
+
+    p8 = sub.add_parser("migrate")
+    p8.set_defaults(func=cmd_migrate)
 
     args = ap.parse_args(argv)
     t0 = time.monotonic()

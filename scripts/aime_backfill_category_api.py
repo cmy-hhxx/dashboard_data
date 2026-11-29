@@ -364,7 +364,10 @@ def main() -> int:
     ap.add_argument("--no-skip-hex", dest="skip_hex", action="store_false")
     ap.add_argument("--days", type=int, default=0, help="只处理最近 N 天（按文件日期）")
     ap.add_argument("--retry", action="store_true", help="只重查 pending 队列（不扫文件）")
-    ap.add_argument("--pg", action="store_true", help="PG 16 模式：直接读 eval_inputs pending 并更新 PG（零 JSONL 重写）")
+    ap.add_argument("--pg", action="store_true", help="PG 16 模式：默认走 5003 Data Core HTTP 接口查询与回填")
+    ap.add_argument("--data-core-url", default=None, help="显式指定 5003 Data Core URL（默认读 .runtime/pg_endpoint.json）")
+    ap.add_argument("--token", default=None, help="Data Core API Token（默认读 DATA_CORE_API_TOKEN）")
+    ap.add_argument("--direct-pg", action="store_true", help="仅应急：跳过 HTTP 直接读写 PG")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(sys.argv[1:])
     if args.pg:
@@ -504,67 +507,122 @@ def main() -> int:
     return 0
 
 
+def _resolve_dc_url(explicit: str | None) -> str:
+    if explicit:
+        return explicit.rstrip("/")
+    ep = Path(os.environ.get("AIME_DATA_ROOT", "/mnt/aime_eval_ssd/1_aime")) / ".runtime" / "pg_endpoint.json"
+    if ep.is_file():
+        try:
+            d = json.loads(ep.read_text(encoding="utf-8"))
+            h = str(d.get("host") or "").strip()
+            if h:
+                port = int(os.environ.get("DATA_CORE_PORT") or 5003)
+                return f"http://{h}:{port}"
+        except Exception:  # noqa: BLE001
+            pass
+    return os.environ.get("DATA_CORE_URL", "http://127.0.0.1:5003").rstrip("/")
+
+
+def _dc_http(url: str, payload: dict | None = None, *, token: str = "") -> dict:
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    headers = {"Accept": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    data = None
+    if payload is not None:
+        data = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        headers["Content-Type"] = "application/json; charset=utf-8"
+    req = urllib.request.Request(url, data=data, headers=headers, method="POST" if data is not None else "GET")
+    with opener.open(req, timeout=120) as resp:
+        return json.loads(resp.read().decode("utf-8")).get("data") or {}
+
+
 def run_pg_mode(args) -> int:
-    """PG 16 Step 4 category backfill: query pending eval_inputs, fetch API, update PG directly."""
+    """PG 16 Step 4 category backfill via 5003 Data Core HTTP (or --direct-pg fallback)."""
     t0 = time.time()
-    for p in (os.environ.get("PG_DATA_CORE_PATH") or "", "/opt/pg_data_core", str(Path(__file__).resolve().parent.parent)):
-        if p and os.path.isdir(p) and p not in sys.path:
-            sys.path.insert(0, p)
-    from pg_data_core.config import load_config
-    from pg_data_core.core import DataCore
-    from pg_data_core.db import connect_direct
+    token = args.token or os.environ.get("DATA_CORE_TOKEN") or os.environ.get("DATA_CORE_API_TOKEN") or ""
+    dc_url = _resolve_dc_url(getattr(args, "data_core_url", None))
+    direct_pg = bool(getattr(args, "direct_pg", False))
 
-    cfg = load_config(role="rw")
-    where = [
-        "product = 'aime'",
-        "NOT is_deleted",
-        "category_status = 'pending'",
-        "(task_category IS NULL OR task_category = '')",
-    ]
-    params: list[object] = []
-    if args.since:
-        where.append("biz_day >= %s")
-        params.append(date.fromisoformat(args.since))
-    if args.dates:
-        dlist = [date.fromisoformat(d.strip()) for d in args.dates.split(",") if d.strip()]
-        if dlist:
-            where.append("biz_day = ANY(%s)")
-            params.append(dlist)
-    if args.days:
-        where.append("biz_day >= %s")
-        params.append(date.today() - timedelta(days=int(args.days)))
-
-    with connect_direct(cfg, app_name="step4_category_backfill") as conn:
-        rows = conn.execute(
-            f"""
-            SELECT input_id, model, trace_id, biz_day, turn_index
-            FROM public.eval_inputs
-            WHERE {' AND '.join(where)}
-            ORDER BY biz_day DESC, input_id ASC
-            """,
-            params,
-        ).fetchall()
-
-    todo = []
+    todo: list[dict] = []
     hex_skipped = 0
-    for r in rows:
-        tid = str(r["trace_id"] or "")
-        if args.skip_hex and is_hex32(tid):
-            hex_skipped += 1
-            continue
-        todo.append({
-            "input_id": int(r["input_id"]),
-            "model": r["model"],
-            "trace_id": tid,
-            "day": r["biz_day"].isoformat(),
-            "turn": int(r["turn_index"] or 0),
-        })
-    if args.limit:
-        todo = todo[: int(args.limit)]
 
-    print(f"[pg-cat] pending={len(todo):,} (hex_skipped={hex_skipped:,})", flush=True)
+    if not direct_pg:
+        qs_parts = [f"skip_hex32={'1' if args.skip_hex else '0'}"]
+        if args.since:
+            qs_parts.append(f"biz_day_from={args.since}")
+        elif args.days:
+            qs_parts.append(f"biz_day_from={(date.today() - timedelta(days=int(args.days))).isoformat()}")
+        if args.dates:
+            qs_parts.append(f"dates={args.dates}")
+        lim = int(args.limit) if args.limit else 5000
+        qs_parts.append(f"limit={max(1, min(lim, 5000))}")
+        pending_res = _dc_http(f"{dc_url}/api/v1/data-core/categories/pending?{'&'.join(qs_parts)}", token=token)
+        for r in pending_res.get("items") or []:
+            todo.append({
+                "input_id": int(r["input_id"]),
+                "model": r["model"],
+                "trace_id": str(r["trace_id"]),
+                "day": str(r["biz_day"]),
+                "turn": int(r.get("turn_index") or 0),
+            })
+    else:
+        for p in (os.environ.get("PG_DATA_CORE_PATH") or "", "/opt/pg_data_core", str(Path(__file__).resolve().parent.parent)):
+            if p and os.path.isdir(p) and p not in sys.path:
+                sys.path.insert(0, p)
+        from pg_data_core.config import load_config
+        from pg_data_core.core import DataCore
+        from pg_data_core.db import connect_direct
+
+        cfg = load_config(role="rw")
+        where = [
+            "product = 'aime'",
+            "NOT is_deleted",
+            "category_status = 'pending'",
+            "(task_category IS NULL OR task_category = '')",
+        ]
+        params: list[object] = []
+        if args.since:
+            where.append("biz_day >= %s")
+            params.append(date.fromisoformat(args.since))
+        if args.dates:
+            dlist = [date.fromisoformat(d.strip()) for d in args.dates.split(",") if d.strip()]
+            if dlist:
+                where.append("biz_day = ANY(%s)")
+                params.append(dlist)
+        if args.days:
+            where.append("biz_day >= %s")
+            params.append(date.today() - timedelta(days=int(args.days)))
+
+        with connect_direct(cfg, app_name="step4_category_backfill") as conn:
+            rows = conn.execute(
+                f"""
+                SELECT input_id, model, trace_id, biz_day, turn_index
+                FROM public.eval_inputs
+                WHERE {' AND '.join(where)}
+                ORDER BY biz_day DESC, input_id ASC
+                """,
+                params,
+            ).fetchall()
+
+        for r in rows:
+            tid = str(r["trace_id"] or "")
+            if args.skip_hex and is_hex32(tid):
+                hex_skipped += 1
+                continue
+            todo.append({
+                "input_id": int(r["input_id"]),
+                "model": r["model"],
+                "trace_id": tid,
+                "day": r["biz_day"].isoformat(),
+                "turn": int(r["turn_index"] or 0),
+            })
+        if args.limit:
+            todo = todo[: int(args.limit)]
+
+    print(f"[pg-cat] pending={len(todo):,} (hex_skipped={hex_skipped:,}, mode={'direct-pg' if direct_pg else 'http'})", flush=True)
     if not todo:
-        summary = {"mode": "pg", "todo": 0, "hit": 0, "updated": 0, "seconds": round(time.time() - t0, 1)}
+        summary = {"mode": "direct-pg" if direct_pg else "http", "todo": 0, "hit": 0, "updated": 0, "seconds": round(time.time() - t0, 1)}
         if args.json:
             print(json.dumps(summary, ensure_ascii=False, indent=2))
         return 0
@@ -574,7 +632,7 @@ def run_pg_mode(args) -> int:
         by_day.setdefault(item["day"], []).append(item)
 
     stats = {"batches": 0, "api_rows": 0, "hit": 0, "miss": 0, "null_value": 0, "updated": 0}
-    dc = None if args.dry_run else DataCore(cfg, min_pool=1, max_pool=4)
+    dc = DataCore(cfg, min_pool=1, max_pool=4) if (direct_pg and not args.dry_run) else None
     try:
         for day in sorted(by_day):
             items = by_day[day]
@@ -589,6 +647,8 @@ def run_pg_mode(args) -> int:
             for r in api_rows:
                 by_tid.setdefault(str(r.get("trace_id")), []).append(r)
 
+            cat_updates: list[dict] = []
+            tax_ver = "v1.9" if date.fromisoformat(day) >= date(2026, 11, 5) else "v1"
             for it in items:
                 hit = pick_row(by_tid.get(it["trace_id"]) or [], it["turn"])
                 if not hit:
@@ -597,23 +657,43 @@ def run_pg_mode(args) -> int:
                 task, sub = hit.get("task_category"), hit.get("subtask_category")
                 if not task and not sub:
                     stats["null_value"] += 1
+                    cat_updates.append({
+                        "model": it["model"],
+                        "trace_id": it["trace_id"],
+                        "task_category": None,
+                        "subtask_category": None,
+                        "taxonomy_version": tax_ver,
+                        "status": "empty",
+                    })
                     continue
                 stats["hit"] += 1
-                if dc is not None:
-                    if dc.update_category(
-                        model=it["model"],
-                        trace_id=it["trace_id"],
-                        task_category=task,
-                        subtask_category=sub,
-                        overwrite=False,
-                    ):
-                        stats["updated"] += 1
+                cat_updates.append({
+                    "model": it["model"],
+                    "trace_id": it["trace_id"],
+                    "task_category": task,
+                    "subtask_category": sub,
+                    "taxonomy_version": tax_ver,
+                    "status": "done",
+                })
+
+            if not args.dry_run and cat_updates:
+                for i in range(0, len(cat_updates), 500):
+                    chunk = cat_updates[i : i + 500]
+                    if dc is not None:
+                        res = dc.update_categories_batch(chunk, overwrite=False)
+                    else:
+                        res = _dc_http(
+                            f"{dc_url}/api/v1/data-core/categories",
+                            {"items": chunk, "overwrite": False},
+                            token=token,
+                        )
+                    stats["updated"] += int(res.get("updated") or 0)
             print(f"[pg-cat] {day}: ids={len(ids)} api_rows={len(api_rows)} hit={stats['hit']:,} updated={stats['updated']:,}", flush=True)
     finally:
         if dc is not None:
             dc.close()
 
-    summary = {"mode": "pg", "todo": len(todo), "hex_skipped": hex_skipped, **stats, "seconds": round(time.time() - t0, 1)}
+    summary = {"mode": "direct-pg" if direct_pg else "http", "todo": len(todo), "hex_skipped": hex_skipped, **stats, "seconds": round(time.time() - t0, 1)}
     if args.json:
         print(json.dumps(summary, ensure_ascii=False, indent=2))
     else:

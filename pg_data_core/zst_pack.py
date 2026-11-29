@@ -238,6 +238,39 @@ def append_frame_file(path: Path, frame_bytes: bytes, *, fsync: bool = True) -> 
         os.close(fd)
 
 
+def append_frames_batch(path: Path, frames: list[bytes], *, fsync: bool = True) -> list[tuple[int, int]]:
+    """Blob-First batch append of multiple Zstd frames to `path` with one fsync.
+
+    Returns a list of `(offset, length)` tuples matching `frames` order.
+    """
+    if not frames:
+        return []
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT, 0o644)
+    try:
+        base_offset = os.lseek(fd, 0, os.SEEK_END)
+        buf = b"".join(frames)
+        view = memoryview(buf)
+        written = 0
+        total = len(buf)
+        while written < total:
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise OSError(f"Short write to {path}")
+            written += n
+        if fsync:
+            os.fsync(fd)
+        ptrs: list[tuple[int, int]] = []
+        cur = base_offset
+        for fr in frames:
+            ln = len(fr)
+            ptrs.append((cur, ln))
+            cur += ln
+        return ptrs
+    finally:
+        os.close(fd)
+
+
 class BulkPackWriter:
     """High-throughput buffered multi-frame Zstd writer for offline ETL."""
 
@@ -299,3 +332,9 @@ def ab_candidate_rel_path(model: str, year: str, round_dir: str, candidate_key: 
 
 def reference_rel_path(year: str, part_no: int) -> str:
     return f"references/{year}/part_{part_no:04d}.jsonl.zst"
+
+
+def eval_eval_rel_path(kind: str, key: str, part_no: int = 0) -> str:
+    safe_kind = "".join(ch if (ch.isalnum() or ch in "._-") else "_" for ch in (kind or "eval_trial"))
+    safe_key = "".join(ch if (ch.isalnum() or ch in "._-") else "_" for ch in (key or "default")).strip("._-") or "default"
+    return f"eval_eval/{safe_kind}/{safe_key}_part_{int(part_no):04d}.jsonl.zst"

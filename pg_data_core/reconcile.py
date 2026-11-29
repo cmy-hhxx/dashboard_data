@@ -21,6 +21,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import psycopg
 from psycopg.types.json import Jsonb
 
 from .core import DataCore
@@ -87,6 +88,7 @@ def reconcile_tails(dc: DataCore, *, lookback_minutes: int = 60, scan_all_active
         "records_recovered": 0,
         "bytes_recovered": 0,
         "leases_reclaimed": 0,
+        "cluster_leases_reclaimed": 0,
         "details": [],
     }
 
@@ -378,16 +380,27 @@ def reconcile_tails(dc: DataCore, *, lookback_minutes: int = 60, scan_all_active
                     }
                 )
 
-    # 2. Reclaim expired Step 2 leases
+    # 2. Reclaim expired Step 2 & Step 3 leases
+    now_utc = datetime.now(timezone.utc)
     with dc.db.transaction() as conn:
         res = conn.execute(
             """
             UPDATE public.eval_inputs
             SET eval_status = 'pending', claimed_by = NULL, lease_expires_at = NULL, updated_at = now()
-            WHERE eval_status = 'claimed' AND lease_expires_at < %s
+            WHERE eval_status IN ('claimed', 'retrying') AND lease_expires_at < %s
             """,
-            (datetime.now(timezone.utc),),
+            (now_utc,),
         )
         report["leases_reclaimed"] = res.rowcount or 0
+
+        res_cl = conn.execute(
+            """
+            UPDATE public.eval_problems
+            SET cluster_status = 'pending', cluster_claimed_by = NULL, cluster_lease_expires_at = NULL
+            WHERE cluster_status = 'claimed' AND cluster_lease_expires_at < %s
+            """,
+            (now_utc,),
+        )
+        report["cluster_leases_reclaimed"] = res_cl.rowcount or 0
 
     return report

@@ -185,12 +185,13 @@ class TestLivePostgresDataCore(unittest.TestCase):
         m_fast = "__ut_fast__"
         m_exp = "__ut_expert__"
         uid_lost = "__ut_lost_user__"
+        uid_norm = "__ut_user_10001__"
         today = date(2026, 11, 26)
         day_prev = today - timedelta(days=1)
         day_old = today - timedelta(days=8)
         pack_paths: list[str] = []
 
-        def _make_in(tid: str, sid: str, day: date, uid: str = "10001") -> dict:
+        def _make_in(tid: str, sid: str, day: date, uid: str = uid_norm) -> dict:
             return {
                 "trace_id": tid,
                 "batch_id": day.isoformat(),
@@ -211,7 +212,7 @@ class TestLivePostgresDataCore(unittest.TestCase):
                     # Seed: today(20% done on fast, 0% on expert), day_prev(80% done), day_old(pending backlog)
                     ids: dict[str, int] = {}
                     for i in range(5):
-                        r = dc.ingest_daily_input(_make_in(f"__ut_t_f_{i}", f"__ut_s_f_{i}", today, uid_lost if i == 0 else "10001"), m_fast)
+                        r = dc.ingest_daily_input(_make_in(f"__ut_t_f_{i}", f"__ut_s_f_{i}", today, uid_lost if i == 0 else uid_norm), m_fast)
                         ids[f"t_f_{i}"] = r["input_id"]
                         pack_paths.append(r["pointer"].rel_path)
                     for i in range(2):
@@ -416,7 +417,7 @@ class TestLivePostgresDataCore(unittest.TestCase):
                         conn.execute("DELETE FROM public.changes WHERE model = ANY(%s)", ([m_fast, m_exp],))
                         conn.execute("DELETE FROM public.eval_inputs WHERE model = ANY(%s)", ([m_fast, m_exp],))
                         conn.execute("DELETE FROM public.pack_files WHERE model = ANY(%s)", ([m_fast, m_exp],))
-                        conn.execute("DELETE FROM public.users WHERE user_id = ANY(%s)", ([uid_lost, "10001"],))
+                        conn.execute("DELETE FROM public.users WHERE user_id = ANY(%s)", ([uid_lost, uid_norm],))
 
     @unittest.skipUnless(os.environ.get("AIME_RUN_PG_TESTS") == "1", "Set AIME_RUN_PG_TESTS=1 to run PG integration tests")
     def test_requeue_and_soft_delete_live(self) -> None:
@@ -424,6 +425,7 @@ class TestLivePostgresDataCore(unittest.TestCase):
         from pg_data_core.core import DataCore
 
         m_ut = "__ut_rq_del__"
+        uid_rq = "__ut_user_10002__"
         day = date(2026, 11, 26)
         with tempfile.TemporaryDirectory() as tmp:
             cfg = load_config(role="rw", data_root=tmp)
@@ -433,7 +435,7 @@ class TestLivePostgresDataCore(unittest.TestCase):
                         return {
                             "trace_id": tid,
                             "request_time": f"{day.isoformat()}T15:00:00Z",
-                            "meta": {"trace_id": tid, "session_id": f"s_{tid}", "user_id": "10002", "question_text": tid},
+                            "meta": {"trace_id": tid, "session_id": f"s_{tid}", "user_id": uid_rq, "question_text": tid},
                             "traces": [{"meta": {"trace_id": tid, "timestamp": f"{day.isoformat()}T15:00:00Z"}}],
                         }
 
@@ -444,7 +446,7 @@ class TestLivePostgresDataCore(unittest.TestCase):
 
                     # Commit an initial output for id_eval so eval_status='evaluated' & is_latest=TRUE
                     attr = {
-                        "session_meta": {"trace_id": "__ut_rq_eval__", "session_id": "s___ut_rq_eval__", "user_id": "10002"},
+                        "session_meta": {"trace_id": "__ut_rq_eval__", "session_id": "s___ut_rq_eval__", "user_id": uid_rq},
                         "turns": [{"meta": {"trace_id": "__ut_rq_eval__"}, "summary": "v1", "problem": []}],
                     }
                     oids1 = dc.commit_daily_output(attr, m_ut, evaluator_version="v1", input_id=id_eval, fallback_day=day.isoformat())
@@ -534,7 +536,123 @@ class TestLivePostgresDataCore(unittest.TestCase):
                         conn.execute("DELETE FROM public.changes WHERE model = %s", (m_ut,))
                         conn.execute("DELETE FROM public.eval_inputs WHERE model = %s", (m_ut,))
                         conn.execute("DELETE FROM public.pack_files WHERE model = %s", (m_ut,))
-                        conn.execute("DELETE FROM public.users WHERE user_id = %s", ("10002",))
+                        conn.execute("DELETE FROM public.users WHERE user_id = %s", (uid_rq,))
+
+    @unittest.skipUnless(os.environ.get("AIME_RUN_PG_TESTS") == "1", "Set AIME_RUN_PG_TESTS=1 to run PG integration tests")
+    def test_phase1_hardening_bench_and_eval_eval_live(self) -> None:
+        from pg_data_core.bench_ab import BenchABStore
+        from pg_data_core.config import load_config
+        from pg_data_core.core import DataCore
+        from pg_data_core.eval_eval import EvalEvalStore
+
+        m_ut = "__ut_p1_hardening__"
+        uid_ut = "__ut_user_p1__"
+        ever = "__ut_eval_r999__"
+        skey = "__ut_reg_set__"
+        rkey = "__ut_reg_run__"
+        bkey = "__ut_bench__:tier_10"
+        tkey = "__ut_p1_tree__"
+        day = date(2026, 11, 26)
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = load_config(role="rw", data_root=tmp)
+            with DataCore(cfg) as dc:
+                bench_ab = BenchABStore(dc)
+                ee = EvalEvalStore(dc)
+                try:
+                    # 1. Batch ingest (1 valid + 1 invalid)
+                    b_res = dc.ingest_daily_inputs_batch(
+                        [
+                            {
+                                "trace_id": "__ut_p1_t1__",
+                                "request_time": f"{day.isoformat()}T12:00:00Z",
+                                "meta": {"trace_id": "__ut_p1_t1__", "session_id": "__ut_p1_s1__", "user_id": uid_ut, "question_text": "check __ut_p1_t1__"},
+                                "traces": [{"meta": {"trace_id": "__ut_p1_t1__", "timestamp": f"{day.isoformat()}T12:00:00Z"}, "messages": [{"role": "user", "content": "hi"}]}],
+                            },
+                            {"trace_id": ""},
+                        ],
+                        m_ut,
+                    )
+                    self.assertEqual(b_res["inserted"], 1)
+                    self.assertEqual(b_res["rejected"], 1)
+                    iid = b_res["items"][0]["input_id"]
+
+                    # 2. Category pending + update
+                    pend_cats = dc.list_pending_categories(models=[m_ut], limit=10)
+                    self.assertEqual([x["input_id"] for x in pend_cats], [iid])
+                    cat_res = dc.update_categories_batch([{"model": m_ut, "trace_id": "__ut_p1_t1__", "task_category": "个股", "subtask_category": "诊股", "taxonomy_version": "2026-11"}])
+                    self.assertEqual(cat_res["updated"], 1)
+
+                    # 3. Output commit preserves attribution evaluator_version when caller passes None
+                    attr = {
+                        "session_meta": {"trace_id": "__ut_p1_t1__", "session_id": "__ut_p1_s1__", "user_id": uid_ut, "evaluator_version": ever},
+                        "turns": [{"meta": {"trace_id": "__ut_p1_t1__", "turn_index": 0}, "summary": "p1", "problem": [{"severity": "P1", "label": "缺漏", "component": "web", "evidence": [{"quote": "hi"}]}]}],
+                    }
+                    oids = dc.commit_daily_output(attr, m_ut, evaluator_version=None, input_id=iid, fallback_day=day.isoformat())
+                    self.assertEqual(len(oids), 1)
+                    with dc.db.connection() as conn:
+                        orow = conn.execute("SELECT evaluator_version FROM public.eval_outputs WHERE output_id = %s", (oids[0],)).fetchone()
+                    self.assertEqual(orow["evaluator_version"], ever)
+
+                    # 4. Step 3 claim -> fail -> bind cluster_status='clustered'
+                    cl = dc.claim_pending_clusters(models=[m_ut], worker_id="w_c1", limit=10)
+                    self.assertEqual(len(cl), 1)
+                    pid = cl[0]["problem_id"]
+                    f_cl = dc.fail_problem_clusters(worker_id="w_c1", items=[{"problem_id": pid, "status": "failed", "error": "transient"}], max_attempts=3)
+                    self.assertEqual(f_cl[0]["cluster_status"], "pending")
+                    cl2 = dc.claim_pending_clusters(models=[m_ut], worker_id="w_c2", limit=10)
+                    self.assertEqual(len(cl2), 1)
+                    with dc.db.transaction() as conn:
+                        trow = conn.execute(
+                            "INSERT INTO public.cluster_trees(product, model, version, release_tag, is_current, total_items, artifact_rel_dir) VALUES (%s,%s,'1.0',%s,TRUE,1,%s) RETURNING tree_id",
+                            (cfg.product, m_ut, tkey, f"cluster_tree/{m_ut}/{tkey}"),
+                        ).fetchone()
+                        tid_tree = int(trow["tree_id"])
+                    dc.bind_problem_clusters([{"problem_id": pid, "cluster_code": "S1.M1.1"}], tree_id=tid_tree, cluster_version="1.0")
+                    with dc.db.connection() as conn:
+                        prow = conn.execute("SELECT cluster_status, cluster_code FROM public.eval_problems WHERE problem_id = %s", (pid,)).fetchone()
+                    self.assertEqual((prow["cluster_status"], prow["cluster_code"]), ("clustered", "S1.M1.1"))
+
+                    # 5. BenchABStore publish with colon in bench_key + Zstd payload hydration
+                    pub = bench_ab.publish_bench(
+                        bench_key=bkey,
+                        model=m_ut,
+                        bench_type="tier",
+                        tier_size=10,
+                        requested_count=10,
+                        items=[{"trace_id": "__ut_p1_t1__", "rank": 1, "severity": "P1", "question_text": "check", "primary_cluster": "S1.M1.1"}],
+                    )
+                    self.assertEqual(pub["linked_inputs"], 1)
+                    blist = bench_ab.list_bench_items(bkey, include_payload=True)
+                    self.assertEqual(blist["total"], 1)
+                    self.assertEqual(blist["items"][0]["trace_id"], "__ut_p1_t1__")
+                    self.assertIsNotNone(blist["items"][0]["input"])
+
+                    # 6. EvalEvalStore full lifecycle
+                    ee.register_version(evaluator_version=ever, judge_model="gemini", status="testing")
+                    ee.upsert_regression_set(set_key=skey, name="UT Set", gate_config={"min_sev_exact_match": 0.5})
+                    ee.upsert_regression_cases(
+                        skey,
+                        [{"case_key": "c1", "case_type": "badcase", "model": m_ut, "source_input_id": iid, "source_trace_id": "__ut_p1_t1__", "expected_max_severity": "P1", "expected_problems": [{"severity": "P1", "component": "web", "l1_stage": "S1", "label": "缺漏"}]}],
+                    )
+                    run = ee.create_run(run_key=rkey, evaluator_version=ever, set_key=skey, run_kind="regression", repeat_k=1)
+                    fin = ee.commit_trials(
+                        run["run_id"],
+                        [{"case_key": "c1", "trial_idx": 1, "status": "ok", "actual_max_severity": "P1", "actual_problems": [{"severity": "P1", "component": "web", "l1_stage": "S1", "label": "缺漏", "evidence": [{"quote": "hi"}]}]}],
+                        finalize=True,
+                    )
+                    self.assertTrue(fin["gate_passed"])
+                    self.assertEqual(fin["metrics"]["severity"]["exact_match_rate"], 1.0)
+                finally:
+                    with dc.db.transaction() as conn:
+                        conn.execute("DELETE FROM public.eval_eval_runs WHERE run_key = %s", (rkey,))
+                        conn.execute("DELETE FROM public.eval_regression_sets WHERE set_key = %s", (skey,))
+                        conn.execute("DELETE FROM public.evaluator_versions WHERE evaluator_version = %s", (ever,))
+                        conn.execute("DELETE FROM public.bench_sets WHERE bench_key = %s", (bkey,))
+                        conn.execute("DELETE FROM public.cluster_trees WHERE model = %s", (m_ut,))
+                        conn.execute("DELETE FROM public.changes WHERE model = %s", (m_ut,))
+                        conn.execute("DELETE FROM public.eval_inputs WHERE model = %s", (m_ut,))
+                        conn.execute("DELETE FROM public.pack_files WHERE model = %s", (m_ut,))
+                        conn.execute("DELETE FROM public.users WHERE user_id = %s", (uid_ut,))
 
 
 class _FakeHTTPHandler:
@@ -663,7 +781,7 @@ class TestDataCoreHTTPRouting(unittest.TestCase):
             {},
             "aime_fast",
             compact_record=None,
-            evaluator_version="v1",
+            evaluator_version=None,
             judge_model=None,
             eval_duration_ms=None,
             eval_cost_usd=None,
@@ -1037,6 +1155,218 @@ class TestDataCoreRequeueAndDeleteLogic(unittest.TestCase):
         self.assertEqual(res_dry["deleted_ids"], [10])
         self.assertEqual(res_dry["skipped_with_outputs"], 1)
         self.assertEqual(len(execs_dry), 1)
+
+
+class TestUpgradedCoreAndStorage(unittest.TestCase):
+    """Tests for batch Zstd append, input validation, batch ingest, retrying status, and evaluator_version passthrough."""
+
+    def test_append_frames_batch_and_pread(self) -> None:
+        from pg_data_core.zst_pack import append_frames_batch, eval_eval_rel_path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "batch.jsonl.zst"
+            recs = [{"trace_id": f"b_{i}", "val": i * 10} for i in range(5)]
+            frames = [compress_record_line(r)[0] for r in recs]
+            ptrs = append_frames_batch(p, frames, fsync=False)
+            self.assertEqual(len(ptrs), 5)
+            for r, (off, ln) in zip(recs, ptrs):
+                self.assertEqual(pread_json(p, off, ln), r)
+            scanned = list(iter_frames(p))
+            self.assertEqual(len(scanned), 5)
+            self.assertEqual(eval_eval_rel_path("eval_trial", "run/1:a", 2), "eval_eval/eval_trial/run_1_a_part_0002.jsonl.zst")
+
+    def test_validation_helpers(self) -> None:
+        from pg_data_core.models import is_hex32_trace_id, validate_daily_input_record, validate_model_name
+
+        self.assertEqual(validate_model_name("aime_expert-v2.1"), "aime_expert-v2.1")
+        with self.assertRaises(ValueError):
+            validate_model_name("")
+        with self.assertRaises(ValueError):
+            validate_model_name("bad model/name")
+
+        self.assertTrue(is_hex32_trace_id("a1b2c3d4e5f60718293a4b5c6d7e8f90"))
+        self.assertFalse(is_hex32_trace_id("12345678901234567890123456789012"))
+        self.assertFalse(is_hex32_trace_id("short"))
+
+        ok, err = validate_daily_input_record({"trace_id": "t1", "messages": [{"role": "user", "content": "hi"}]})
+        self.assertTrue(ok)
+        self.assertIsNone(err)
+        ok2, err2 = validate_daily_input_record({"meta": {}})
+        self.assertFalse(ok2)
+        self.assertEqual(err2, "missing_trace_id")
+        ok3, err3 = validate_daily_input_record({"trace_id": "t2", "messages": [{"role": "user", "content": "x" * 200}]}, max_message_bytes=100)
+        self.assertFalse(ok3)
+        self.assertIn("message_too_large", err3 or "")
+        ok4, err4 = validate_daily_input_record({"trace_id": "t3"}, require_messages=True)
+        self.assertFalse(ok4)
+        self.assertEqual(err4, "empty_messages")
+
+    def test_ingest_daily_inputs_batch_mixed_outcomes(self) -> None:
+        from contextlib import contextmanager
+        from types import SimpleNamespace
+        from pg_data_core.core import DataCore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dc = object.__new__(DataCore)
+            dc.cfg = SimpleNamespace(
+                product="aime",
+                data_root=Path(tmp),
+                zstd_level=3,
+                max_sessions_per_part=500,
+            )
+            dc.db_epoch = "epoch_ut"
+            dc.intent_tax = None
+            dc.user_rules = UserRules({})
+            import threading
+            dc._local_lock = threading.RLock()
+
+            class _FakeCursor:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_a):
+                    pass
+
+                def executemany(self, _sql, _params):
+                    pass
+
+            class _FakeConn:
+                def __init__(self):
+                    self.next_id = 200
+
+                def cursor(self):
+                    return _FakeCursor()
+
+                def execute(self, sql, params=None):
+                    res = mock.MagicMock()
+                    if "FROM public.eval_inputs" in sql and "trace_id = ANY" in sql:
+                        res.fetchall.return_value = [{"input_id": 100, "trace_id": "t_existing", "input_file_id": 1}]
+                    elif "FROM public.pack_files" in sql and "FOR UPDATE" in sql:
+                        res.fetchone.return_value = {
+                            "file_id": 10,
+                            "rel_path": "eval_input/aime_fast/2026/1129/part_0000.jsonl.zst",
+                            "part_no": 0,
+                            "committed_bytes": 0,
+                            "uncompressed_bytes": 0,
+                            "record_count": 0,
+                            "session_count": 0,
+                            "status": "active",
+                        }
+                    elif "SELECT DISTINCT session_id" in sql:
+                        res.fetchall.return_value = []
+                    elif "INSERT INTO public.eval_inputs" in sql:
+                        self.next_id += 1
+                        res.fetchone.return_value = {"input_id": self.next_id}
+                    else:
+                        res.fetchall.return_value = []
+                        res.fetchone.return_value = None
+                    return res
+
+            fake_conn = _FakeConn()
+
+            @contextmanager
+            def _tx():
+                yield fake_conn
+
+            dc.db = SimpleNamespace(transaction=_tx, connection=_tx)
+
+            records = [
+                {"trace_id": "t_new_1", "request_time": "2026-11-29T15:00:00Z", "meta": {"session_id": "s1", "user_id": "1001", "question": "q1"}},
+                {"trace_id": "t_new_1", "request_time": "2026-11-29T15:00:00Z", "meta": {"session_id": "s1"}},  # in-batch dup
+                {"trace_id": "t_existing", "request_time": "2026-11-29T15:00:00Z"},  # DB dup
+                {"meta": {}},  # rejected missing trace_id
+            ]
+            out = dc.ingest_daily_inputs_batch(records, "aime_fast")
+            self.assertEqual(out["count"], 4)
+            self.assertEqual(out["inserted"], 1)
+            self.assertEqual(out["deduplicated"], 2)
+            self.assertEqual(out["rejected"], 1)
+            statuses = [it["status"] for it in out["items"]]
+            self.assertEqual(statuses, ["inserted", "deduplicated", "deduplicated", "rejected"])
+
+    def test_fail_inputs_writes_retrying_and_commit_outputs_preserves_json_version(self) -> None:
+        from contextlib import contextmanager
+        from types import SimpleNamespace
+        from pg_data_core.core import DataCore
+        import threading
+
+        # 1. fail_inputs sets eval_status='retrying' in DB
+        dc = object.__new__(DataCore)
+        dc.cfg = SimpleNamespace(product="aime")
+        exec_calls: list[tuple[str, Any]] = []
+
+        class _FailConn:
+            def execute(self, sql, params=None):
+                exec_calls.append((sql, params))
+                res = mock.MagicMock()
+                if "FOR UPDATE" in sql:
+                    res.fetchone.return_value = {"input_id": 5, "eval_status": "claimed", "claimed_by": "w1", "eval_attempts": 1}
+                return res
+
+        @contextmanager
+        def _tx1():
+            yield _FailConn()
+
+        dc.db = SimpleNamespace(transaction=_tx1)
+        res = dc.fail_inputs("w1", [{"input_id": 5, "status": "failed", "retry_after_seconds": 120, "max_attempts": 3}])
+        self.assertEqual(res[0]["eval_status"], "retrying")
+        self.assertEqual(exec_calls[1][1][0], "retrying")
+
+        # 2. commit_daily_output preserves evaluator_version from attribution JSON when param is None
+        with tempfile.TemporaryDirectory() as tmp:
+            dc2 = object.__new__(DataCore)
+            dc2.cfg = SimpleNamespace(product="aime", data_root=Path(tmp), zstd_level=3, max_sessions_per_part=500)
+            dc2.db_epoch = "ep"
+            dc2.intent_tax = None
+            dc2.user_rules = UserRules({})
+            dc2._local_lock = threading.RLock()
+            inserted_eval_vers: list[str] = []
+
+            class _OutConn:
+                def execute(self, sql, params=None):
+                    res = mock.MagicMock()
+                    if "FROM public.pack_files" in sql and "FOR UPDATE" in sql:
+                        res.fetchone.return_value = {
+                            "file_id": 1,
+                            "rel_path": "eval_output/aime_fast/2026/1129/attribution_part_0000.jsonl.zst",
+                            "part_no": 0,
+                            "committed_bytes": 0,
+                            "uncompressed_bytes": 0,
+                            "record_count": 0,
+                            "session_count": 0,
+                            "status": "active",
+                        }
+                    elif "SELECT input_id, trace_id, biz_day, app_version FROM public.eval_inputs" in sql:
+                        res.fetchone.return_value = {"input_id": 7, "trace_id": "t_r533", "biz_day": date(2026, 11, 29), "app_version": "aime_fast"}
+                    elif "INSERT INTO public.eval_outputs" in sql:
+                        inserted_eval_vers.append(params[5])
+                        res.fetchone.return_value = {"output_id": 88}
+                    else:
+                        res.fetchone.return_value = None
+                    return res
+
+            @contextmanager
+            def _tx2():
+                yield _OutConn()
+
+            dc2.db = SimpleNamespace(transaction=_tx2)
+            attr = {
+                "session_meta": {"evaluator_version": "r533", "trace_id": "t_r533"},
+                "turns": [{"meta": {"trace_id": "t_r533", "timestamp": "2026-11-29T15:00:00Z"}, "problem": []}],
+            }
+            oids = dc2.commit_daily_output(attr, "aime_fast")
+            self.assertEqual(oids, [88])
+            self.assertEqual(inserted_eval_vers, ["r533"])
+
+    def test_migrations_0004_and_0005_present(self) -> None:
+        mig_dir = Path(__file__).resolve().parent.parent / "migrations"
+        sql4 = (mig_dir / "0004_pipeline_hardening.sql").read_text(encoding="utf-8")
+        sql5 = (mig_dir / "0005_eval_of_eval.sql").read_text(encoding="utf-8")
+        self.assertIn("chk_eval_inputs_eval_status", sql4)
+        self.assertIn("cluster_status", sql4)
+        self.assertIn("chk_ab_rounds_model", sql4)
+        for tbl in ("evaluator_versions", "eval_regression_sets", "eval_regression_cases", "eval_eval_runs", "eval_eval_trials"):
+            self.assertIn(tbl, sql5)
 
 
 if __name__ == "__main__":

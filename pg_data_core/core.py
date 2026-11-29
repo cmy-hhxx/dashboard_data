@@ -28,14 +28,20 @@ from .models import (
     IntentTaxonomy,
     UserRules,
     apply_human_read_delta,
+    clean_str,
     extract_attribution_fields,
     extract_human_read_delta,
     extract_input_fields,
+    is_hex32_trace_id,
+    parse_timestamp,
     split_cluster_code,
+    validate_daily_input_record,
+    validate_model_name,
 )
 from .zst_pack import (
     FramePointer,
     append_frame_file,
+    append_frames_batch,
     compress_record_line,
     daily_input_rel_path,
     daily_output_rel_path,
@@ -399,6 +405,285 @@ class DataCore:
                 "pointer": FramePointer(pack["rel_path"], offset, length, raw_len),
             }
 
+    def ingest_daily_inputs_batch(
+        self,
+        records: list[Any],
+        model: str,
+        *,
+        source: str = "prelaunch",
+        fallback_day: str | None = None,
+        validate: bool = True,
+        require_messages: bool = False,
+        max_message_bytes: int = 2 * 1024 * 1024,
+    ) -> dict[str, Any]:
+        """Batch Blob-First write of 1..500 daily input records in one transaction.
+
+        Validates each record individually so invalid records are reported as `rejected`
+        without aborting valid records in the same batch.
+        """
+        norm_model = validate_model_name(model)
+        if not isinstance(records, list) or not records:
+            raise ValueError("records must be a non-empty list")
+        if len(records) > 500:
+            raise ValueError("records length exceeds max 500")
+        max_msg = max(0, _strict_int(max_message_bytes, "max_message_bytes"))
+
+        results: list[dict[str, Any] | None] = [None] * len(records)
+        candidates: list[dict[str, Any]] = []
+        seen_batch_tids: dict[str, int] = {}
+
+        for idx, rec in enumerate(records):
+            if not isinstance(rec, dict):
+                results[idx] = {"index": idx, "trace_id": None, "status": "rejected", "error": "each record must be a JSON object"}
+                continue
+            if validate:
+                ok, err = validate_daily_input_record(
+                    rec,
+                    max_message_bytes=max_msg,
+                    require_messages=bool(require_messages),
+                )
+                if not ok:
+                    results[idx] = {"index": idx, "trace_id": None, "status": "rejected", "error": err or "invalid_record"}
+                    continue
+            parsed = extract_input_fields(
+                rec,
+                norm_model,
+                fallback_day=fallback_day,
+                intent_tax=self.intent_tax,
+                source=source,
+            )
+            tid = parsed["trace_id"]
+            if not tid:
+                results[idx] = {"index": idx, "trace_id": None, "status": "rejected", "error": "missing_trace_id"}
+                continue
+            if tid in seen_batch_tids:
+                results[idx] = {
+                    "index": idx,
+                    "trace_id": tid,
+                    "status": "deduplicated",
+                    "deduplicated": True,
+                    "_dup_of_idx": seen_batch_tids[tid],
+                }
+                continue
+            seen_batch_tids[tid] = idx
+            frame, raw_len = compress_record_line(rec, level=self.cfg.zstd_level)
+            candidates.append(
+                {
+                    "index": idx,
+                    "trace_id": tid,
+                    "parsed": parsed,
+                    "frame": frame,
+                    "raw_len": raw_len,
+                }
+            )
+
+        inserted_cnt = 0
+        dedup_cnt = 0
+        rejected_cnt = sum(1 for r in results if r is not None and r["status"] == "rejected")
+
+        if candidates:
+            tids = [c["trace_id"] for c in candidates]
+            with self._local_lock, self.db.transaction() as conn:
+                existing_rows = conn.execute(
+                    """
+                    SELECT input_id, trace_id, input_file_id
+                    FROM public.eval_inputs
+                    WHERE product = %s AND model = %s AND trace_id = ANY(%s)
+                    FOR UPDATE
+                    """,
+                    (self.cfg.product, norm_model, tids),
+                ).fetchall()
+                existing_by_tid = {str(r["trace_id"]): r for r in existing_rows}
+
+                # Count within-batch dup hits per trace_id
+                batch_dup_extra: dict[str, int] = {}
+                for r in results:
+                    if r is not None and r.get("_dup_of_idx") is not None and r.get("trace_id"):
+                        t = str(r["trace_id"])
+                        batch_dup_extra[t] = batch_dup_extra.get(t, 0) + 1
+
+                dup_updates: list[tuple[int, int]] = []
+                to_write_by_day: dict[date, list[dict[str, Any]]] = {}
+                tid_to_input_id: dict[str, int] = {}
+
+                for cand in candidates:
+                    tid = cand["trace_id"]
+                    ex = existing_by_tid.get(tid)
+                    if ex is not None and ex["input_file_id"] is not None:
+                        iid = int(ex["input_id"])
+                        tid_to_input_id[tid] = iid
+                        inc = 1 + batch_dup_extra.get(tid, 0)
+                        dup_updates.append((iid, inc))
+                        results[cand["index"]] = {
+                            "index": cand["index"],
+                            "trace_id": tid,
+                            "input_id": iid,
+                            "status": "deduplicated",
+                            "deduplicated": True,
+                        }
+                        dedup_cnt += 1
+                    else:
+                        to_write_by_day.setdefault(cand["parsed"]["biz_day"], []).append(cand)
+
+                if dup_updates:
+                    with conn.cursor() as cur:
+                        cur.executemany(
+                            """
+                            UPDATE public.eval_inputs
+                            SET extra = jsonb_set(
+                                    extra,
+                                    '{dup_count}',
+                                    to_jsonb(COALESCE((extra->>'dup_count')::int, 0) + %s),
+                                    true
+                                ),
+                                updated_at = now()
+                            WHERE input_id = %s
+                            """,
+                            [(inc, iid) for iid, inc in dup_updates],
+                        )
+
+                for biz_day, day_cands in sorted(to_write_by_day.items()):
+                    # Partition day_cands into packs respecting max_sessions_per_part
+                    idx_pos = 0
+                    while idx_pos < len(day_cands):
+                        first_sess = day_cands[idx_pos]["parsed"]["session_id"] or None
+                        pack = self._select_active_pack(
+                            conn,
+                            domain="daily",
+                            kind="input",
+                            model=norm_model,
+                            biz_day=biz_day,
+                            session_id=first_sess,
+                        )
+                        existing_sess: set[str] = set()
+                        sess_rows = conn.execute(
+                            "SELECT DISTINCT session_id FROM public.eval_inputs WHERE input_file_id = %s AND session_id <> ''",
+                            (pack["file_id"],),
+                        ).fetchall()
+                        existing_sess = {str(sr["session_id"]) for sr in sess_rows}
+
+                        max_sess = self.cfg.max_sessions_per_part
+                        cur_sess_cnt = int(pack["session_count"])
+                        chunk: list[dict[str, Any]] = []
+                        new_sess_added: set[str] = set()
+                        anon_sess_cnt = 0
+
+                        while idx_pos < len(day_cands):
+                            c = day_cands[idx_pos]
+                            sid = c["parsed"]["session_id"]
+                            is_new = False
+                            if sid:
+                                if sid not in existing_sess and sid not in new_sess_added:
+                                    is_new = True
+                            else:
+                                is_new = True
+                            if chunk and max_sess > 0 and is_new and (cur_sess_cnt + len(new_sess_added) + anon_sess_cnt >= max_sess):
+                                break
+                            chunk.append(c)
+                            if is_new:
+                                if sid:
+                                    new_sess_added.add(sid)
+                                else:
+                                    anon_sess_cnt += 1
+                            idx_pos += 1
+
+                        pack_path = self.cfg.data_root / pack["rel_path"]
+                        ptrs = append_frames_batch(pack_path, [c["frame"] for c in chunk], fsync=True)
+                        last_off, last_len = ptrs[-1]
+                        total_raw = sum(c["raw_len"] for c in chunk)
+                        added_sess_count = len(new_sess_added) + anon_sess_cnt
+
+                        conn.execute(
+                            """
+                            UPDATE public.pack_files
+                            SET committed_bytes = GREATEST(committed_bytes, %s),
+                                uncompressed_bytes = uncompressed_bytes + %s,
+                                record_count = record_count + %s,
+                                session_count = session_count + %s,
+                                updated_at = now()
+                            WHERE file_id = %s
+                            """,
+                            (last_off + last_len, total_raw, len(chunk), added_sess_count, pack["file_id"]),
+                        )
+
+                        for c, (off, ln) in zip(chunk, ptrs):
+                            p = c["parsed"]
+                            self._ensure_user(conn, p["user_id"], p["biz_day"], norm_model)
+                            row = conn.execute(
+                                """
+                                INSERT INTO public.eval_inputs (
+                                    product, model, trace_id, session_id, user_id, source, app_version,
+                                    runtime_mode, agent_id, batch_id, case_id, request_time, biz_day,
+                                    turn_index, session_round, is_multi_turn, question_text, question_norm, question_hash,
+                                    n_messages, n_observations, total_tokens, input_tokens, output_tokens, cache_read_tokens,
+                                    tool_count, latency_ms, answer_len, has_visual, visual_count,
+                                    task_category, subtask_category, intent_code, taxonomy_version, category_status,
+                                    has_input_blob, input_file_id, input_offset, input_len
+                                )
+                                VALUES (
+                                    %(product)s, %(model)s, %(trace_id)s, %(session_id)s, %(user_id)s, %(source)s, %(app_version)s,
+                                    %(runtime_mode)s, %(agent_id)s, %(batch_id)s, %(case_id)s, %(request_time)s, %(biz_day)s,
+                                    %(turn_index)s, %(session_round)s, %(is_multi_turn)s, %(question_text)s, %(question_norm)s, %(question_hash)s,
+                                    %(n_messages)s, %(n_observations)s, %(total_tokens)s, %(input_tokens)s, %(output_tokens)s, %(cache_read_tokens)s,
+                                    %(tool_count)s, %(latency_ms)s, %(answer_len)s, %(has_visual)s, %(visual_count)s,
+                                    %(task_category)s, %(subtask_category)s, %(intent_code)s, %(taxonomy_version)s, %(category_status)s,
+                                    TRUE, %(file_id)s, %(offset)s, %(length)s
+                                )
+                                ON CONFLICT (product, model, trace_id) DO UPDATE SET
+                                    has_input_blob = TRUE,
+                                    input_file_id = EXCLUDED.input_file_id,
+                                    input_offset = EXCLUDED.input_offset,
+                                    input_len = EXCLUDED.input_len,
+                                    question_text = COALESCE(EXCLUDED.question_text, public.eval_inputs.question_text),
+                                    total_tokens = COALESCE(EXCLUDED.total_tokens, public.eval_inputs.total_tokens),
+                                    tool_count = GREATEST(EXCLUDED.tool_count, public.eval_inputs.tool_count),
+                                    updated_at = now()
+                                RETURNING input_id
+                                """,
+                                {**p, "file_id": pack["file_id"], "offset": off, "length": ln},
+                            ).fetchone()
+                            iid = int(row["input_id"])
+                            tid_to_input_id[c["trace_id"]] = iid
+                            dup_extra = batch_dup_extra.get(c["trace_id"], 0)
+                            if dup_extra > 0:
+                                conn.execute(
+                                    """
+                                    UPDATE public.eval_inputs
+                                    SET extra = jsonb_set(
+                                            extra,
+                                            '{dup_count}',
+                                            to_jsonb(COALESCE((extra->>'dup_count')::int, 0) + %s),
+                                            true
+                                        )
+                                    WHERE input_id = %s
+                                    """,
+                                    (dup_extra, iid),
+                                )
+                            results[c["index"]] = {
+                                "index": c["index"],
+                                "trace_id": c["trace_id"],
+                                "input_id": iid,
+                                "status": "inserted",
+                                "deduplicated": False,
+                            }
+                            inserted_cnt += 1
+
+                # Finalize within-batch dup items
+                for r in results:
+                    if r is not None and r.pop("_dup_of_idx", None) is not None:
+                        t = r.get("trace_id")
+                        if t in tid_to_input_id:
+                            r["input_id"] = tid_to_input_id[t]
+                        dedup_cnt += 1
+
+        return {
+            "count": len(records),
+            "inserted": inserted_cnt,
+            "deduplicated": dedup_cnt,
+            "rejected": rejected_cnt,
+            "items": [r for r in results if r is not None],
+        }
+
     # ------------------------------------------------------------------ Step 2: Claim, Lease & Commit Output
 
     def _claim_batch(
@@ -419,7 +704,7 @@ class DataCore:
             "model = ANY(%s)",
             "NOT is_deleted",
             "has_input_blob",
-            "(eval_status = 'pending' OR (eval_status = 'claimed' AND lease_expires_at < %s))",
+            "(eval_status = 'pending' OR (eval_status IN ('claimed', 'retrying') AND (lease_expires_at IS NULL OR lease_expires_at < %s)))",
         ]
         params: list[Any] = [models, now]
         if biz_day is not None:
@@ -533,11 +818,11 @@ class DataCore:
                         COUNT(*) AS total,
                         COUNT(*) FILTER (
                             WHERE eval_status IN ('evaluated', 'skipped', 'failed')
-                               OR (eval_status = 'claimed' AND lease_expires_at >= %s)
+                               OR (eval_status IN ('claimed', 'retrying') AND lease_expires_at >= %s)
                         ) AS prog,
                         COUNT(*) FILTER (
                             WHERE eval_status = 'pending'
-                               OR (eval_status = 'claimed' AND lease_expires_at < %s)
+                               OR (eval_status IN ('claimed', 'retrying') AND (lease_expires_at IS NULL OR lease_expires_at < %s))
                         ) AS claimable
                     FROM public.eval_inputs
                     WHERE model = ANY(%s)
@@ -757,7 +1042,7 @@ class DataCore:
                 if it["status"] == "skipped":
                     db_status, resp_status, lease_exp = "skipped", "skipped", None
                 elif it["retry_after_seconds"] > 0 and attempts < it["max_attempts"]:
-                    db_status, resp_status = "claimed", "retrying"
+                    db_status, resp_status = "retrying", "retrying"
                     lease_exp = now + timedelta(seconds=it["retry_after_seconds"])
                 else:
                     db_status, resp_status, lease_exp = "failed", "failed", None
@@ -840,7 +1125,7 @@ class DataCore:
             st = row["eval_status"]
             if st in db_status_set:
                 return True
-            if include_retrying and st == "claimed" and row["claimed_by"] is None:
+            if include_retrying and (st == "retrying" or (st == "claimed" and row["claimed_by"] is None)):
                 return True
             return False
 
@@ -1155,7 +1440,7 @@ class DataCore:
         model: str,
         *,
         compact_record: dict[str, Any] | None = None,
-        evaluator_version: str = "v1",
+        evaluator_version: str | None = None,
         judge_model: str | None = None,
         eval_duration_ms: float | None = None,
         eval_cost_usd: float | None = None,
@@ -1310,8 +1595,8 @@ class DataCore:
                         model,
                         item["trace_id"],
                         inp["biz_day"],
-                        evaluator_version or item["evaluator_version"],
-                        judge_model or item["judge_model"],
+                        clean_str(evaluator_version) or item["evaluator_version"] or "legacy",
+                        clean_str(judge_model) or item["judge_model"],
                         item["evaluated_at"],
                         eval_duration_ms,
                         eval_cost_usd,
@@ -1663,7 +1948,7 @@ class DataCore:
 
         with self.db.connection() as conn:
             # 1. Inputs + latest outputs + 6-bucket queue stats via single GROUPING SETS scan
-            main_params: list[Any] = [now, now, now]
+            main_params: list[Any] = [now, now, now, now]
             if filter_models:
                 main_params.append(filter_models)
             main_rows = conn.execute(
@@ -1686,7 +1971,7 @@ class DataCore:
                         WHERE i.has_input_blob
                           AND (
                               i.eval_status = 'pending'
-                              OR (i.eval_status = 'claimed' AND (i.lease_expires_at IS NULL OR i.lease_expires_at < %s))
+                              OR (i.eval_status IN ('claimed', 'retrying') AND (i.lease_expires_at IS NULL OR i.lease_expires_at < %s))
                           )
                     )::BIGINT AS q_pending,
                     COUNT(*) FILTER (
@@ -1697,9 +1982,10 @@ class DataCore:
                     )::BIGINT AS q_claimed,
                     COUNT(*) FILTER (
                         WHERE i.has_input_blob
-                          AND i.eval_status = 'claimed'
-                          AND i.claimed_by IS NULL
-                          AND i.lease_expires_at >= %s
+                          AND (
+                              (i.eval_status = 'retrying' AND i.lease_expires_at >= %s)
+                              OR (i.eval_status = 'claimed' AND i.claimed_by IS NULL AND i.lease_expires_at >= %s)
+                          )
                     )::BIGINT AS q_retrying,
                     COUNT(*) FILTER (WHERE i.has_input_blob AND i.eval_status = 'failed')::BIGINT AS q_failed,
                     COUNT(*) FILTER (WHERE i.has_input_blob AND i.eval_status = 'skipped')::BIGINT AS q_skipped
@@ -1871,6 +2157,72 @@ class DataCore:
 
     # ------------------------------------------------------------------ Step 4 & Step 3 Updates
 
+    def list_pending_categories(
+        self,
+        *,
+        models: list[str] | None = None,
+        biz_day_from: date | str | None = None,
+        biz_day_to: date | str | None = None,
+        dates: list[date | str] | None = None,
+        skip_hex32: bool = True,
+        include_empty: bool = False,
+        limit: int = 500,
+    ) -> list[dict[str, Any]]:
+        """List eval_inputs waiting for Step 4 task/subtask category backfill."""
+        filter_models = list(dict.fromkeys(str(m).strip() for m in (models or []) if str(m).strip())) or None
+        d_from = _parse_iso_day(biz_day_from, "biz_day_from")
+        d_to = _parse_iso_day(biz_day_to, "biz_day_to")
+        d_list = [_parse_iso_day(d, "dates") for d in (dates or []) if d not in (None, "")]
+        d_list = [d for d in d_list if d is not None] or None
+        lim = max(1, min(_strict_int(limit, "limit"), 5000))
+        statuses = ["pending", "empty"] if include_empty else ["pending"]
+
+        clauses = [
+            "product = %s",
+            "NOT is_deleted",
+            "category_status = ANY(%s)",
+            "(task_category IS NULL OR task_category = '')",
+        ]
+        params: list[Any] = [self.cfg.product, statuses]
+        if filter_models:
+            clauses.append("model = ANY(%s)")
+            params.append(filter_models)
+        if d_from is not None:
+            clauses.append("biz_day >= %s")
+            params.append(d_from)
+        if d_to is not None:
+            clauses.append("biz_day <= %s")
+            params.append(d_to)
+        if d_list:
+            clauses.append("biz_day = ANY(%s)")
+            params.append(d_list)
+        if skip_hex32:
+            # Skip legacy 32-char lowercase hex trace IDs containing at least one a-f letter
+            clauses.append("NOT (trace_id ~ '^[0-9a-f]{32}$' AND trace_id ~ '[a-f]')")
+        params.append(lim)
+
+        with self.db.connection() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT input_id, model, trace_id, biz_day, turn_index, request_time, category_status
+                FROM public.eval_inputs
+                WHERE {' AND '.join(clauses)}
+                ORDER BY biz_day DESC, input_id ASC
+                LIMIT %s
+                """,
+                params,
+            ).fetchall()
+
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            item = dict(r)
+            if isinstance(item.get("biz_day"), date):
+                item["biz_day"] = item["biz_day"].isoformat()
+            if isinstance(item.get("request_time"), datetime):
+                item["request_time"] = item["request_time"].isoformat()
+            out.append(item)
+        return out
+
     def update_category(
         self,
         *,
@@ -1879,50 +2231,772 @@ class DataCore:
         task_category: str | None,
         subtask_category: str | None,
         overwrite: bool = False,
+        taxonomy_version: str | None = None,
+        status: str | None = None,
     ) -> bool:
         """Step 4 authoritative classification backfill (by default fills empty only)."""
-        if self.intent_tax is not None:
-            intent_code, task_cat, sub_cat, tax_ver = self.intent_tax.resolve(task_category, subtask_category)
+        res = self.update_categories_batch(
+            [
+                {
+                    "model": model,
+                    "trace_id": trace_id,
+                    "task_category": task_category,
+                    "subtask_category": subtask_category,
+                    "taxonomy_version": taxonomy_version,
+                    "status": status,
+                }
+            ],
+            overwrite=overwrite,
+        )
+        return res["updated"] > 0
+
+    def update_categories_batch(
+        self,
+        items: list[dict[str, Any]],
+        *,
+        overwrite: bool = False,
+    ) -> dict[str, Any]:
+        """Single-transaction batch update for Step 4 intent categories & status."""
+        if not isinstance(items, list):
+            raise ValueError("items must be a list of {model, trace_id, ...}")
+        if not items:
+            return {"requested": 0, "updated": 0, "skipped": 0, "not_found": 0}
+        if len(items) > 1000:
+            raise ValueError("items length exceeds max 1000")
+
+        allowed_statuses = {"done", "empty", "skipped", "failed"}
+        prepared: list[dict[str, Any]] = []
+        for it in items:
+            if not isinstance(it, dict):
+                raise ValueError("each item must be a JSON object")
+            m = str(it.get("model") or "").strip()
+            tid = str(it.get("trace_id") or "").strip()
+            if not m or not tid:
+                raise ValueError("each item requires non-empty model and trace_id")
+            raw_task = it.get("task_category")
+            raw_sub = it.get("subtask_category")
+            explicit_tv = clean_str(it.get("taxonomy_version"))
+            explicit_st = clean_str(it.get("status"))
+            if explicit_st is not None and explicit_st not in allowed_statuses:
+                raise ValueError(f"Unsupported category status={explicit_st!r}; allowed={sorted(allowed_statuses)}")
+
+            if self.intent_tax is not None:
+                intent_code, task_cat, sub_cat, tax_ver = self.intent_tax.resolve(raw_task, raw_sub)
+            else:
+                intent_code, task_cat, sub_cat, tax_ver = None, clean_str(raw_task), clean_str(raw_sub), explicit_tv
+            if explicit_tv and (tax_ver is None or tax_ver == "v1"):
+                tax_ver = explicit_tv
+
+            eff_status = explicit_st or ("done" if (task_cat or sub_cat) else "empty")
+            prepared.append(
+                {
+                    "model": m,
+                    "trace_id": tid,
+                    "task_category": task_cat,
+                    "subtask_category": sub_cat,
+                    "intent_code": intent_code,
+                    "taxonomy_version": tax_ver,
+                    "status": eff_status,
+                }
+            )
+
+        updated = 0
+        skipped = 0
+        not_found = 0
+        with self.db.transaction() as conn:
+            for p in prepared:
+                prev = conn.execute(
+                    """
+                    SELECT input_id, biz_day, app_version, task_category, subtask_category, intent_code, category_status
+                    FROM public.eval_inputs
+                    WHERE product = %s AND model = %s AND trace_id = %s
+                    FOR UPDATE
+                    """,
+                    (self.cfg.product, p["model"], p["trace_id"]),
+                ).fetchone()
+                if prev is None:
+                    not_found += 1
+                    continue
+
+                new_task = p["task_category"] if (overwrite or not prev["task_category"]) else prev["task_category"]
+                new_sub = p["subtask_category"] if (overwrite or not prev["subtask_category"]) else prev["subtask_category"]
+                new_intent = p["intent_code"] if (overwrite or not prev["intent_code"]) else prev["intent_code"]
+                new_status = p["status"]
+                if prev["category_status"] == "done" and not overwrite and new_status in ("empty", "skipped"):
+                    skipped += 1
+                    continue
+
+                row = conn.execute(
+                    """
+                    UPDATE public.eval_inputs
+                    SET task_category = CASE WHEN %s OR task_category IS NULL THEN %s ELSE task_category END,
+                        subtask_category = CASE WHEN %s OR subtask_category IS NULL THEN %s ELSE subtask_category END,
+                        intent_code = CASE WHEN %s OR intent_code IS NULL THEN %s ELSE intent_code END,
+                        taxonomy_version = CASE WHEN %s OR taxonomy_version IS NULL THEN %s ELSE taxonomy_version END,
+                        category_status = %s,
+                        category_updated_at = now(),
+                        updated_at = now()
+                    WHERE input_id = %s
+                    RETURNING input_id, biz_day, app_version, task_category, subtask_category, intent_code, category_status
+                    """,
+                    (
+                        overwrite, p["task_category"],
+                        overwrite, p["subtask_category"],
+                        overwrite, p["intent_code"],
+                        overwrite, p["taxonomy_version"],
+                        new_status,
+                        prev["input_id"],
+                    ),
+                ).fetchone()
+                updated += 1
+
+                if (
+                    row["task_category"] != prev["task_category"]
+                    or row["subtask_category"] != prev["subtask_category"]
+                    or row["intent_code"] != prev["intent_code"]
+                ):
+                    conn.execute(
+                        """
+                        INSERT INTO public.changes(
+                            db_epoch, entity_type, op, human_only,
+                            input_id, product, model, app_version, biz_day, trace_id
+                        )
+                        VALUES (%s, 'trace', 'upsert', FALSE, %s, %s, %s, %s, %s, %s)
+                        """,
+                        (
+                            self.db_epoch,
+                            row["input_id"],
+                            self.cfg.product,
+                            p["model"],
+                            row["app_version"],
+                            row["biz_day"],
+                            p["trace_id"],
+                        ),
+                    )
+        return {
+            "requested": len(items),
+            "updated": updated,
+            "skipped": skipped,
+            "not_found": not_found,
+        }
+
+    # ------------------------------------------------------------------ Step 3: Clustering HTTP APIs
+
+    @staticmethod
+    def _extract_problem_detail(doc: Any, scope: str, turn_index: int, problem_index: int) -> dict[str, Any]:
+        if not isinstance(doc, dict):
+            return {}
+        prob: dict[str, Any] = {}
+        if scope == "session":
+            probs = doc.get("session_problem")
+            if isinstance(probs, list) and 0 <= problem_index < len(probs) and isinstance(probs[problem_index], dict):
+                prob = probs[problem_index]
         else:
-            intent_code, task_cat, sub_cat, tax_ver = None, task_category, subtask_category, None
-        status = "done" if (task_cat or sub_cat) else "empty"
+            turns = doc.get("turns")
+            if isinstance(turns, list) and 0 <= turn_index < len(turns) and isinstance(turns[turn_index], dict):
+                raw_p = turns[turn_index].get("problem")
+                probs = raw_p if isinstance(raw_p, list) else ([raw_p] if isinstance(raw_p, dict) else [])
+                if 0 <= problem_index < len(probs) and isinstance(probs[problem_index], dict):
+                    prob = probs[problem_index]
+        if not prob:
+            return {}
+        return {
+            "definition": prob.get("definition"),
+            "problem_phenomena": prob.get("problem_phenomena"),
+            "reason": prob.get("reason"),
+            "severity_reason": prob.get("severity_reason"),
+            "evidence": prob.get("evidence"),
+        }
+
+    def claim_pending_clusters(
+        self,
+        *,
+        model: str | None = None,
+        models: list[str] | None = None,
+        worker_id: str = "cluster-worker",
+        mode: str = "l3",
+        l3_leaves: list[str] | None = None,
+        force_l4: bool = False,
+        limit: int = 500,
+        lease_seconds: int = 900,
+        include_payload: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Atomically claim unclustered (L3) or L4-eligible `eval_problems` via FOR UPDATE SKIP LOCKED."""
+        target_models = _normalize_models(model, models)
+        worker = str(worker_id or "cluster-worker").strip() or "cluster-worker"
+        mode_norm = str(mode or "l3").strip().lower()
+        if mode_norm not in ("l3", "l4"):
+            raise ValueError(f"Unsupported mode={mode!r}; expected 'l3' or 'l4'")
+        lim = max(1, min(_strict_int(limit, "limit"), 2000))
+        lease_sec = max(30, min(_strict_int(lease_seconds, "lease_seconds"), 86400))
+        leaves = [str(x).strip() for x in (l3_leaves or []) if str(x).strip()]
+        if mode_norm == "l4" and not leaves:
+            raise ValueError("l3_leaves is required when mode='l4'")
+
+        now = datetime.now(timezone.utc)
+        expires = now + timedelta(seconds=lease_sec)
+
+        if mode_norm == "l3":
+            where_sql = """
+                p.model = ANY(%s)
+                AND o.is_latest = TRUE
+                AND NOT i.is_deleted
+                AND p.cluster_code IS NULL
+                AND (
+                    p.cluster_status = 'pending'
+                    OR (p.cluster_status = 'claimed' AND (p.cluster_lease_expires_at IS NULL OR p.cluster_lease_expires_at < %s))
+                )
+            """
+            pick_params: list[Any] = [target_models, now, lim]
+        else:
+            where_sql = """
+                p.model = ANY(%s)
+                AND o.is_latest = TRUE
+                AND NOT i.is_deleted
+                AND p.l3_leaf = ANY(%s)
+                AND (%s OR p.l4_subleaf IS NULL)
+                AND p.cluster_status NOT IN ('unregistered', 'failed')
+                AND NOT (p.cluster_status = 'claimed' AND p.cluster_lease_expires_at >= %s)
+            """
+            pick_params = [target_models, leaves, bool(force_l4), now, lim]
 
         with self.db.transaction() as conn:
-            row = conn.execute(
+            rows = conn.execute(
+                f"""
+                WITH picked AS (
+                    SELECT p.problem_id
+                    FROM public.eval_problems p
+                    JOIN public.eval_outputs o ON o.output_id = p.output_id
+                    JOIN public.eval_inputs i ON i.input_id = p.input_id
+                    WHERE {where_sql}
+                    ORDER BY p.problem_id ASC
+                    LIMIT %s
+                    FOR UPDATE OF p SKIP LOCKED
+                ),
+                claimed AS (
+                    UPDATE public.eval_problems p
+                    SET cluster_status = 'claimed',
+                        cluster_claimed_by = %s,
+                        cluster_lease_expires_at = %s,
+                        cluster_attempts = p.cluster_attempts + 1
+                    FROM picked
+                    WHERE p.problem_id = picked.problem_id
+                    RETURNING p.problem_id, p.output_id, p.input_id, p.model, p.biz_day,
+                              p.trace_id, p.scope, p.turn_index, p.problem_index,
+                              p.severity, p.component, p.component_family, p.label,
+                              p.cluster_code, p.l3_leaf, p.l4_subleaf, p.is_edge,
+                              p.cluster_attempts, p.cluster_lease_expires_at
+                )
+                SELECT c.*,
+                       o.attr_offset, o.attr_len, pf.rel_path AS attr_rel,
+                       i.session_id, i.user_id, i.batch_id, i.case_id,
+                       i.request_time, i.question_text
+                FROM claimed c
+                JOIN public.eval_outputs o ON o.output_id = c.output_id
+                JOIN public.eval_inputs i ON i.input_id = c.input_id
+                LEFT JOIN public.pack_files pf ON pf.file_id = o.attr_file_id
+                ORDER BY c.problem_id ASC
+                """,
+                [*pick_params, worker, expires],
+            ).fetchall()
+
+        out: list[dict[str, Any]] = []
+        attr_cache: dict[tuple[str, int, int], Any] = {}
+        for r in rows:
+            item = dict(r)
+            if isinstance(item.get("biz_day"), date):
+                item["biz_day"] = item["biz_day"].isoformat()
+            if isinstance(item.get("request_time"), datetime):
+                item["request_time"] = item["request_time"].isoformat()
+            if isinstance(item.get("cluster_lease_expires_at"), datetime):
+                item["cluster_lease_expires_at"] = item["cluster_lease_expires_at"].isoformat()
+            if include_payload:
+                rel = item.get("attr_rel")
+                off = item.get("attr_offset")
+                ln = item.get("attr_len")
+                if rel and off is not None and ln:
+                    key = (str(rel), int(off), int(ln))
+                    if key not in attr_cache:
+                        try:
+                            attr_cache[key] = pread_json(self.cfg.data_root / key[0], key[1], key[2])
+                        except Exception:  # noqa: BLE001
+                            attr_cache[key] = None
+                    item["problem_detail"] = self._extract_problem_detail(
+                        attr_cache[key],
+                        str(item.get("scope") or "turn"),
+                        int(item.get("turn_index") or 0),
+                        int(item.get("problem_index") or 0),
+                    )
+                else:
+                    item["problem_detail"] = {}
+            out.append(item)
+        return out
+
+    def fail_problem_clusters(
+        self,
+        worker_id: str,
+        items: list[dict[str, Any]],
+        *,
+        max_attempts: int = 3,
+    ) -> list[dict[str, Any]]:
+        """Mark claimed `eval_problems` as `unregistered`, `failed`, or release back to `pending`."""
+        worker = str(worker_id or "").strip()
+        if not worker:
+            raise ValueError("worker_id is required")
+        default_max = max(1, _strict_int(max_attempts, "max_attempts"))
+        if not isinstance(items, list) or not items:
+            raise ValueError("items must be a non-empty list")
+        if len(items) > 1000:
+            raise ValueError("items length exceeds max 1000")
+
+        validated: list[dict[str, Any]] = []
+        for raw in items:
+            if not isinstance(raw, dict):
+                raise ValueError("each item must be an object")
+            pid = _strict_int(raw.get("problem_id"), "items[].problem_id")
+            st = str(raw.get("status") or "").strip()
+            if st not in ("unregistered", "failed", "pending"):
+                raise ValueError(f"Unsupported items[].status={st!r}")
+            err = str(raw.get("error") or "")[:2000]
+            raw_max = raw.get("max_attempts")
+            eff_max = default_max if raw_max is None else max(1, _strict_int(raw_max, "max_attempts"))
+            validated.append({"problem_id": pid, "status": st, "error": err, "max_attempts": eff_max})
+
+        results: list[dict[str, Any]] = []
+        with self.db.transaction() as conn:
+            for it in validated:
+                row = conn.execute(
+                    """
+                    SELECT problem_id, cluster_status, cluster_claimed_by, cluster_attempts
+                    FROM public.eval_problems
+                    WHERE problem_id = %s
+                    FOR UPDATE
+                    """,
+                    (it["problem_id"],),
+                ).fetchone()
+                if row is None or (row["cluster_status"] == "claimed" and row["cluster_claimed_by"] not in (None, worker)):
+                    results.append(
+                        {
+                            "problem_id": it["problem_id"],
+                            "applied": False,
+                            "cluster_status": row["cluster_status"] if row else None,
+                            "cluster_attempts": int(row["cluster_attempts"]) if row else 0,
+                        }
+                    )
+                    continue
+
+                attempts = int(row["cluster_attempts"])
+                if it["status"] == "unregistered":
+                    next_st, next_attempts = "unregistered", attempts
+                elif it["status"] == "pending":
+                    next_st, next_attempts = "pending", max(0, attempts - 1)
+                elif attempts >= it["max_attempts"]:
+                    next_st, next_attempts = "failed", attempts
+                else:
+                    next_st, next_attempts = "pending", attempts
+
+                conn.execute(
+                    """
+                    UPDATE public.eval_problems
+                    SET cluster_status = %s,
+                        cluster_claimed_by = NULL,
+                        cluster_lease_expires_at = NULL,
+                        cluster_attempts = %s,
+                        cluster_error = %s
+                    WHERE problem_id = %s
+                    """,
+                    (next_st, next_attempts, it["error"] or None, it["problem_id"]),
+                )
+                results.append(
+                    {
+                        "problem_id": it["problem_id"],
+                        "applied": True,
+                        "cluster_status": next_st,
+                        "cluster_attempts": next_attempts,
+                    }
+                )
+        return results
+
+    def requeue_problem_clusters(
+        self,
+        *,
+        model: str | None = None,
+        models: list[str] | None = None,
+        statuses: list[str] | None = None,
+        problem_ids: list[int] | None = None,
+        limit: int = 5000,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Reset `unregistered` or `failed` eval_problems back to `pending`."""
+        allowed = {"unregistered", "failed", "clustered"}
+        req_statuses = list(dict.fromkeys(str(s).strip() for s in (statuses or ["unregistered", "failed"]) if str(s).strip()))
+        if not req_statuses or any(s not in allowed for s in req_statuses):
+            raise ValueError(f"Unsupported statuses={req_statuses!r}; allowed={sorted(allowed)}")
+        lim = max(1, min(_strict_int(limit, "limit"), 20000))
+        is_dry = bool(dry_run)
+
+        clauses = ["cluster_status = ANY(%s)"]
+        params: list[Any] = [req_statuses]
+        if model or models:
+            clauses.append("model = ANY(%s)")
+            params.append(_normalize_models(model, models))
+        if problem_ids is not None:
+            pids = _normalize_id_list(problem_ids, max_len=5000)
+            if not pids:
+                return {"requeued": 0, "problem_ids": [], "dry_run": is_dry}
+            clauses.append("problem_id = ANY(%s)")
+            params.append(pids)
+        params.append(lim)
+
+        ctx = self.db.connection() if is_dry else self.db.transaction()
+        with ctx as conn:
+            rows = conn.execute(
+                f"""
+                SELECT problem_id
+                FROM public.eval_problems
+                WHERE {' AND '.join(clauses)}
+                ORDER BY problem_id ASC
+                LIMIT %s
+                """,
+                params,
+            ).fetchall()
+            target_ids = [int(r["problem_id"]) for r in rows]
+            if target_ids and not is_dry:
+                conn.execute(
+                    """
+                    UPDATE public.eval_problems
+                    SET cluster_status = 'pending',
+                        cluster_claimed_by = NULL,
+                        cluster_lease_expires_at = NULL,
+                        cluster_attempts = 0,
+                        cluster_error = NULL
+                    WHERE problem_id = ANY(%s)
+                    """,
+                    (target_ids,),
+                )
+        return {"requeued": len(target_ids), "problem_ids": target_ids, "dry_run": is_dry}
+
+    def publish_cluster_tree(
+        self,
+        *,
+        model: str,
+        tree_doc: dict[str, Any],
+        release_tag: str | None = None,
+        verify_doc: dict[str, Any] | None = None,
+        manifest_doc: dict[str, Any] | None = None,
+        artifact_rel_dir: str | None = None,
+        set_current: bool = True,
+    ) -> dict[str, Any]:
+        """Publish cluster tree & nodes atomically into PG `cluster_trees` + `cluster_nodes`."""
+        from .etl.migrate_cluster import _flatten_cluster_nodes
+
+        norm_model = validate_model_name(model)
+        if not isinstance(tree_doc, dict):
+            raise ValueError("tree_doc must be a JSON object")
+        meta = tree_doc.get("meta") if isinstance(tree_doc.get("meta"), dict) else {}
+        vdoc = verify_doc if isinstance(verify_doc, dict) else {}
+        mdoc = manifest_doc if isinstance(manifest_doc, dict) else {}
+        pv = mdoc.get("pipeline_version")
+        version = str(meta.get("pipeline_version") or (pv.get("version") if isinstance(pv, dict) else pv) or "unknown")
+        tax_desc = pv.get("taxonomy") if isinstance(pv, dict) else None
+        gen_dt = parse_timestamp(meta.get("generated_at")) or datetime.now(timezone.utc)
+        tag = clean_str(release_tag) or f"v{version}_{gen_dt.strftime('%Y%m%d')}"
+        rel_dir = clean_str(artifact_rel_dir) or f"cluster_tree/{norm_model}/{tag}"
+        nodes = _flatten_cluster_nodes(tree_doc)
+
+        with self.db.transaction() as conn:
+            if set_current:
+                conn.execute(
+                    "UPDATE public.cluster_trees SET is_current = FALSE WHERE product = %s AND model = %s AND is_current",
+                    (self.cfg.product, norm_model),
+                )
+            trow = conn.execute(
                 """
-                UPDATE public.eval_inputs
-                SET task_category = CASE WHEN %s OR task_category IS NULL THEN %s ELSE task_category END,
-                    subtask_category = CASE WHEN %s OR subtask_category IS NULL THEN %s ELSE subtask_category END,
-                    intent_code = CASE WHEN %s OR intent_code IS NULL THEN %s ELSE intent_code END,
-                    taxonomy_version = CASE WHEN %s OR taxonomy_version IS NULL THEN %s ELSE taxonomy_version END,
-                    category_status = %s,
-                    category_updated_at = now(),
-                    updated_at = now()
-                WHERE product = %s AND model = %s AND trace_id = %s
-                RETURNING input_id, biz_day, app_version
+                INSERT INTO public.cluster_trees(
+                    product, model, version, release_tag, taxonomy_desc, is_current, total_items, total_traces,
+                    total_sessions, leaf_count, verify_errors, verify_mismatch, edge_flagged,
+                    data_cutoff, artifact_rel_dir, generated_at, extra
+                )
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                ON CONFLICT (product, model, release_tag) DO UPDATE SET
+                    version          = EXCLUDED.version,
+                    taxonomy_desc    = COALESCE(EXCLUDED.taxonomy_desc, public.cluster_trees.taxonomy_desc),
+                    is_current       = EXCLUDED.is_current,
+                    total_items      = EXCLUDED.total_items,
+                    total_traces     = EXCLUDED.total_traces,
+                    total_sessions   = EXCLUDED.total_sessions,
+                    leaf_count       = EXCLUDED.leaf_count,
+                    verify_errors    = EXCLUDED.verify_errors,
+                    verify_mismatch  = EXCLUDED.verify_mismatch,
+                    edge_flagged     = EXCLUDED.edge_flagged,
+                    data_cutoff      = COALESCE(EXCLUDED.data_cutoff, public.cluster_trees.data_cutoff),
+                    artifact_rel_dir = EXCLUDED.artifact_rel_dir,
+                    generated_at     = EXCLUDED.generated_at,
+                    extra            = EXCLUDED.extra
+                RETURNING tree_id
                 """,
                 (
-                    overwrite, task_cat,
-                    overwrite, sub_cat,
-                    overwrite, intent_code,
-                    overwrite, tax_ver,
-                    status,
-                    self.cfg.product, model, trace_id,
+                    self.cfg.product,
+                    norm_model,
+                    version,
+                    tag,
+                    tax_desc,
+                    bool(set_current),
+                    int(meta.get("total_items") or vdoc.get("total") or 0),
+                    int(meta.get("total_traces") or 0),
+                    int(meta.get("total_sessions") or 0),
+                    int(vdoc.get("leaves") or 0),
+                    int(vdoc.get("errors") or 0),
+                    int(vdoc.get("locator_mismatch") or 0),
+                    int(meta.get("edge_flagged") or 0),
+                    clean_str(meta.get("data_cutoff")),
+                    rel_dir,
+                    gen_dt,
+                    Jsonb({"mechanism_rollup": tree_doc.get("mechanism_rollup"), "tag_rollup": tree_doc.get("tag_rollup")}),
                 ),
             ).fetchone()
-            if not row:
-                return False
-            conn.execute(
-                """
-                INSERT INTO public.changes(
-                    db_epoch, entity_type, op, human_only,
-                    input_id, product, model, app_version, biz_day, trace_id
+            tree_id = int(trow["tree_id"])
+            conn.execute("DELETE FROM public.cluster_nodes WHERE tree_id = %s", (tree_id,))
+            with conn.cursor() as cur:
+                cur.executemany(
+                    """
+                    INSERT INTO public.cluster_nodes(
+                        tree_id, code, parent_code, level, sort_order,
+                        name_zh, name_en, plain_desc, definition, include_rule, exclude_rule,
+                        legacy_code, mechanism, item_count, trace_count, session_count,
+                        share, severity_dist, components, tags
+                    )
+                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                    """,
+                    [
+                        (
+                            tree_id, n["code"], n["parent_code"], n["level"], n["sort_order"],
+                            n["name_zh"], n["name_en"], n["plain_desc"], n["definition"],
+                            n["include_rule"], n["exclude_rule"], n["legacy_code"], n["mechanism"],
+                            n["item_count"], n["trace_count"], n["session_count"], n["share"],
+                            Jsonb(n["severity_dist"]), n["components"], n["tags"],
+                        )
+                        for n in nodes
+                    ],
                 )
-                VALUES (%s, 'trace', 'upsert', FALSE, %s, %s, %s, %s, %s, %s)
+        return {
+            "tree_id": tree_id,
+            "model": norm_model,
+            "version": version,
+            "release_tag": tag,
+            "is_current": bool(set_current),
+            "nodes": len(nodes),
+            "artifact_rel_dir": rel_dir,
+        }
+
+    # ------------------------------------------------------------------ Full-Lifecycle Status Queries
+
+    @staticmethod
+    def _format_trace_status_row(r: dict[str, Any]) -> dict[str, Any]:
+        total_probs = int(r.get("problem_count") or 0)
+        clustered_probs = int(r.get("clustered_problems") or 0)
+        has_output = r.get("latest_output_id") is not None
+        is_clustered = bool(has_output and (total_probs == 0 or clustered_probs >= total_probs))
+        return {
+            "input_id": int(r["input_id"]),
+            "model": r["model"],
+            "trace_id": r["trace_id"],
+            "session_id": r.get("session_id") or "",
+            "user_id": r.get("user_id") or "",
+            "biz_day": r["biz_day"].isoformat() if isinstance(r.get("biz_day"), date) else r.get("biz_day"),
+            "source": r.get("source") or "prelaunch",
+            "eval_status": r.get("eval_status"),
+            "eval_attempts": int(r.get("eval_attempts") or 0),
+            "eval_error": r.get("eval_error"),
+            "is_deleted": bool(r.get("is_deleted")),
+            "is_attributed": has_output,
+            "latest_output_id": int(r["latest_output_id"]) if has_output else None,
+            "evaluator_version": r.get("evaluator_version"),
+            "judge_model": r.get("judge_model"),
+            "evaluated_at": r["evaluated_at"].isoformat() if isinstance(r.get("evaluated_at"), datetime) else r.get("evaluated_at"),
+            "max_severity": r.get("max_severity"),
+            "problem_count": total_probs,
+            "clustered_problems": clustered_probs,
+            "unclustered_problems": max(0, total_probs - clustered_probs),
+            "is_clustered": is_clustered,
+            "has_hr_attr": bool(r.get("has_hr_attr")),
+            "has_hr_compact": bool(r.get("has_hr_compact")),
+            "category_status": r.get("category_status"),
+            "task_category": r.get("task_category"),
+            "subtask_category": r.get("subtask_category"),
+            "taxonomy_version": r.get("taxonomy_version"),
+        }
+
+    def get_trace_statuses(
+        self,
+        *,
+        models: list[str] | None = None,
+        biz_day_from: date | str | None = None,
+        biz_day_to: date | str | None = None,
+        eval_status: str | None = None,
+        is_attributed: bool | None = None,
+        is_clustered: bool | None = None,
+        has_human_read: bool | None = None,
+        category_status: str | None = None,
+        include_deleted: bool = False,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """Query per-trace full lifecycle status across eval, clustering, human_read, and category."""
+        lim = max(1, min(_strict_int(limit, "limit"), 500))
+        off = max(0, _strict_int(offset, "offset"))
+        d_from = _parse_iso_day(biz_day_from, "biz_day_from")
+        d_to = _parse_iso_day(biz_day_to, "biz_day_to")
+        filter_models = list(dict.fromkeys(str(m).strip() for m in (models or []) if str(m).strip())) or None
+
+        clauses = ["i.product = %s"]
+        params: list[Any] = [self.cfg.product]
+        if not include_deleted:
+            clauses.append("NOT i.is_deleted")
+        if filter_models:
+            clauses.append("i.model = ANY(%s)")
+            params.append(filter_models)
+        if d_from is not None:
+            clauses.append("i.biz_day >= %s")
+            params.append(d_from)
+        if d_to is not None:
+            clauses.append("i.biz_day <= %s")
+            params.append(d_to)
+        if eval_status:
+            clauses.append("i.eval_status = %s")
+            params.append(str(eval_status).strip())
+        if category_status:
+            clauses.append("i.category_status = %s")
+            params.append(str(category_status).strip())
+        if is_attributed is True:
+            clauses.append("o.output_id IS NOT NULL")
+        elif is_attributed is False:
+            clauses.append("o.output_id IS NULL")
+        if is_clustered is True:
+            clauses.append("o.output_id IS NOT NULL AND (o.problem_count = 0 OR COALESCE(pc.clustered_problems, 0) >= o.problem_count)")
+        elif is_clustered is False:
+            clauses.append("o.output_id IS NOT NULL AND o.problem_count > 0 AND COALESCE(pc.clustered_problems, 0) < o.problem_count")
+        if has_human_read is True:
+            clauses.append("COALESCE(hr.has_hr_attr, FALSE)")
+        elif has_human_read is False:
+            clauses.append("NOT COALESCE(hr.has_hr_attr, FALSE)")
+
+        where_sql = " AND ".join(clauses)
+        base_from = """
+            FROM public.eval_inputs i
+            LEFT JOIN public.eval_outputs o ON o.input_id = i.input_id AND o.is_latest = TRUE
+            LEFT JOIN LATERAL (
+                SELECT COUNT(*) FILTER (WHERE p.cluster_code IS NOT NULL)::INT AS clustered_problems
+                FROM public.eval_problems p
+                WHERE p.output_id = o.output_id
+            ) pc ON o.output_id IS NOT NULL
+            LEFT JOIN LATERAL (
+                SELECT
+                    BOOL_OR(h.target_kind = 'attribution' AND h.status = 'done') AS has_hr_attr,
+                    BOOL_OR(h.target_kind = 'compact' AND h.status = 'done') AS has_hr_compact
+                FROM public.human_read_overlays h
+                WHERE h.output_id = o.output_id
+            ) hr ON o.output_id IS NOT NULL
+        """
+        with self.db.connection() as conn:
+            total = int(conn.execute(f"SELECT COUNT(*) AS cnt {base_from} WHERE {where_sql}", params).fetchone()["cnt"])
+            rows = conn.execute(
+                f"""
+                SELECT
+                    i.input_id, i.model, i.trace_id, i.session_id, i.user_id, i.biz_day, i.source,
+                    i.eval_status, i.eval_attempts, i.eval_error, i.is_deleted,
+                    i.category_status, i.task_category, i.subtask_category, i.taxonomy_version,
+                    o.output_id AS latest_output_id, o.evaluator_version, o.judge_model,
+                    o.evaluated_at, o.max_severity, o.problem_count,
+                    COALESCE(pc.clustered_problems, 0) AS clustered_problems,
+                    COALESCE(hr.has_hr_attr, FALSE) AS has_hr_attr,
+                    COALESCE(hr.has_hr_compact, FALSE) AS has_hr_compact
+                {base_from}
+                WHERE {where_sql}
+                ORDER BY i.biz_day DESC, i.input_id DESC
+                LIMIT %s OFFSET %s
                 """,
-                (self.db_epoch, row["input_id"], self.cfg.product, model, row["app_version"], row["biz_day"], trace_id),
-            )
-            return True
+                [*params, lim, off],
+            ).fetchall()
+
+        return {
+            "total": total,
+            "limit": lim,
+            "offset": off,
+            "items": [self._format_trace_status_row(r) for r in rows],
+        }
+
+    def batch_trace_statuses(
+        self,
+        *,
+        input_ids: list[int] | None = None,
+        items: list[dict[str, Any]] | None = None,
+        include_deleted: bool = False,
+    ) -> dict[str, Any]:
+        """Batch lookup full lifecycle status by `input_ids` or `[{model, trace_id}]`."""
+        has_ids = input_ids is not None
+        has_items = items is not None
+        if has_ids == has_items:
+            raise ValueError("exactly one of input_ids or items is required")
+
+        del_filter = "" if include_deleted else " AND NOT i.is_deleted"
+        select_cols = """
+            SELECT
+                i.input_id, i.model, i.trace_id, i.session_id, i.user_id, i.biz_day, i.source,
+                i.eval_status, i.eval_attempts, i.eval_error, i.is_deleted,
+                i.category_status, i.task_category, i.subtask_category, i.taxonomy_version,
+                o.output_id AS latest_output_id, o.evaluator_version, o.judge_model,
+                o.evaluated_at, o.max_severity, o.problem_count,
+                COALESCE(pc.clustered_problems, 0) AS clustered_problems,
+                COALESCE(hr.has_hr_attr, FALSE) AS has_hr_attr,
+                COALESCE(hr.has_hr_compact, FALSE) AS has_hr_compact
+            FROM public.eval_inputs i
+            LEFT JOIN public.eval_outputs o ON o.input_id = i.input_id AND o.is_latest = TRUE
+            LEFT JOIN LATERAL (
+                SELECT COUNT(*) FILTER (WHERE p.cluster_code IS NOT NULL)::INT AS clustered_problems
+                FROM public.eval_problems p
+                WHERE p.output_id = o.output_id
+            ) pc ON o.output_id IS NOT NULL
+            LEFT JOIN LATERAL (
+                SELECT
+                    BOOL_OR(h.target_kind = 'attribution' AND h.status = 'done') AS has_hr_attr,
+                    BOOL_OR(h.target_kind = 'compact' AND h.status = 'done') AS has_hr_compact
+                FROM public.human_read_overlays h
+                WHERE h.output_id = o.output_id
+            ) hr ON o.output_id IS NOT NULL
+        """
+        with self.db.connection() as conn:
+            if has_ids:
+                ids = list(dict.fromkeys(_normalize_id_list(input_ids, max_len=2000)))
+                if not ids:
+                    return {"items": [], "missing_count": 0}
+                rows = conn.execute(
+                    f"{select_cols} WHERE i.input_id = ANY(%s){del_filter}",
+                    (ids,),
+                ).fetchall()
+                by_id = {int(r["input_id"]): self._format_trace_status_row(r) for r in rows}
+                ordered = [by_id[iid] for iid in ids if iid in by_id]
+                missing = sum(1 for iid in ids if iid not in by_id)
+                return {"items": ordered, "missing_count": missing}
+
+            keys = _normalize_trace_items(items, max_len=2000)
+            payload = [{"model": m, "trace_id": t} for m, t in keys]
+            rows = conn.execute(
+                f"""
+                WITH req AS (
+                    SELECT x.model, x.trace_id
+                    FROM jsonb_to_recordset(%s::jsonb) AS x(model TEXT, trace_id TEXT)
+                )
+                {select_cols}
+                JOIN req r ON i.product = %s AND i.model = r.model AND i.trace_id = r.trace_id
+                WHERE TRUE{del_filter}
+                """,
+                (Jsonb(payload), self.cfg.product),
+            ).fetchall()
+            by_key = {(r["model"], r["trace_id"]): self._format_trace_status_row(r) for r in rows}
+            ordered = [by_key[k] for k in keys if k in by_key]
+            missing = sum(1 for k in keys if k not in by_key)
+            return {"items": ordered, "missing_count": missing}
 
     def bind_problem_clusters(
         self,
@@ -2000,6 +3074,10 @@ class DataCore:
                             l4_subleaf = s.l4_subleaf,
                             is_edge = s.is_edge,
                             tags = COALESCE(s.tags, p.tags),
+                            cluster_status = 'clustered',
+                            cluster_claimed_by = NULL,
+                            cluster_lease_expires_at = NULL,
+                            cluster_error = NULL,
                             clustered_at = now()
                         FROM incoming s
                         WHERE p.problem_id = s.problem_id
@@ -2007,6 +3085,7 @@ class DataCore:
                               p.cluster_code IS DISTINCT FROM s.cluster_code
                               OR p.is_edge IS DISTINCT FROM s.is_edge
                               OR p.tags IS DISTINCT FROM COALESCE(s.tags, p.tags)
+                              OR p.cluster_status <> 'clustered'
                           )
                         RETURNING p.output_id
                         """,

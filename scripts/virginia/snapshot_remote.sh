@@ -35,7 +35,7 @@ EXCLUDES=(
 
 # 平台自带的 /opt/node-v* / python-* / uv-* / nvidia 及 /opt/pgdata 不备份。
 ITEMS=(
-  eval_dashboard eval_analysis page_service internal_eval_service pg_data_core
+  eval_dashboard eval_analysis page_service internal_eval_service pg_data_core dynamic_bench
   eval_services.conf eval_supervisor.sh eval_boot.sh
   snapshot_remote.sh snapshot_loop.sh 检验任务.py
 )

@@ -115,7 +115,7 @@ def _trace_lifecycle_state(eval_status: str | None, has_output: bool) -> str:
         return "evaluated" if has_output else "pending"
     if st == "evaluated":
         return "evaluated" if has_output else "pending"
-    if st in ("pending", "claimed"):
+    if st in ("pending", "claimed", "retrying"):
         return "reeval" if has_output else "pending"
     if st in ("failed", "skipped"):
         return st

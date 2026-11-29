@@ -1898,7 +1898,7 @@ def _pg_payload() -> dict:
                         COALESCE(SUM(o.problem_count) FILTER (WHERE i.eval_status = 'evaluated'), 0)::BIGINT AS items_cnt,
                         COUNT(*) FILTER (
                             WHERE i.eval_status = 'pending'
-                               OR (i.eval_status = 'claimed' AND (i.lease_expires_at IS NULL OR i.lease_expires_at < now()))
+                               OR (i.eval_status IN ('claimed', 'retrying') AND (i.lease_expires_at IS NULL OR i.lease_expires_at < now()))
                         )::BIGINT AS pending_cnt,
                         COUNT(*) FILTER (
                             WHERE i.eval_status = 'claimed'
@@ -1907,12 +1907,11 @@ def _pg_payload() -> dict:
                               AND i.lease_expires_at >= now()
                         )::BIGINT AS claimed_cnt,
                         COUNT(*) FILTER (
-                            WHERE i.eval_status = 'claimed'
-                              AND (i.claimed_by IS NULL OR i.claimed_by = '')
-                              AND i.lease_expires_at >= now()
+                            WHERE (i.eval_status = 'retrying' AND i.lease_expires_at >= now())
+                               OR (i.eval_status = 'claimed' AND (i.claimed_by IS NULL OR i.claimed_by = '') AND i.lease_expires_at >= now())
                         )::BIGINT AS retrying_cnt,
-                        COUNT(*) FILTER (WHERE i.eval_status IN ('pending', 'claimed') AND o.output_id IS NULL)::BIGINT AS pending_new_cnt,
-                        COUNT(*) FILTER (WHERE i.eval_status IN ('pending', 'claimed') AND o.output_id IS NOT NULL)::BIGINT AS pending_reeval_cnt,
+                        COUNT(*) FILTER (WHERE i.eval_status IN ('pending', 'claimed', 'retrying') AND o.output_id IS NULL)::BIGINT AS pending_new_cnt,
+                        COUNT(*) FILTER (WHERE i.eval_status IN ('pending', 'claimed', 'retrying') AND o.output_id IS NOT NULL)::BIGINT AS pending_reeval_cnt,
                         COUNT(*) FILTER (WHERE i.eval_status = 'failed')::BIGINT AS failed_cnt,
                         COUNT(*) FILTER (WHERE i.eval_status = 'skipped')::BIGINT AS skipped_cnt
                     FROM public.eval_inputs i
