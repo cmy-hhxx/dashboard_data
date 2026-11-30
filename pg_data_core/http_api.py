@@ -30,6 +30,7 @@ from .config import load_config
 from .core import DataCore
 from .bench_ab import BenchABStore
 from .eval_eval import EvalEvalStore
+from .forecasts import ForecastStore
 from .queries import DataCoreQueries
 from .reconcile import reconcile_tails
 
@@ -126,6 +127,7 @@ class DataCoreHTTPApp:
         self.queries = DataCoreQueries(self.dc)
         self.bench_ab = BenchABStore(self.dc)
         self.eval_eval = EvalEvalStore(self.dc)
+        self.forecasts = ForecastStore(self.dc)
         raw_toks = os.environ.get("DATA_CORE_API_TOKENS") or os.environ.get("INTERNAL_EVAL_API_TOKENS") or ""
         self.tokens, self.token_roles = _parse_tokens(raw_toks)
         self.allow_localhost = os.environ.get("DATA_CORE_ALLOW_LOCALHOST", "true").lower() in ("1", "true", "yes")
@@ -145,6 +147,10 @@ class DataCoreHTTPApp:
     def _eval_eval(self) -> EvalEvalStore:
         e = getattr(self, "eval_eval", None)
         return e if e is not None else EvalEvalStore(self.dc)
+
+    def _forecasts(self) -> ForecastStore:
+        f = getattr(self, "forecasts", None)
+        return f if f is not None else ForecastStore(self.dc)
 
     def can_handle(self, path: str) -> bool:
         return path == PREFIX or path.startswith(PREFIX + "/")
@@ -683,6 +689,71 @@ class DataCoreHTTPApp:
             self._send_json(handler, 200, {"request_id": req_id, "data": res})
             return
 
+        if tail == "/forecasts/inputs":
+            if not self._require_role(handler, req_id, "ro"):
+                return
+            models = _parse_csv(query.get("models") or query.get("model")) or None
+            inc_ans = _parse_bool(query.get("include_answer"), False)
+            inc_raw = _parse_bool(query.get("include_raw"), False)
+            max_lim = 100 if (inc_ans or inc_raw) else 500
+            res = self._forecasts().list_inputs(
+                models=models,
+                since_input_id=_parse_int(query.get("since_input_id"), 0, lo=0, name="since_input_id"),
+                day_from=query.get("day_from") or query.get("biz_day_from"),
+                day_to=query.get("day_to") or query.get("biz_day_to"),
+                only_unwritten=_parse_bool(query.get("only_unwritten"), True),
+                category_ready=_parse_bool(query.get("category_ready"), True),
+                category_wait_minutes=_parse_int(
+                    query.get("category_wait_minutes"), 120, lo=0, hi=10080, name="category_wait_minutes"
+                ),
+                only_real_users=_parse_bool(query.get("only_real_users"), False),
+                include_answer=inc_ans,
+                include_raw=inc_raw,
+                limit=_parse_int(query.get("limit"), min(200, max_lim), lo=1, hi=max_lim, name="limit"),
+            )
+            self._send_json(handler, 200, {"request_id": req_id, "data": res})
+            return
+
+        if tail == "/forecasts/items":
+            if not self._require_role(handler, req_id, "ro"):
+                return
+            models = _parse_csv(query.get("models") or query.get("model")) or None
+            statuses = _parse_csv(query.get("statuses") or query.get("status")) or None
+            inc_det = _parse_bool(query.get("include_detail"), False)
+            inc_ans = _parse_bool(query.get("include_answer"), False)
+            max_lim = 100 if (inc_det or inc_ans) else 500
+            res = self._forecasts().list_items(
+                models=models,
+                statuses=statuses,
+                due_before=query.get("due_before"),
+                day_from=query.get("day_from") or query.get("biz_day_from"),
+                day_to=query.get("day_to") or query.get("biz_day_to"),
+                result=query.get("result"),
+                error_cause=query.get("error_cause"),
+                only_real_users=_parse_bool(query.get("only_real_users"), False),
+                since_input_id=_parse_int(query.get("since_input_id"), 0, lo=0, name="since_input_id"),
+                include_targets=_parse_bool(query.get("include_targets"), False),
+                include_detail=inc_det,
+                include_answer=inc_ans,
+                limit=_parse_int(query.get("limit"), min(100, max_lim), lo=1, hi=max_lim, name="limit"),
+            )
+            self._send_json(handler, 200, {"request_id": req_id, "data": res})
+            return
+
+        if tail == "/forecasts/summary":
+            if not self._require_role(handler, req_id, "ro"):
+                return
+            models = _parse_csv(query.get("models") or query.get("model")) or None
+            res = self._forecasts().summary(
+                models=models,
+                day_from=query.get("day_from") or query.get("biz_day_from"),
+                day_to=query.get("day_to") or query.get("biz_day_to"),
+                only_real_users=_parse_bool(query.get("only_real_users"), False),
+                as_of=query.get("as_of"),
+            )
+            self._send_json(handler, 200, {"request_id": req_id, "data": res})
+            return
+
         self._method_or_404(handler, req_id, tail)
 
     def _method_or_404(self, handler, req_id: str, tail: str) -> None:
@@ -762,6 +833,15 @@ class DataCoreHTTPApp:
                     input_ids=body.get("input_ids"),
                     items=body.get("items"),
                     include_deleted=_parse_bool(body.get("include_deleted"), False),
+                )
+                self._send_json(handler, 200, {"request_id": req_id, "data": res})
+                return
+
+            if tail == "/forecasts/inputs/content":
+                res = self._forecasts().get_inputs_content(
+                    input_ids=body.get("input_ids"),
+                    trace_items=body.get("items"),
+                    include_raw=_parse_bool(body.get("include_raw"), False),
                 )
                 self._send_json(handler, 200, {"request_id": req_id, "data": res})
                 return
@@ -1212,6 +1292,23 @@ class DataCoreHTTPApp:
                     finalize=_parse_bool(body.get("finalize"), False),
                     gate_config=body.get("gate_config"),
                 )
+                self._send_json(handler, 200, {"request_id": req_id, "data": res})
+                return
+
+            if tail == "/forecasts/items":
+                if not self._require_role(handler, req_id, "rw"):
+                    return
+                res = self._forecasts().upsert_items(
+                    body.get("items"),
+                    store_detail=_parse_bool(body.get("store_detail"), True),
+                )
+                self._send_json(handler, 200, {"request_id": req_id, "data": res})
+                return
+
+            if tail == "/forecasts/snapshots/refresh":
+                if not self._require_role(handler, req_id, "admin"):
+                    return
+                res = self._forecasts().refresh_daily_snapshots(as_of=body.get("as_of"))
                 self._send_json(handler, 200, {"request_id": req_id, "data": res})
                 return
 

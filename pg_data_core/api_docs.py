@@ -727,6 +727,143 @@ API_ENDPOINTS: tuple[dict[str, Any], ...] = (
         "example": "GET /api/v1/data-core/eval-eval/compare?versions=r533,r534&set_key=aime_core_reg_v1",
         "returns": "baseline_version, missing_versions[], versions[]",
     },
+    # ---- forecast layer (供数 + 幂等回写)
+    {
+        "slug": "forecasts-inputs",
+        "group": "forecast",
+        "method": "GET",
+        "path": "/forecasts/inputs",
+        "auth": True,
+        "role": "ro",
+        "summary": "预测层增量供数：按 since_input_id / 日期 / only_unwritten 分页拉取 eval_inputs（可选带 final_answer）",
+        "params": {
+            "models": "逗号分隔模型，如 aime_fast,aime_expert",
+            "since_input_id": "游标起点（返回 input_id > since_input_id），默认 0",
+            "day_from / day_to": "biz_day 区间 YYYY-MM-DD",
+            "only_unwritten": "仅返回尚未回写 forecast_records 的输入，默认 true",
+            "category_ready": "默认 true（等待意图回填完成，超 category_wait_minutes 分钟自动放行）",
+            "category_wait_minutes": "意图等待兜底分钟数，默认 120",
+            "only_real_users": "仅真实用户，默认 false",
+            "include_answer": "是否走 Zstd pread 附带 answer_text，默认 false",
+            "include_raw": "是否附带原始 raw_input JSON，默认 false",
+            "limit": "单页条数（元数据上限 500，带正文上限 100）",
+        },
+        "example": f"GET {PREFIX}/forecasts/inputs?only_unwritten=true&limit=200",
+        "returns": "count, next_since_input_id, has_more, items[]",
+    },
+    {
+        "slug": "forecasts-inputs-content",
+        "group": "forecast",
+        "method": "POST",
+        "path": "/forecasts/inputs/content",
+        "auth": True,
+        "role": "ro",
+        "summary": "预测层按 input_ids 或 {model,trace_id} 批量读取 question_text + final_answer（O(1) Zstd pread）",
+        "params": {
+            "input_ids": "input_id 列表（最多 100 条），与 items 二选一",
+            "items": "[{model, trace_id}] 列表（最多 100 条）",
+            "include_raw": "是否附带完整 raw_input JSON，默认 false",
+        },
+        "example": {"input_ids": [101, 102], "include_raw": False},
+        "returns": "count, items[{input_id, model, trace_id, question_text, answer_text, ...}], missing[]",
+    },
+    {
+        "slug": "forecasts-items-list",
+        "group": "forecast",
+        "method": "GET",
+        "path": "/forecasts/items",
+        "auth": True,
+        "role": "ro",
+        "summary": "预测层回查已写记录（支持按 status / due_before / model 过滤，供到期核验与统计）",
+        "params": {
+            "models": "逗号分隔模型",
+            "statuses": "逗号分隔状态：skipped,no_forecast,unverifiable,pending,unresolved,revealed",
+            "due_before": "筛选 answer_at <= YYYY-MM-DD 的已到期记录",
+            "day_from / day_to": "biz_day 区间 YYYY-MM-DD",
+            "result": "correct | wrong | undetermined",
+            "error_cause": "错误主因代码",
+            "only_real_users": "仅真实用户，默认 false",
+            "since_input_id": "分页游标，默认 0",
+            "include_targets": "是否返回 forecast_targets 明细，默认 false",
+            "include_detail": "是否 pread 返还回写时存入的透传 detail JSON，默认 false",
+            "include_answer": "是否附带原始 answer_text，默认 false",
+            "limit": "单页条数（轻量上限 500，带 detail/answer 上限 100）",
+        },
+        "example": f"GET {PREFIX}/forecasts/items?statuses=pending,unresolved&due_before=2026-11-30&include_detail=true&include_answer=true",
+        "returns": "count, next_since_input_id, has_more, items[]",
+    },
+    {
+        "slug": "forecasts-items-upsert",
+        "group": "forecast",
+        "method": "POST",
+        "path": "/forecasts/items",
+        "auth": True,
+        "role": "rw",
+        "summary": "预测层统一幂等回写（1..200 条，按 input_id 或 model+trace_id upsert，detail 透传落 Zstd）",
+        "params": {
+            "items": "1..200 条记录，每条必填 input_id（或 model+trace_id）与 status；pending 需 answer_at，revealed 需 result；可选 targets[]、detail{}、extra{}",
+            "store_detail": "是否将 detail/targets 落多帧 Zstd，默认 true",
+        },
+        "example": {
+            "items": [
+                {
+                    "input_id": 101,
+                    "status": "revealed",
+                    "forecast_type": "price_forecast_single",
+                    "asset_class": "us",
+                    "horizon": "1w",
+                    "answer_at": "2026-11-28",
+                    "result": "correct",
+                    "score": 1.0,
+                    "targets": [
+                        {
+                            "target_id": "t1",
+                            "description": "NVDA 未来一周收涨",
+                            "instrument": {"name": "NVDA", "code": "NVDA.O", "type": "stock", "market": "US"},
+                            "metric": "direction",
+                            "start_date": "2026-11-24",
+                            "end_date": "2026-11-28",
+                            "due_date": "2026-11-29",
+                            "prediction": {"stance": "up"},
+                            "truth": {"status": "resolved", "source": "iFinD", "answer": "收涨 +3.2%"},
+                            "verdict": "hit",
+                        }
+                    ],
+                    "detail": {"raw_extract": {}, "raw_judge": {}},
+                }
+            ]
+        },
+        "returns": "accepted, inserted, updated, rejected, items[], errors[]",
+    },
+    {
+        "slug": "forecasts-summary",
+        "group": "forecast",
+        "method": "GET",
+        "path": "/forecasts/summary",
+        "auth": True,
+        "role": "ro",
+        "summary": "预测层聚合监控摘要（各模型状态分布、到期积压、准确率与错因分布）",
+        "params": {
+            "models": "逗号分隔模型",
+            "day_from / day_to": "biz_day 区间 YYYY-MM-DD",
+            "only_real_users": "仅真实用户，默认 false",
+            "as_of": "核验基准日 YYYY-MM-DD（默认当前北京时间日期）",
+        },
+        "example": f"GET {PREFIX}/forecasts/summary",
+        "returns": "as_of, only_real_users, unwritten_inputs, totals, by_model[], error_causes{}",
+    },
+    {
+        "slug": "forecasts-snapshots-refresh",
+        "group": "forecast",
+        "method": "POST",
+        "path": "/forecasts/snapshots/refresh",
+        "auth": True,
+        "role": "admin",
+        "summary": "[Admin] 手动刷新当日预测准确率日快照（forecast_daily_snapshots）",
+        "params": {"as_of": "快照日期 YYYY-MM-DD（默认今日北京时间）"},
+        "example": {"as_of": "2026-11-30"},
+        "returns": "as_of, snapshots[]",
+    },
     # ---- ops / admin
     {
         "slug": "reconcile",
@@ -905,7 +1042,7 @@ def render_docs_markdown() -> str:
         lines.append(f"| `{m_txt}` | `{ep['path']}` | `{ep['slug']}` | `{role_txt}` | {ep['summary']} |")
 
     lines.extend(["", "## 常用写操作示例", ""])
-    for slug in ("inputs-ingest", "inputs-claim", "outputs-commit", "clusters-claim", "eval-eval-trials-commit"):
+    for slug in ("inputs-ingest", "inputs-claim", "outputs-commit", "clusters-claim", "forecasts-items-upsert", "eval-eval-trials-commit"):
         ep = find_endpoint_doc(slug)
         if not ep:
             continue

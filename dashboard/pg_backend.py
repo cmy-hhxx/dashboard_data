@@ -21,7 +21,7 @@ import sys
 import threading
 import time
 from collections import Counter, defaultdict
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -31,7 +31,7 @@ import build
 import json_compat as json
 from daytime import iso_now, local_day
 
-PG_BACKEND_VERSION = "2026-11-28.1"
+PG_BACKEND_VERSION = "2026-11-30.1"
 SLUG_RE = re.compile(r"^[0-9a-f]{10}$")
 AB_REF_RE = re.compile(r"^(?:(before|after|candidate_model_\d+)-)?(\d+)$")
 FS_CLOCK_SLACK_NS = 20_000_000
@@ -1227,11 +1227,237 @@ def _build_pg_bench(
     return summary, index
 
 
+# --------------------------------------------------------------------------- PG Forecast Payload (预测体系)
+
+_FC_TYPE_LABELS = {
+    "price_forecast_single": "个股走势",
+    "price_forecast_multi": "多股对比",
+    "index_or_sector_forecast": "指数板块",
+    "macro_or_commodity_forecast": "宏观商品",
+    "earnings_or_event_forecast": "业绩事件",
+    "other": "其他",
+}
+_FC_STATUS_LABELS = {
+    "revealed": "已揭晓",
+    "pending": "待揭晓",
+    "unresolved": "回填未完成",
+    "unverifiable": "暂不可核验",
+    "no_forecast": "非预测",
+    "skipped": "已跳过",
+}
+_FC_RESULT_LABELS = {
+    "correct": "正确",
+    "wrong": "错误",
+    "undetermined": "无法判定",
+    "pending": "待揭晓",
+    "unresolved": "回填未完成",
+}
+_FC_CAUSE_LABELS = {
+    "missing_data": "数据缺失",
+    "stale_premise": "信息滞后",
+    "horizon_mismatch": "窗口错配",
+    "trend_extrapolation": "趋势外推",
+    "reversal_misjudged": "反转误判",
+    "logic_leap": "逻辑跳跃",
+    "magnitude_miss": "幅度偏差",
+    "other": "其他",
+}
+
+
+def _has_forecast_tables(conn) -> bool:
+    try:
+        row = conn.execute("SELECT to_regclass('public.forecast_records') IS NOT NULL AS ok").fetchone()
+        return bool(row and row.get("ok"))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _pg_forecast_panel(fc_row: dict[str, Any], target_rows: list[dict[str, Any]]) -> dict[str, Any]:
+    targets_out: list[dict[str, Any]] = []
+    for t in target_rows:
+        inst_parts = [x for x in (t.get("instrument_name"), t.get("instrument_code")) if x]
+        targets_out.append({
+            "desc": t.get("description"),
+            "inst": " ".join(inst_parts),
+            "metric": t.get("metric"),
+            "from": _iso_dt(t.get("start_date")),
+            "to": _iso_dt(t.get("end_date")),
+            "pred": build.clip(t.get("prediction_text") or "", 400) or None,
+            "truth": build.clip(t.get("truth_answer") or "", 700) or None,
+            "verdict": t.get("verdict"),
+            "note": build.clip(t.get("error_note") or "", 400) or None,
+            "cls": t.get("asset_class"),
+        })
+    status = fc_row.get("status") or ""
+    res = fc_row.get("result") or ""
+    ftype = fc_row.get("forecast_type") or ""
+    acls = fc_row.get("asset_class") or ""
+    cause = fc_row.get("error_cause") or ""
+    return {
+        "status": _FC_STATUS_LABELS.get(status, status or None),
+        "result": _FC_RESULT_LABELS.get(res or status, res or status or None),
+        "score": fc_row.get("score"),
+        "answer_at": _iso_dt(fc_row.get("answer_at")),
+        "type": _FC_TYPE_LABELS.get(ftype, ftype or "其他"),
+        "cls": build.ASSET_CLASSES.get(acls, acls or "其他"),
+        "cause": _FC_CAUSE_LABELS.get(cause, cause) if cause else None,
+        "note": build.clip(fc_row.get("error_cause_note") or "", 500) or None,
+        "targets": targets_out,
+    }
+
+
+def _build_pg_prediction(
+    conn,
+    samples_list: list[tuple[str, dict[str, Any], dict[str, Any], dict[str, Any]]],
+    slug_map: dict[str, list[int]],
+    *,
+    only_real_users: bool = False,
+) -> dict[str, Any] | None:
+    """Build the frontend-compatible `products['aime']['prediction']` payload from PG forecast tables."""
+    if not _has_forecast_tables(conn):
+        return None
+
+    real_join = "JOIN public.users u ON u.user_id = i.user_id AND u.is_real" if only_real_users else ""
+    rows = conn.execute(
+        f"""
+        SELECT fr.forecast_id, fr.input_id, fr.model, fr.trace_id, fr.biz_day,
+               fr.status, fr.forecast_type, fr.asset_class, fr.horizon,
+               fr.answer_at, fr.premise_failed, fr.result, fr.score,
+               fr.error_cause, fr.error_cause_note,
+               i.question_text, i.case_id
+        FROM public.forecast_records fr
+        JOIN public.eval_inputs i ON i.input_id = fr.input_id AND NOT i.is_deleted
+        {real_join}
+        WHERE fr.product = 'aime'
+        ORDER BY fr.biz_day DESC, fr.input_id DESC
+        """
+    ).fetchall()
+    if not rows:
+        return None
+
+    slugs_by_key = build.prediction_slugs(samples_list)
+    today_bj = datetime.now(timezone(timedelta(hours=8))).date().isoformat()
+    dates_set: set[str] = set()
+    unverifiable_cnt = 0
+    questions: list[dict[str, Any]] = []
+    items: list[dict[str, Any]] = []
+    live_acc: dict[str, list[int]] = defaultdict(lambda: [0, 0])  # model -> [correct, total]
+    cause_by_model: dict[str, Counter[str]] = defaultdict(Counter)
+    cause_totals: Counter[str] = Counter()
+    models_seen: set[str] = set()
+
+    for idx, r in enumerate(rows):
+        bday = r["biz_day"].isoformat() if isinstance(r["biz_day"], date) else str(r["biz_day"] or "")
+        if bday:
+            dates_set.add(bday)
+        st = r["status"] or ""
+        m = r["model"] or ""
+        tid = r["trace_id"] or ""
+        iid = int(r["input_id"])
+        models_seen.add(m)
+
+        if st in ("unverifiable", "unresolved"):
+            unverifiable_cnt += 1
+            continue
+        if st not in ("revealed", "pending"):
+            continue
+
+        ans_at = _iso_dt(r["answer_at"])
+        questions.append({"id": f"{bday}/{tid}", "answer_at": ans_at})
+
+        res = r["result"]
+        if st == "revealed" and not r["premise_failed"] and res in ("correct", "wrong"):
+            live_acc[m][1] += 1
+            if res == "correct":
+                live_acc[m][0] += 1
+            else:
+                clabel = _FC_CAUSE_LABELS.get(r["error_cause"] or "", r["error_cause"] or "其他")
+                cause_by_model[m][clabel] += 1
+                cause_totals[clabel] += 1
+
+        sample_slug = (
+            slugs_by_key.get((bday, r["case_id"], m))
+            or slugs_by_key.get(("t", tid, m))
+        )
+        fslug = build.forecast_slug("aime", m, tid)
+        slug_map.setdefault(fslug, [iid, 0])
+
+        item_row: dict[str, Any] = {
+            "q": build.clip(build.decode_question(r["question_text"]), 60),
+            "v": m,
+            "r": res or st,
+            "t": _FC_TYPE_LABELS.get(r["forecast_type"] or "", r["forecast_type"] or "其他"),
+            "c": build.ASSET_CLASSES.get(r["asset_class"] or "", r["asset_class"] or "其他"),
+            "d": bday,
+            "i": len(items),
+            "s": sample_slug or fslug,
+        }
+        if sample_slug and fslug != sample_slug:
+            item_row["f"] = fslug
+        if st == "revealed" and res == "wrong" and r["error_cause"]:
+            item_row["e"] = _FC_CAUSE_LABELS.get(r["error_cause"], r["error_cause"])
+        items.append(item_row)
+
+    # Load historical daily accuracy snapshots and merge live today values
+    scope = "real" if only_real_users else "all"
+    snap_rows = conn.execute(
+        """
+        SELECT model, as_of, correct_cnt, total_cnt
+        FROM public.forecast_daily_snapshots
+        WHERE product = 'aime' AND user_scope = %s
+        ORDER BY as_of ASC, model ASC
+        """,
+        (scope,),
+    ).fetchall()
+
+    acc_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+    max_as_of = today_bj
+    for sr in snap_rows:
+        d_str = sr["as_of"].isoformat() if isinstance(sr["as_of"], date) else str(sr["as_of"])
+        if d_str > max_as_of:
+            max_as_of = d_str
+        if int(sr["total_cnt"] or 0) > 0:
+            acc_by_key[(sr["model"], d_str)] = {
+                "model": sr["model"],
+                "at": f"{d_str}T00:00:00+08:00",
+                "correct": int(sr["correct_cnt"]),
+                "total": int(sr["total_cnt"]),
+            }
+    for m, (c_cnt, t_cnt) in live_acc.items():
+        if t_cnt > 0:
+            acc_by_key[(m, today_bj)] = {
+                "model": m,
+                "at": f"{today_bj}T00:00:00+08:00",
+                "correct": c_cnt,
+                "total": t_cnt,
+            }
+
+    accuracy = [acc_by_key[k] for k in sorted(acc_by_key.keys(), key=lambda x: (x[1], x[0]))]
+    errors_order = [lbl for lbl, _ in cause_totals.most_common()]
+    attr_models = sorted(models_seen)
+    attribution = {
+        "models": attr_models,
+        "errors": errors_order,
+        "flows": {m: [int(cause_by_model[m].get(lbl, 0)) for lbl in errors_order] for m in attr_models},
+    }
+
+    return {
+        "as_of": f"{max_as_of}T00:00:00+08:00",
+        "questions": questions,
+        "accuracy": accuracy,
+        "attribution": attribution,
+        "bank": len(rows),
+        "unverifiable": unverifiable_cnt,
+        "dates": sorted(dates_set),
+        "items": items,
+    }
+
+
 # --------------------------------------------------------------------------- Main PG Build
 
 def _pg_watermark(conn, datasets: Path) -> str:
     parts: list[Any] = [PG_BACKEND_VERSION, build.PAYLOAD_VERSION, build.release_signature(datasets)]
-    for sql in (
+    queries = [
         "SELECT COALESCE(MAX(seq), 0), COUNT(*) FROM public.changes",
         "SELECT COUNT(*), COUNT(*) FILTER (WHERE eval_status = 'evaluated'), COALESCE(MAX(updated_at), '1970-01-01'::timestamptz) FROM public.eval_inputs WHERE product='aime' AND NOT is_deleted",
         "SELECT COUNT(*), COALESCE(MAX(updated_at), '1970-01-01'::timestamptz) FROM public.eval_outputs WHERE product='aime' AND is_latest",
@@ -1240,7 +1466,12 @@ def _pg_watermark(conn, datasets: Path) -> str:
         "SELECT COUNT(*), COALESCE(MAX(created_at), '1970-01-01'::timestamptz) FROM public.cluster_trees WHERE product='aime' AND is_current",
         "SELECT COUNT(*), COALESCE(MAX(updated_at), '1970-01-01'::timestamptz) FROM public.bench_sets WHERE product='aime'",
         "SELECT COUNT(*), COALESCE(MAX(updated_at), '1970-01-01'::timestamptz) FROM public.ab_rounds WHERE product='aime'",
-    ):
+    ]
+    if _has_forecast_tables(conn):
+        queries.append(
+            "SELECT COUNT(*), COALESCE(MAX(updated_at), '1970-01-01'::timestamptz) FROM public.forecast_records WHERE product='aime'"
+        )
+    for sql in queries:
         row = conn.execute(sql).fetchone()
         parts.append([str(v) for v in row.values()])
     return hashlib.sha1(json.dumps(parts, separators=(",", ":")).encode("utf-8")).hexdigest()
@@ -1818,9 +2049,12 @@ def build_from_pg(datasets: Path, out_dir: Path, log=print):
             if items:
                 sys_facts["severity_examples"][sev_k] = items
 
-        # AB & Dynamic Bench directly from PG
+        # AB, Dynamic Bench & Forecast directly from PG
         ab_payload = _build_pg_ab_payload(conn, data_root, generated, taxonomy)
         bench_result = _build_pg_bench(conn, taxonomy, trace_refs, generated)
+        pred_payload = _build_pg_prediction(conn, samples_list, slug_map)
+        if pred_payload:
+            product_payload["prediction"] = pred_payload
         timers["aggregate"] = round(time.time() - t0, 1)
 
         # 5. Write all static payloads + prewarm + slug map + watermark
@@ -2006,15 +2240,104 @@ class PGDetailBuilder:
             hit = self._slug_map.get(slug)
         return (int(hit[0]), int(hit[1])) if hit and len(hit) == 2 else None
 
+    def _fetch_forecast_for_input(self, conn, input_id: int) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+        if not _has_forecast_tables(conn):
+            return None, []
+        fc = conn.execute(
+            """
+            SELECT forecast_id, input_id, status, forecast_type, asset_class, horizon,
+                   answer_at, premise_failed, result, score, error_cause, error_cause_note, updated_at
+            FROM public.forecast_records
+            WHERE input_id = %s
+            """,
+            (input_id,),
+        ).fetchone()
+        if not fc:
+            return None, []
+        trows = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT target_id, description, instrument_name, instrument_code,
+                       asset_class, metric, start_date, end_date,
+                       prediction_text, truth_answer, verdict, error_note
+                FROM public.forecast_targets
+                WHERE forecast_id = %s
+                ORDER BY target_idx
+                """,
+                (int(fc["forecast_id"]),),
+            ).fetchall()
+        ]
+        return dict(fc), trows
+
+    def _ensure_forecast_only(self, slug: str, input_id: int, path: Path) -> Path | None:
+        with self._connect_direct(self._cfg, app_name="dashboard_detail") as conn:
+            in_row = conn.execute(
+                """
+                SELECT i.input_id, i.product, i.model, i.trace_id, i.session_id, i.case_id,
+                       i.biz_day, i.request_time, i.updated_at AS in_upd, i.eval_status,
+                       ipf.rel_path AS in_path, i.input_offset, i.input_len
+                FROM public.eval_inputs i
+                LEFT JOIN public.pack_files ipf ON ipf.file_id = i.input_file_id
+                WHERE i.input_id = %s AND NOT i.is_deleted
+                """,
+                (input_id,),
+            ).fetchone()
+            if not in_row or not in_row["in_path"] or not in_row["input_len"]:
+                return None
+            fc_row, fc_targets = self._fetch_forecast_for_input(conn, input_id)
+            if not fc_row:
+                return None
+
+        need_ns = max(
+            int(self.version_stamp * 1_000_000_000),
+            _dt_to_ns(in_row["in_upd"]),
+            _dt_to_ns(fc_row.get("updated_at")),
+        )
+        try:
+            if path.stat().st_mtime_ns >= need_ns - FS_CLOCK_SLACK_NS:
+                build.ensure_detail_gz(path)
+                return path
+        except OSError:
+            pass
+
+        root = self._cfg.data_root
+        inp = self._pread_json(root / in_row["in_path"], int(in_row["input_offset"]), int(in_row["input_len"]))
+        pair = {
+            "product": in_row["product"],
+            "model": in_row["model"],
+            "date": in_row["biz_day"].isoformat(),
+            "split": "daily",
+            "input": None,
+            "compact": None,
+            "output": None,
+        }
+        synth_attr = {
+            "session_meta": {
+                "session_id": in_row["session_id"],
+                "trace_id": in_row["trace_id"],
+                "case_id": in_row["case_id"],
+                "request_time": _iso_dt(in_row["request_time"]),
+            }
+        }
+        detail, _, _ = build.build_sample(pair, inp, synth_attr, None, {}, Counter())
+        detail["slug"] = slug
+        detail["eval_status"] = in_row["eval_status"] or ""
+        detail["forecast"] = _pg_forecast_panel(fc_row, fc_targets)
+        build.write_json(path, detail)
+        return path
+
     def ensure(self, slug: str) -> Path | None:
         if not SLUG_RE.match(slug or ""):
             return None
         ids = self._lookup_ids(slug)
         if not ids:
             return None
-        input_id, _pinned_oid = ids
+        input_id, pinned_oid = ids
         path = self.sample_dir / f"{slug}.json"
         with self._lock_for(slug):
+            if pinned_oid == 0:
+                return self._ensure_forecast_only(slug, input_id, path)
             with self._connect_direct(self._cfg, app_name="dashboard_detail") as conn:
                 row = conn.execute(
                     """
@@ -2054,6 +2377,7 @@ class PGDetailBuilder:
                         (live_oid,),
                     ).fetchall()
                 ]
+                fc_row, fc_targets = self._fetch_forecast_for_input(conn, input_id)
 
             need_ns = max(
                 int(self.version_stamp * 1_000_000_000),
@@ -2062,6 +2386,7 @@ class PGDetailBuilder:
                 _dt_to_ns(row["out_eval_at"]),
                 _dt_to_ns(row["hra_upd"]),
                 _dt_to_ns(row["hrc_upd"]),
+                _dt_to_ns(fc_row.get("updated_at")) if fc_row else 0,
                 max((_dt_to_ns(p.get("clustered_at")) for p in probs), default=0),
             )
             try:
@@ -2112,6 +2437,8 @@ class PGDetailBuilder:
 
             detail["slug"] = slug
             detail["eval_status"] = row["eval_status"] or ""
+            if fc_row:
+                detail["forecast"] = _pg_forecast_panel(fc_row, fc_targets)
             build.write_json(path, detail)
             return path
 

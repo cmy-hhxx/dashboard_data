@@ -4,11 +4,8 @@
 
 ## 接入
 
-`build.py` 按产品读取 `datasets/4_forecast/<产品>/prediction.json`（例如 `4_forecast/wencai/prediction.json`，
-由预测核验流水线每天导出，说明见 `4_forecast/README.md`）；没有该文件时预测卡显示「暂无预测数据」。
-文件按下文字段裁剪后写入 `data-<产品>.json` 的 `products.<产品>.prediction`，文件变化会让下一轮构建重新聚合。
-
-没有文件的产品（目前是 AIME），三张页签都显示「暂无预测数据」，不再生成示例数据。
+- **AIME（弗吉尼亚 · PG 模式）**：`dashboard/pg_backend.py` 直读 PG `forecast_records` / `forecast_targets` / `forecast_daily_snapshots`，自动拼装下文相同结构的 `products.aime.prediction`，详情走 `input_id` + Zstd `pread` 叠加预测核验框（上游供数与回写契约见 [forecast-layer.md](forecast-layer.md)）。
+- **问财（乌兰察布 · 文件模式）**：`build.py` 读取 `datasets/4_forecast/wencai/prediction.json` 与 `prediction_items.jsonl`，裁剪后写入 `data-wencai.json`；无数据时三张页签显示「暂无预测数据」。
 
 ## 格式
 

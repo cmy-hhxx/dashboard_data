@@ -17,16 +17,18 @@
 ├── references/       # Bench 标准答案库（<YYYY>/part_0000.jsonl.zst）
 ├── ab_test/          # <model>/<YYYY>/<round_key>/<candidate_key>/*.jsonl.zst
 ├── eval_eval/        # regression_case/、eval_trial/ 多帧 Zstd 分包
+├── forecast/         # <model>/<YYYY>/<MMDD>/part_0000.jsonl.zst（预测层透传明细）
 └── .pg_backup/       # 近 3 天压缩 pg_basebackup（base/）+ 60s 压缩 WAL（wal/）
 ```
 
-## 2. 数据库对象（`public`：23 表 + 3 物化视图；迁移 `0001..0005`）
+## 2. 数据库对象（`public`：26 表 + 3 物化视图；迁移 `0001..0006`）
 
 - **公共底座（3）**：`pack_files`、`users`、`changes`（单调 `seq` + `db_epoch`，驱动 5003 `/changes`）。
 - **日常主干（4）**：`eval_inputs`（`pending|claimed|retrying|evaluated|failed|skipped` + 意图回填列）、`eval_outputs`（`is_latest` 保留重评历史）、`eval_problems`（L1–L4 + `cluster_status` 租约状态机）、`human_read_overlays`。
 - **聚类 / Bench / 标答（5）**：`cluster_trees`、`cluster_nodes`、`bench_sets`、`bench_items`、`bench_references`。
 - **多权重 AB（6）**：`ab_rounds`（动态模型校验）、`ab_candidates`、`ab_targets`、`ab_candidate_cases`、`ab_candidate_problems`、`ab_run_events`。
 - **评测评测（5）**：`evaluator_versions`、`eval_regression_sets`、`eval_regression_cases`、`eval_eval_runs`、`eval_eval_trials`。
+- **预测层（3）**：`forecast_records`、`forecast_targets`、`forecast_daily_snapshots`（详见 [forecast-layer.md](forecast-layer.md)）。
 - **物化视图（3，5 分钟 `CONCURRENTLY` 刷新）**：`stats_daily_overview`、`stats_daily_intent`、`stats_daily_cluster`。
 
 ## 3. 统一 HTTP 网关（`/api/v1/data-core/*`）与鉴权分级
@@ -34,6 +36,7 @@
 - **鉴权**：`DATA_CORE_API_TOKENS` 支持 `ro:<tok>` / `rw:<tok>` / `admin:<tok>`（无前缀兼容为 `rw`；`127.0.0.1` 默认免鉴权）；在线文档 `GET /docs`（`?format=markdown`）与 `GET /health` 公开可读。
 - **公共与查询（`ro`）**：`GET /monitor/summary`、`GET /detail/{id}`、`GET /detail/by-trace`、`GET /status/traces`、`POST /status/traces/batch`、`GET /query/{overview,intents,clusters,traces,speed}`、`POST /query/traces`。
 - **日常流水线（`rw`）**：`POST /inputs`（批量准入）、`POST /inputs/{claim,heartbeat,release,fail,requeue}`、`POST /outputs`、`GET /human-read/pending`、`POST /human-read[/fail]`、`GET /categories/pending`、`POST /categories`、`POST /clusters/{claim,bind,fail,requeue}`、`GET /clusters/trees`。
+- **预测层（`ro` 供数 / `rw` 回写）**：`GET /forecasts/{inputs,items,summary}`、`POST /forecasts/inputs/content`、`POST /forecasts/items`（`admin`：`POST /forecasts/snapshots/refresh`）。
 - **Bench / AB / 评测评测（`ro` 读 / `rw` 写）**：`GET /benches[/references|/{key}|/{key}/items]`、`POST /benches/{publish,references}`、`GET /ab/rounds[/{key}|/{key}/cases]`、`POST /ab/rounds[/{key}/cases|/{key}/events]`、`GET /eval-eval/{versions,sets,sets/{k}/cases,runs,runs/{id},compare}`、`POST /eval-eval/{sets,sets/{k}/cases,runs,runs/{id}/trials}`。
 - **管理运维（`admin`）**：`POST /inputs/delete`、`POST /clusters/publish`、`POST /eval-eval/versions`、`POST /reconcile`、`POST /views/refresh`。
 

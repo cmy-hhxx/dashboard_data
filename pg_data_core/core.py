@@ -3213,4 +3213,16 @@ class DataCore:
                     timings[view] = round(time.monotonic() - t0, 3)
             finally:
                 conn.autocommit = False
+        # Also refresh daily forecast accuracy snapshots when migration 0006 is applied
+        try:
+            with self.db.connection() as conn:
+                has_fc = conn.execute("SELECT to_regclass('public.forecast_records') IS NOT NULL AS ok").fetchone()
+            if has_fc and has_fc.get("ok"):
+                from .forecasts import ForecastStore
+
+                t0 = time.monotonic()
+                ForecastStore(self).refresh_daily_snapshots()
+                timings["forecast_daily_snapshots"] = round(time.monotonic() - t0, 3)
+        except Exception:  # noqa: BLE001 - never break materialized view refresh
+            pass
         return timings

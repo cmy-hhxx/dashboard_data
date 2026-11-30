@@ -338,3 +338,11 @@ def eval_eval_rel_path(kind: str, key: str, part_no: int = 0) -> str:
     safe_kind = "".join(ch if (ch.isalnum() or ch in "._-") else "_" for ch in (kind or "eval_trial"))
     safe_key = "".join(ch if (ch.isalnum() or ch in "._-") else "_" for ch in (key or "default")).strip("._-") or "default"
     return f"eval_eval/{safe_kind}/{safe_key}_part_{int(part_no):04d}.jsonl.zst"
+
+
+def forecast_rel_path(model: str, biz_day: str, part_no: int = 0) -> str:
+    safe_model = "".join(ch if (ch.isalnum() or ch in "._-") else "_" for ch in (model or "aime")).strip("._-") or "aime"
+    parts = str(biz_day or "1970-01-01").split("-")
+    yyyy = parts[0] if len(parts) >= 1 and len(parts[0]) == 4 else "1970"
+    mmdd = (parts[1] + parts[2]) if len(parts) >= 3 else "0101"
+    return f"forecast/{safe_model}/{yyyy}/{mmdd}/part_{int(part_no):04d}.jsonl.zst"
