@@ -12,6 +12,7 @@ import json
 import os
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -84,12 +85,24 @@ class TaskManagerCollectorAdapter(TraceCollectorAdapter):
         return self.cfg.task_manager_drop_root / run_id / task_id
 
     @staticmethod
-    def _is_eval_ready_record(rec: dict[str, Any]) -> bool:
+    def _is_eval_ready_record(rec: dict[str, Any], *, allow_incomplete: bool = False) -> bool:
         if rec.get("lf_ok") is False:
             return False
+        if not allow_incomplete:
+            meta = rec.get("meta")
+            if isinstance(meta, dict):
+                if meta.get("has_final_answer") is False or meta.get("litefuse_complete") is False:
+                    return False
         msgs = rec.get("messages")
+        if isinstance(msgs, list) and len(msgs) > 0:
+            return True
         traces = rec.get("traces")
-        return (isinstance(msgs, list) and len(msgs) > 0) or (isinstance(traces, list) and len(traces) > 0)
+        if isinstance(traces, list) and len(traces) > 0:
+            return any(
+                isinstance(tr, dict) and isinstance(tr.get("messages"), list) and len(tr["messages"]) > 0
+                for tr in traces
+            )
+        return False
 
     @staticmethod
     def _normalize_dropped_trace(
@@ -101,6 +114,7 @@ class TaskManagerCollectorAdapter(TraceCollectorAdapter):
         task_id: str,
         fallback_case_key: str,
         fallback_question: str,
+        is_multi_turn: bool = False,
     ) -> dict[str, Any]:
         ckey = candidate["candidate_key"]
         if isinstance(rec.get("messages"), list) or isinstance(rec.get("traces"), list):
@@ -116,6 +130,34 @@ class TaskManagerCollectorAdapter(TraceCollectorAdapter):
             if fallback_question:
                 meta.setdefault("question", fallback_question)
                 meta.setdefault("question_text", fallback_question)
+            # For multi-turn replayed targets, ab_build's `user_question_of()` may pick Turn 1's query
+            # while `final_answer` belongs to the target (final) turn. Align `messages[0]` to target question.
+            fq = (fallback_question or "").strip()
+            if is_multi_turn and fq:
+                def _align_first_uq(msg_list: Any) -> list[Any] | None:
+                    if not isinstance(msg_list, list) or not msg_list:
+                        return None
+                    first = msg_list[0]
+                    if not isinstance(first, dict):
+                        return None
+                    if first.get("type") == "user_question" or first.get("role") == "user":
+                        orig = str(first.get("content") or "").strip()
+                        if orig and fq not in orig:
+                            updated = [dict(first, content=fq), *msg_list[1:]]
+                            meta.setdefault("original_dropped_user_question", orig[:300])
+                            return updated
+                    return None
+
+                if isinstance(out.get("traces"), list) and out["traces"] and isinstance(out["traces"][0], dict):
+                    tr0 = dict(out["traces"][0])
+                    aligned = _align_first_uq(tr0.get("messages"))
+                    if aligned is not None:
+                        tr0["messages"] = aligned
+                        out["traces"] = [tr0, *out["traces"][1:]]
+                elif isinstance(out.get("messages"), list):
+                    aligned = _align_first_uq(out.get("messages"))
+                    if aligned is not None:
+                        out["messages"] = aligned
             out["meta"] = meta
             return out
         return judge_record_to_eval_trace(
@@ -248,15 +290,28 @@ class TaskManagerCollectorAdapter(TraceCollectorAdapter):
             )
             state = dict(existing_state)
         else:
-            route_cfg = self.cfg.resolve_tm_route(run["model"])
+            is_online_batch = bool(live_candidates) and all(bool(c.get("online")) for c in live_candidates)
+            route_cfg = self.cfg.resolve_tm_route(run["model"], online=is_online_batch)
             cases = build_testset_cases(run_id, targets, max_history_turns=self.cfg.task_manager_max_history_turns)
             ts_desc = f"internal_eval run={run_id} model={run['model']} count={len(cases)} cands={','.join(live_keys)}"
-            ts_res = client.create_testset_chunked(
-                name=run_id,
-                cases=cases,
-                description=ts_desc,
-                batch_size=self.cfg.task_manager_batch_size,
-            )
+            try:
+                ts_res = client.create_testset_chunked(
+                    name=run_id,
+                    cases=cases,
+                    description=ts_desc,
+                    batch_size=self.cfg.task_manager_batch_size,
+                )
+            except TaskManagerError as exc:
+                if exc.http_status == 400 and ("已存在" in str(exc) or "exist" in str(exc).lower()):
+                    stamp = datetime.now(timezone(timedelta(hours=8))).strftime("%Y%m%d%H%M%S")
+                    ts_res = client.create_testset_chunked(
+                        name=f"{run_id}_{stamp}",
+                        cases=cases,
+                        description=ts_desc,
+                        batch_size=self.cfg.task_manager_batch_size,
+                    )
+                else:
+                    raise
             testset_id = ts_res["testset_id"]
 
             pipeline, cand_to_step_key, tpl_defaults = build_task_spec_for_candidates(
@@ -412,6 +467,10 @@ class TaskManagerCollectorAdapter(TraceCollectorAdapter):
         judge_source = str(state.get("judge_source") or self.cfg.task_manager_judge_source or "drop_dir")
         expected_total = len(targets)
         question_by_ck = {t["case_key"]: t.get("question") or "" for t in targets}
+        is_multi_by_ck = {
+            t["case_key"]: (t.get("turn") == "multi" and bool(t.get("history_messages")))
+            for t in targets
+        }
         tid_to_ck = {t["source_trace_id"]: t["case_key"] for t in targets if t.get("source_trace_id")}
 
         # Per step_key drop file cursor: (ino, size, offset)
@@ -424,7 +483,7 @@ class TaskManagerCollectorAdapter(TraceCollectorAdapter):
         tm_finished_at: float | None = None
         last_drop_activity = time.monotonic()
 
-        def _scan_drop_dir() -> int:
+        def _scan_drop_dir(*, allow_incomplete: bool = False) -> int:
             nonlocal last_drop_activity
             total_new = 0
             for ckey, step_key in cand_to_step.items():
@@ -436,7 +495,10 @@ class TaskManagerCollectorAdapter(TraceCollectorAdapter):
                 except OSError:
                     continue
                 prev = drop_cursors.get(step_key)
-                offset = 0 if (prev is None or prev[0] != st.st_ino or st.st_size < prev[1]) else prev[2]
+                if allow_incomplete:
+                    offset = 0
+                else:
+                    offset = 0 if (prev is None or prev[0] != st.st_ino or st.st_size < prev[1]) else prev[2]
                 if st.st_size <= offset:
                     continue
                 with fpath.open("rb") as fh:
@@ -456,7 +518,7 @@ class TaskManagerCollectorAdapter(TraceCollectorAdapter):
                         rec = json.loads(text)
                     except ValueError:
                         continue
-                    if not isinstance(rec, dict) or not self._is_eval_ready_record(rec):
+                    if not isinstance(rec, dict) or not self._is_eval_ready_record(rec, allow_incomplete=allow_incomplete):
                         continue
                     ck = extract_case_key(rec)
                     if not ck:
@@ -472,6 +534,7 @@ class TaskManagerCollectorAdapter(TraceCollectorAdapter):
                         task_id=task_id,
                         fallback_case_key=ck,
                         fallback_question=question_by_ck.get(ck, ""),
+                        is_multi_turn=bool(is_multi_by_ck.get(ck, False)),
                     )
                     ingested[ckey].add(ck)
                     batch.append(norm)
@@ -501,6 +564,7 @@ class TaskManagerCollectorAdapter(TraceCollectorAdapter):
                         task_id=task_id,
                         fallback_case_key=ck,
                         fallback_question=question_by_ck.get(ck, ""),
+                        is_multi_turn=bool(is_multi_by_ck.get(ck, False)),
                     )
                     ingested[ckey].add(ck)
                     batch.append(norm)
@@ -600,7 +664,7 @@ class TaskManagerCollectorAdapter(TraceCollectorAdapter):
                     done_marker = (task_drop_dir / "_DONE").is_file()
                     timed_out = (now_mono - max(tm_finished_at, last_drop_activity)) >= self.cfg.task_manager_drop_wait_timeout_sec
                     if done_marker or timed_out or judge_source == "api" or tm_status == "cancelled":
-                        _scan_drop_dir()
+                        _scan_drop_dir(allow_incomplete=True)
                         break
 
                 time.sleep(self.cfg.task_manager_poll_interval_sec)

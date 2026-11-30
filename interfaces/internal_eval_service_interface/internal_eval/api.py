@@ -343,6 +343,8 @@ class InternalEvalApp:
                     return 200, self._cancel_run(run_id), {"run_id": run_id}
                 if sub == "retry-failed" and method == "POST":
                     return 200, self._retry_failed(run_id, self._read_json_body(handler)), {"run_id": run_id}
+                if sub == "candidates" and method == "POST":
+                    return 201, self._append_candidates(run_id, self._read_json_body(handler)), {"run_id": run_id}
                 if sub == "failures" and method == "GET":
                     return 200, self._failures(run_id, query), {"run_id": run_id}
                 if sub == "events" and method == "GET":
@@ -435,6 +437,27 @@ class InternalEvalApp:
         except RuntimeError as exc:
             raise errors.conflict(str(exc), run_id=run_id) from exc
         return {"run_id": run_id, **res, "run": self._decorate_run(self.store.get_run_progress(run_id) or {})}
+
+    def _append_candidates(self, run_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        try:
+            res = self.pipeline.append_candidates(run_id, body)
+        except KeyError as exc:
+            raise errors.not_found(f"任务不存在：{run_id}", run_id=run_id) from exc
+        except (FileExistsError, RuntimeError) as exc:
+            raise errors.conflict(str(exc), run_id=run_id) from exc
+        except RunQueueFullError as exc:
+            raise errors.rate_limited(
+                str(exc),
+                retry_after=exc.retry_after,
+                limit_type="run_queue_full",
+                active_run_ids=exc.active_run_ids,
+                queued_run_ids=exc.queued_run_ids,
+                max_concurrent_runs=exc.max_concurrent_runs,
+                max_queued_runs=exc.max_queued_runs,
+            ) from exc
+        except ValueError as exc:
+            raise errors.invalid(str(exc)) from exc
+        return {**res, "run": self._decorate_run(self.store.get_run_progress(run_id) or {})}
 
     def _failures(self, run_id: str, query: dict[str, list[str]]) -> dict[str, Any]:
         if not self.store.get_run(run_id):

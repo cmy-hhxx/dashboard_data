@@ -269,6 +269,110 @@ class TestPipelineE2E(unittest.TestCase):
         finally:
             pm2.stop()
 
+    def test_append_online_candidate_to_finished_historical_round(self) -> None:
+        cfg = load_config(
+            env={"INTERNAL_EVAL_WORK_ROOT": self.tmp.name, "INTERNAL_EVAL_COLLECTOR_MODE": "mock"},
+            env_file=Path("/nonexistent_env_file"),
+        )
+        pm = PipelineManager(
+            cfg,
+            self.store,
+            engine=_FakeEngine(eval_delay_sec=0.01),
+            collector=MockCollectorAdapter(cfg, trace_delay_sec=0.01),
+            start_worker=True,
+        )
+        try:
+            # 1) Create a slice-only historical round (like version_20261127_aime_expert)
+            run, _ = pm.submit_run(
+                {
+                    "bench_key": "aime_bench_v2",
+                    "count": 3,
+                    "candidates": [
+                        {
+                            "candidate_key": "candidate_model_1",
+                            "source_mode": "slice",
+                            "description": "线上旧版",
+                            "is_baseline": True,
+                        }
+                    ],
+                }
+            )
+            done1 = self._wait_terminal(self.store, run["run_id"], timeout=8.0)
+            self.assertEqual(done1["status"], "succeeded")
+            self.assertEqual(done1["progress"]["ready"], 3)
+
+            # Simulate legacy PG v1 status='evaluated' on candidate_model_1
+            for case in self.store._cases[run["run_id"]].values():
+                case["status"] = "evaluated"
+
+            # 2) Append an online live candidate (auto-keyed candidate_model_2)
+            appended = pm.append_candidates(
+                run["run_id"],
+                {"online": True, "description": "线上新版(20261127 online-expert)"},
+            )
+            self.assertEqual(len(appended["added_candidates"]), 1)
+            self.assertEqual(appended["added_candidates"][0]["candidate_key"], "candidate_model_2")
+            self.assertTrue(appended["added_candidates"][0]["online"])
+
+            done2 = self._wait_terminal(self.store, run["run_id"], timeout=10.0)
+            self.assertEqual(done2["status"], "succeeded")
+            self.assertEqual(done2["progress"]["total_cases"], 6)
+            self.assertEqual(done2["progress"]["ready"], 6)
+            by_cand = {c["candidate_key"]: c for c in done2["candidates"]}
+            self.assertEqual(by_cand["candidate_model_1"]["ready"], 3)
+            self.assertEqual(by_cand["candidate_model_2"]["ready"], 3)
+            self.assertTrue(by_cand["candidate_model_2"]["online"])
+        finally:
+            pm.stop()
+
+    def test_prepare_severity_reject_marks_case_rejected(self) -> None:
+        class _RejectingEngine(_FakeEngine):
+            def prepare(self, *, raw_input_path, output_path, audit_path, batch_id, version):
+                kept = []
+                issues = []
+                for line in raw_input_path.read_text(encoding="utf-8").splitlines():
+                    if not line.strip():
+                        continue
+                    rec = json.loads(line)
+                    if rec.get("case_key") == "eq_00001":
+                        issues.append(
+                            {
+                                "severity": "reject",
+                                "reason": "no_final_answer",
+                                "detail": "trace 0 没有完整最终回答",
+                                "case_id": rec.get("case_id"),
+                            }
+                        )
+                    else:
+                        kept.append(line)
+                output_path.write_text("\n".join(kept) + ("\n" if kept else ""), encoding="utf-8")
+                audit_path.write_text(
+                    "\n".join(json.dumps(x, ensure_ascii=False) for x in issues) + "\n",
+                    encoding="utf-8",
+                )
+                return {"written": len(kept), "audit_issues": issues}
+
+        cfg = load_config(
+            env={"INTERNAL_EVAL_WORK_ROOT": self.tmp.name, "INTERNAL_EVAL_COLLECTOR_MODE": "mock"},
+            env_file=Path("/nonexistent_env_file"),
+        )
+        pm = PipelineManager(
+            cfg,
+            self.store,
+            engine=_RejectingEngine(eval_delay_sec=0.01),
+            collector=MockCollectorAdapter(cfg, trace_delay_sec=0.01),
+            start_worker=True,
+        )
+        try:
+            run, _ = pm.submit_run({"bench_key": "aime_bench_v2", "count": 2, "online": True, "description": "拒收测试"})
+            done = self._wait_terminal(self.store, run["run_id"], timeout=8.0)
+            self.assertEqual(done["status"], "completed_with_errors")
+            self.assertEqual(done["progress"]["ready"], 1)
+            self.assertEqual(done["progress"]["rejected"], 1)
+            self.assertEqual(done["progress"]["in_progress"], 0)
+        finally:
+            pm.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

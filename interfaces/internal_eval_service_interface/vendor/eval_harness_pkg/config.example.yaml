@@ -2,10 +2,12 @@
 # Relative paths resolve against this config file's directory.
 # Environment variables can be referenced with ${VAR_NAME}.
 
-# 1. OpenAI Responses API endpoint (required by run_eval.py)
+# 1. OpenAI-compatible API endpoint (required by run_eval.py)
 api:
   base_url: "https://your-gateway.example.com/v1"
   model: "gpt-5.4"
+  # Protocol: openai-responses (default) | openai-completions
+  api: "openai-responses"
   # Recommend reading from env var; or set `api_key: "sk-..."` directly.
   api_key_env: "OPENAI_API_KEY"
   thinking: "low"            # off | minimal | low | medium | high | xhigh | max

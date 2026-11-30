@@ -87,55 +87,75 @@ def _build_round_key(model: str, round_tag: str | None) -> str:
     return f"version_{day}_{model}_{secrets.token_hex(3)}"
 
 
-def _normalize_candidates(payload: dict[str, Any]) -> list[dict[str, Any]]:
+def _normalize_candidates(
+    payload: dict[str, Any],
+    *,
+    existing_keys: set[str] | None = None,
+    start_idx: int = 1,
+    default_baseline: bool = True,
+    default_key_prefix: str = "candidate_",
+) -> list[dict[str, Any]]:
     raw_cands = payload.get("candidates")
     if raw_cands is None:
-        # Single-candidate top-level shorthand: agent_id + description + optional base_url
+        # Single-candidate top-level shorthand: agent_id (or online=true) + description + optional base_url
         agent_id = str(payload.get("agent_id") or "").strip()
         source_mode = str(payload.get("source_mode") or "live").strip().lower()
-        if not agent_id and source_mode == "live":
-            raise ValueError("缺少必填参数 candidates（或顶层简写 agent_id）")
+        online = bool(payload.get("online", False))
+        if source_mode == "live" and not agent_id and not online:
+            raise ValueError("缺少必填参数 candidates（或顶层简写 agent_id / online=true）")
         raw_cands = [
             {
                 "candidate_key": payload.get("candidate_key"),
                 "agent_id": agent_id,
+                "online": online,
                 "base_url": payload.get("base_url"),
-                "description": payload.get("description") or agent_id or "线上历史基线",
+                "description": payload.get("description") or agent_id or ("线上默认模型" if online else "线上历史基线"),
                 "source_mode": source_mode,
-                "is_baseline": True,
+                "is_baseline": bool(payload.get("is_baseline", default_baseline)),
             }
         ]
     elif not isinstance(raw_cands, list) or not raw_cands:
         raise ValueError("candidates 必须是非空数组")
 
     normalized: list[dict[str, Any]] = []
+    existing = set(existing_keys or ())
     used_keys: set[str] = set()
     has_explicit_baseline = False
 
-    for idx, item in enumerate(raw_cands, 1):
+    for offset, item in enumerate(raw_cands):
+        idx = start_idx + offset
         if not isinstance(item, dict):
-            raise ValueError(f"candidates[{idx - 1}] 必须是对象")
+            raise ValueError(f"candidates[{offset}] 必须是对象")
         for bad_k in ("template_task_id", "is_pre", "step", "task_manager_step", "concurrency_limit"):
             if bad_k in item:
-                raise ValueError(f"candidates[{idx - 1}] 不允许传入底层调度参数 {bad_k!r}（已由服务端默认路由接管）")
+                raise ValueError(f"candidates[{offset}] 不允许传入底层调度参数 {bad_k!r}（已由服务端默认路由接管）")
 
         source_mode = str(item.get("source_mode") or "live").strip().lower()
         if source_mode not in ALLOWED_SOURCE_MODES:
-            raise ValueError(f"candidates[{idx - 1}].source_mode 仅支持 {list(ALLOWED_SOURCE_MODES)}")
+            raise ValueError(f"candidates[{offset}].source_mode 仅支持 {list(ALLOWED_SOURCE_MODES)}")
+
+        online = bool(item.get("online", False))
+        if online and source_mode != "live":
+            raise ValueError(f"candidates[{offset}] 仅 source_mode='live' 允许设置 online=true")
 
         agent_id = str(item.get("agent_id") or "").strip()
-        if source_mode == "live" and not agent_id:
-            raise ValueError(f"candidates[{idx - 1}] 缺少必填字段 agent_id")
+        if online and agent_id:
+            raise ValueError(f"candidates[{offset}] online=true 线上默认模型候选不可同时指定 agent_id")
+        if source_mode == "live" and not agent_id and not online:
+            raise ValueError(f"candidates[{offset}] 缺少必填字段 agent_id（或设置 online=true）")
 
-        raw_key = str(item.get("candidate_key") or f"candidate_{idx}").strip()
+        raw_key = str(item.get("candidate_key") or f"{default_key_prefix}{idx}").strip()
         if not SAFE_KEY_RE.match(raw_key):
             raise ValueError(f"candidate_key={raw_key!r} 不合法（需匹配 ^[A-Za-z0-9_.:-]+$）")
+        if raw_key in existing:
+            raise FileExistsError(f"候选标识已存在：{raw_key}")
         if raw_key in used_keys:
             raise ValueError(f"candidate_key={raw_key!r} 重复")
         used_keys.add(raw_key)
 
         base_url = str(item.get("base_url") or "").strip() or None
-        desc = str(item.get("description") or "").strip() or (agent_id if agent_id else f"线上历史基线 ({raw_key})")
+        default_desc = agent_id if agent_id else ("线上默认模型" if online else f"线上历史基线 ({raw_key})")
+        desc = str(item.get("description") or "").strip() or default_desc
         is_base = bool(item.get("is_baseline", False))
         if is_base:
             has_explicit_baseline = True
@@ -145,6 +165,7 @@ def _normalize_candidates(payload: dict[str, Any]) -> list[dict[str, Any]]:
                 "candidate_idx": idx,
                 "candidate_key": raw_key,
                 "agent_id": agent_id,
+                "online": online,
                 "base_url": base_url,
                 "description": desc,
                 "source_mode": source_mode,
@@ -152,7 +173,11 @@ def _normalize_candidates(payload: dict[str, Any]) -> list[dict[str, Any]]:
             }
         )
 
-    if not has_explicit_baseline and normalized:
+    live_online_flags = {c["online"] for c in normalized if c["source_mode"] == "live"}
+    if len(live_online_flags) > 1:
+        raise ValueError("单次请求不可混用 online=true 线上默认模型候选与指定 agent_id 候选")
+
+    if default_baseline and not has_explicit_baseline and normalized:
         normalized[0]["is_baseline"] = True
     return normalized
 
@@ -388,6 +413,52 @@ class PipelineManager:
             self._wake.set()
         return res
 
+    def append_candidates(self, run_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """Append 1..N candidates to an existing finished round and re-enqueue for execution."""
+        with self._submit_lock:
+            for bad_key in sorted(DEPRECATED_PAYLOAD_KEYS & set(payload.keys())):
+                raise ValueError(f"参数 {bad_key!r} 已废弃或已收归服务端默认路由，请使用新版极简契约")
+
+            run = self.store.get_run(run_id)
+            if not run:
+                raise KeyError(run_id)
+            if run["status"] in ACTIVE_RUN_STATUSES:
+                raise RuntimeError(f"任务当前处于 {run['status']} 状态，请等待结束或先取消后再追加候选")
+
+            targets = self.store.get_targets(run_id)
+            if not targets:
+                raise ValueError(f"轮次 {run_id} 尚无固定题单，无法追加候选")
+
+            existing_cands = self.store.get_candidates(run_id)
+            existing_keys = {c["candidate_key"] for c in existing_cands}
+            start_idx = max((int(c["candidate_idx"]) for c in existing_cands), default=0) + 1
+            key_prefix = (
+                "candidate_model_"
+                if any(str(k).startswith("candidate_model_") for k in existing_keys)
+                else "candidate_"
+            )
+            new_cands = _normalize_candidates(
+                payload,
+                existing_keys=existing_keys,
+                start_idx=start_idx,
+                default_baseline=False,
+                default_key_prefix=key_prefix,
+            )
+
+            running_runs = self.store.list_runs_by_statuses(tuple(RUNNING_STATUSES))
+            queued_runs = self.store.list_runs_by_statuses(("queued",))
+            if len(running_runs) + len(queued_runs) >= self.cfg.max_concurrent_runs + self.cfg.max_queued_runs:
+                raise RunQueueFullError(
+                    active_run_ids=[r["run_id"] for r in running_runs],
+                    queued_run_ids=[r["run_id"] for r in queued_runs],
+                    max_concurrent_runs=self.cfg.max_concurrent_runs,
+                    max_queued_runs=self.cfg.max_queued_runs,
+                )
+
+            added = self.store.append_candidates(run_id, new_cands)
+        self._wake.set()
+        return {"run_id": run_id, "added_candidates": added}
+
     # ---- Scheduler Loop ----------------------------------------------------
 
     def _scheduler_loop(self) -> None:
@@ -531,7 +602,7 @@ class PipelineManager:
 
         # ---- Step 6: Finalize (final auto_leaf + deliverables + terminal) --
         self.store.update_run(run_id, status="finalizing", stage="finalizing")
-        self._finalize_run(run_id, live_candidates, work_dir, shared_tax_dir)
+        self._finalize_run(run_id, active_live, work_dir, shared_tax_dir)
 
     def _populate_slice_candidate(
         self,
@@ -870,7 +941,8 @@ class PipelineManager:
                 )
                 rejected_keys: set[str] = set()
                 for issue in prep_report.get("audit_issues") or []:
-                    if str(issue.get("status") or "").lower() == "rejected":
+                    sev = str(issue.get("severity") or issue.get("status") or "").strip().lower()
+                    if sev in ("reject", "rejected", "error"):
                         rck = extract_case_key(issue)
                         if rck:
                             rejected_keys.add(rck)
@@ -880,8 +952,10 @@ class PipelineManager:
                                 rck,
                                 status="rejected",
                                 failed_stage="prepare",
-                                error_code="PREPARE_REJECTED",
-                                error_message=str(issue.get("reason") or issue.get("message") or "清洗校验未通过"),
+                                error_code=str(issue.get("reason") or "PREPARE_REJECTED")[:64],
+                                error_message=str(
+                                    issue.get("detail") or issue.get("reason") or issue.get("message") or "清洗校验未通过"
+                                ),
                             )
 
                 prepared_keys = [
@@ -982,18 +1056,24 @@ class PipelineManager:
             wake_ev.wait(timeout=0.5)
             wake_ev.clear()
 
-        # Mark any remaining unfetched pending cases as failed after collector finished
+        # Mark any remaining non-terminal cases as failed after collector & eval finished
         if not self._is_cancelled(run_id):
-            leftover = self.store.get_candidate_cases(run_id, candidate_key=ckey, statuses=("pending",))
+            leftover = self.store.get_candidate_cases(
+                run_id,
+                candidate_key=ckey,
+                statuses=("pending", "fetched", "prepared", "evaluating"),
+            )
             for lc in leftover:
+                st_cur = lc["status"]
+                is_eval_gap = st_cur in ("prepared", "evaluating")
                 self.store.mark_case_stage(
                     run_id,
                     ckey,
                     lc["case_key"],
                     status="failed",
-                    failed_stage="fetch",
-                    error_code="TRACE_MISSING",
-                    error_message="推理任务结束但未产出该样本 trace",
+                    failed_stage="eval" if is_eval_gap else "fetch",
+                    error_code="EVAL_NO_OUTPUT" if is_eval_gap else "TRACE_MISSING",
+                    error_message="评测执行结束但未产出归因结果" if is_eval_gap else "推理任务结束但未产出该样本 trace",
                 )
 
     def _finalize_run(

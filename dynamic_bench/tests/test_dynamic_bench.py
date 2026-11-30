@@ -116,7 +116,7 @@ class TestDynamicBenchInvariants(unittest.TestCase):
             {"model": "m", "trace_id": "b", "question": "https://example.com/abc", "session_round": 1, "day": "2026-11-01", "group": "0_daily_eval"},
             {"model": "m", "trace_id": "c", "question": "AAPL 2025 revenue breakdown?", "session_round": 1, "day": "2026-11-01", "group": "0_daily_eval", "request_time": "2026-11-01T08:00:00Z"},
             {"model": "m", "trace_id": "c2", "question": "aapl 2025 revenue breakdown", "session_round": 1, "day": "2026-11-01", "group": "0_daily_eval", "request_time": "2026-11-01T09:00:00Z"},
-            {"model": "m", "trace_id": "d", "question": "还有呢", "session_round": 3, "day": "2026-11-01", "group": "0_daily_eval"},
+            {"model": "m", "trace_id": "d", "question": "给我K线", "session_round": 3, "day": "2026-11-01", "group": "0_daily_eval"},
         ]
         out = dedupe_and_gate(raw, stats=st)
         self.assertEqual([c["trace_id"] for c in out], ["c", "d"])
@@ -125,6 +125,35 @@ class TestDynamicBenchInvariants(unittest.TestCase):
         self.assertEqual(st["q_too_short"], 1)
         self.assertEqual(st["q_url_only"], 1)
         self.assertEqual(st["dup_collapsed"], 1)
+
+    def test_multiturn_uses_turn_index_and_requires_history(self) -> None:
+        st = collections.Counter()
+        raw = [
+            # Turn 1 of a 3-turn session -> must be classified as single (and dropped if blacklisted/too short)
+            {"model": "m", "trace_id": "t1_short", "question": "Yes", "session_round": 3, "turn_index": 1, "day": "2026-11-01", "group": "0_daily_eval"},
+            {"model": "m", "trace_id": "t1_full", "question": "Compare NVDA vs AMD Q3 margin", "session_round": 3, "turn_index": 1, "day": "2026-11-01", "group": "0_daily_eval"},
+            # Pure confirmations / options / poll votes / noise -> blacklisted EVEN IF multi with history!
+            {"model": "m", "trace_id": "bl_yes", "question": "Yes", "session_round": 3, "turn_index": 2, "has_history": True, "day": "2026-11-01", "group": "0_daily_eval"},
+            {"model": "m", "trace_id": "bl_cn", "question": "好的，继续", "session_round": 3, "turn_index": 2, "has_history": True, "day": "2026-11-01", "group": "0_daily_eval"},
+            {"model": "m", "trace_id": "bl_poll", "question": "The user voted for [Yes] in the poll regarding [Hold]", "session_round": 3, "turn_index": 2, "has_history": True, "day": "2026-11-01", "group": "0_daily_eval"},
+            {"model": "m", "trace_id": "bl_opt", "question": "2", "session_round": 3, "turn_index": 2, "has_history": True, "day": "2026-11-01", "group": "0_daily_eval"},
+            {"model": "m", "trace_id": "bl_wat", "question": "Wat", "session_round": 3, "turn_index": 2, "has_history": True, "day": "2026-11-01", "group": "0_daily_eval"},
+            # Genuine turn 2 with NO recoverable PG history -> dropped
+            {"model": "m", "trace_id": "t2_orphan", "question": "给我K线", "session_round": 3, "turn_index": 2, "has_history": False, "day": "2026-11-01", "group": "0_daily_eval"},
+            # Genuine turn 2 WITH recoverable PG history & real financial intent -> kept!
+            {"model": "m", "trace_id": "t2_kline", "question": "给我K线", "session_round": 3, "turn_index": 2, "has_history": True, "day": "2026-11-01", "group": "0_daily_eval"},
+            {"model": "m", "trace_id": "t2_ticker", "question": "9984", "session_round": 3, "turn_index": 2, "has_history": True, "day": "2026-11-01", "group": "0_daily_eval"},
+            {"model": "m", "trace_id": "t2_pe", "question": "pe>100", "session_round": 3, "turn_index": 2, "has_history": True, "day": "2026-11-01", "group": "0_daily_eval"},
+            {"model": "m", "trace_id": "t2_thai", "question": "INT ตอนนี้ราคาลดลงมาก ปัจัยพื้นฐานยังคงเดิมหรือไม่", "session_round": 3, "turn_index": 2, "has_history": True, "day": "2026-11-01", "group": "0_daily_eval"},
+        ]
+        out = dedupe_and_gate(raw, stats=st)
+        by_id = {c["trace_id"]: c for c in out}
+        self.assertEqual(set(by_id.keys()), {"t1_full", "t2_kline", "t2_ticker", "t2_pe", "t2_thai"})
+        self.assertEqual(by_id["t1_full"]["turn"], "single")
+        self.assertEqual(by_id["t2_kline"]["turn"], "multi")
+        self.assertTrue(by_id["t2_kline"]["short_followup"])
+        self.assertEqual(st["multi_no_history_dropped"], 1)
+        self.assertGreaterEqual(st["q_blacklisted"], 5)
 
     def test_filter_sampling_nesting_determinism_and_stats(self) -> None:
         tax = _make_taxonomy()

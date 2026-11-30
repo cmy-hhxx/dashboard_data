@@ -66,6 +66,33 @@ class _MockTMServer:
                         }
                     )
                     return
+                if self.path.endswith("/tasks/tpl_online"):
+                    self._send(
+                        {
+                            "task_id": "tpl_online",
+                            "task_name": "AIME_RSI_ONLINETEST_{DATE_TIME}",
+                            "concurrency_limit": 1,
+                            "concurrency_schedule": {"0": 5, "9": 1, "18": 5},
+                            "pipeline": {
+                                "is_cn": False,
+                                "is_deep": False,
+                                "parallel": True,
+                                "steps": [
+                                    {
+                                        "key": "online-expert",
+                                        "fetcher": "new",
+                                        "is_pre": False,
+                                        "is_deep": False,
+                                        "mode": "expert",
+                                        "user_id": "1817014354",
+                                        "schedule_user_id": "1817014354",
+                                        "agent_id": "",
+                                    }
+                                ],
+                            },
+                        }
+                    )
+                    return
                 if "/tasks/tm_job_1/items" in self.path:
                     self._send({"total": 1, "items": [{"item_id": "i1", "error": "not_ready"}]})
                     return
@@ -231,6 +258,198 @@ class TestTaskManagerRoutingAndDropDir(unittest.TestCase):
         self.assertEqual(len(received["candidate_1"]), 2)
         self.assertEqual(len(received["candidate_2"]), 2)
         self.assertTrue(len(inf_snapshots) >= 1)
+
+    def test_online_template_preserves_step_key_and_schedule(self) -> None:
+        online_cfg = load_config(
+            env={
+                "INTERNAL_EVAL_COLLECTOR_MODE": "task_manager",
+                "INTERNAL_EVAL_TASK_MANAGER_BASE_URL": self.tm.base_url,
+                "INTERNAL_EVAL_TASK_MANAGER_USER_ID": "test_user",
+                "INTERNAL_EVAL_TASK_MANAGER_TEMPLATE_TASK_ID": "tpl_001",
+                "INTERNAL_EVAL_TASK_MANAGER_ONLINE_TEMPLATE_TASK_ID": "tpl_online",
+                "INTERNAL_EVAL_TASK_MANAGER_CONCURRENCY": "10",
+                "INTERNAL_EVAL_TASK_MANAGER_DROP_ROOT": self.tmp.name,
+                "INTERNAL_EVAL_TASK_MANAGER_POLL_INTERVAL_SEC": "0.05",
+                "INTERNAL_EVAL_TASK_MANAGER_RECOVERY_INTERVAL_SEC": "0.5",
+                "INTERNAL_EVAL_TASK_MANAGER_DROP_WAIT_TIMEOUT_SEC": "2.0",
+            },
+            env_file=Path("/nonexistent_env_file"),
+        )
+        adapter = TaskManagerCollectorAdapter(online_cfg)
+        run = {"run_id": "version_20261127_aime_expert", "model": "aime_expert", "version_tag": "20261127", "runtime": {}}
+        cands = [
+            {
+                "candidate_key": "candidate_model_2",
+                "agent_id": "",
+                "online": True,
+                "description": "线上新版(20261127 online-expert)",
+            }
+        ]
+        targets = [{"case_key": "eq_00001", "eq_index": 1, "question": "Q1", "source_trace_id": "t1"}]
+        received: list[dict[str, Any]] = []
+        done_ev = threading.Event()
+        state = adapter.dispatch(
+            run=run,
+            live_candidates=cands,
+            targets=targets,
+            already_ingested={"candidate_model_2": set()},
+            on_traces=lambda _k, batch: received.extend(batch),
+            on_candidate_done=lambda *_a: done_ev.set(),
+            on_inference_progress=lambda _p: None,
+            save_tm_state=lambda _s: None,
+            cancel_check=lambda: False,
+        )
+        self.assertEqual(state["cand_to_step_key"], {"candidate_model_2": "online-expert"})
+        self.assertTrue(state["task_name"].startswith("AIME_RSI_ONLINETEST_"))
+        created = self.tm.created_tasks[-1]
+        self.assertEqual(created["concurrency_limit"], 1)
+        self.assertEqual(created["concurrency_schedule"], {"0": 5, "9": 1, "18": 5})
+        self.assertEqual(created["pipeline"]["steps"][0]["key"], "online-expert")
+        self.assertEqual(created["pipeline"]["steps"][0]["agent_id"], "")
+
+        drop_dir = Path(state["task_drop_dir"])
+        with (drop_dir / "online-expert.jsonl").open("w", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps(
+                    {
+                        "case_key": "eq_00001",
+                        "trace_id": "tr_online_1",
+                        "messages": [
+                            {"role": "user", "type": "user_question", "content": "Q1"},
+                            {"role": "assistant", "type": "final_answer", "content": "A1"},
+                        ],
+                    }
+                )
+                + "\n"
+            )
+        self.tm.task_status = "completed"
+        self.assertTrue(done_ev.wait(timeout=5.0))
+        self.assertEqual(len(received), 1)
+        self.assertEqual(received[0]["case_key"], "eq_00001")
+
+    def test_empty_traces_skipped_until_overwritten_with_messages(self) -> None:
+        # 1) Direct unit checks on _is_eval_ready_record
+        self.assertFalse(TaskManagerCollectorAdapter._is_eval_ready_record({"traces": []}))
+        self.assertFalse(TaskManagerCollectorAdapter._is_eval_ready_record({"traces": [{"messages": []}]}))
+        self.assertFalse(TaskManagerCollectorAdapter._is_eval_ready_record({"traces": [{"meta": {}, "messages": []}]}))
+        self.assertFalse(TaskManagerCollectorAdapter._is_eval_ready_record({"messages": []}))
+        self.assertFalse(
+            TaskManagerCollectorAdapter._is_eval_ready_record(
+                {"lf_ok": False, "traces": [{"messages": [{"role": "user", "content": "hi"}]}]}
+            )
+        )
+        self.assertTrue(
+            TaskManagerCollectorAdapter._is_eval_ready_record(
+                {"traces": [{"messages": [{"role": "user", "content": "hi"}]}]}
+            )
+        )
+        self.assertTrue(
+            TaskManagerCollectorAdapter._is_eval_ready_record(
+                {"messages": [{"role": "user", "content": "hi"}]}
+            )
+        )
+        # Defer incomplete records (has_final_answer=False / litefuse_complete=False) until terminal flush
+        incomplete_rec = {
+            "meta": {"has_final_answer": False, "litefuse_complete": False},
+            "traces": [{"messages": [{"role": "user", "content": "hi"}]}],
+        }
+        self.assertFalse(TaskManagerCollectorAdapter._is_eval_ready_record(incomplete_rec, allow_incomplete=False))
+        self.assertTrue(TaskManagerCollectorAdapter._is_eval_ready_record(incomplete_rec, allow_incomplete=True))
+
+        # 2) End-to-end poller race: empty shell written first, later os.replace'd with full trace
+        online_cfg = load_config(
+            env={
+                "INTERNAL_EVAL_COLLECTOR_MODE": "task_manager",
+                "INTERNAL_EVAL_TASK_MANAGER_BASE_URL": self.tm.base_url,
+                "INTERNAL_EVAL_TASK_MANAGER_USER_ID": "test_user",
+                "INTERNAL_EVAL_TASK_MANAGER_ONLINE_TEMPLATE_TASK_ID": "tpl_online",
+                "INTERNAL_EVAL_TASK_MANAGER_DROP_ROOT": self.tmp.name,
+                "INTERNAL_EVAL_TASK_MANAGER_POLL_INTERVAL_SEC": "0.05",
+                "INTERNAL_EVAL_TASK_MANAGER_RECOVERY_INTERVAL_SEC": "0.5",
+                "INTERNAL_EVAL_TASK_MANAGER_DROP_WAIT_TIMEOUT_SEC": "2.0",
+            },
+            env_file=Path("/nonexistent_env_file"),
+        )
+        adapter = TaskManagerCollectorAdapter(online_cfg)
+        run = {"run_id": "version_20261130_aime_expert_race", "model": "aime_expert", "version_tag": "20261130", "runtime": {}}
+        cands = [{"candidate_key": "candidate_model_2", "agent_id": "", "online": True, "description": "线上新版"}]
+        targets = [{"case_key": "eq_00001", "eq_index": 1, "question": "Q1", "source_trace_id": "t1"}]
+        received: list[dict[str, Any]] = []
+        done_ev = threading.Event()
+        state = adapter.dispatch(
+            run=run,
+            live_candidates=cands,
+            targets=targets,
+            already_ingested={"candidate_model_2": set()},
+            on_traces=lambda _k, batch: received.extend(batch),
+            on_candidate_done=lambda *_a: done_ev.set(),
+            on_inference_progress=lambda _p: None,
+            save_tm_state=lambda _s: None,
+            cancel_check=lambda: False,
+        )
+        drop_file = Path(state["task_drop_dir"]) / "online-expert.jsonl"
+        # First write empty-messages shell (simulating LiteFuse not yet flushed)
+        drop_file.write_text(
+            json.dumps({"case_id": f"{run['run_id']}_eq_00001", "traces": [{"meta": {}, "messages": []}]}) + "\n",
+            encoding="utf-8",
+        )
+        time.sleep(0.2)
+        self.assertEqual(len(received), 0, "Empty-messages trace shell must NOT be ingested")
+
+        # Simulate ab_build atomic os.replace with populated messages
+        tmp_file = drop_file.with_suffix(".jsonl.tmp")
+        tmp_file.write_text(
+            json.dumps(
+                {
+                    "case_id": f"{run['run_id']}_eq_00001",
+                    "traces": [
+                        {
+                            "meta": {"trace_id": "tr_repaired_1"},
+                            "messages": [
+                                {"role": "user", "type": "user_question", "content": "Q1"},
+                                {"role": "assistant", "type": "final_answer", "content": "A1"},
+                            ],
+                        }
+                    ],
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        tmp_file.replace(drop_file)
+        self.tm.task_status = "completed"
+        self.assertTrue(done_ev.wait(timeout=5.0))
+        self.assertEqual(len(received), 1)
+        self.assertEqual(received[0]["case_key"], "eq_00001")
+
+    def test_multiturn_dropped_trace_aligns_user_question_to_target(self) -> None:
+        raw_rec = {
+            "meta": {"has_final_answer": True, "litefuse_complete": True},
+            "traces": [
+                {
+                    "meta": {"trace_id": "tr_turn3"},
+                    "messages": [
+                        {"role": "user", "type": "user_question", "content": "[2026-11-30T07:35:20-05:00] Turn 1 daily brief"},
+                        {"role": "assistant", "type": "final_answer", "content": "Locked in for Turn 3."},
+                    ],
+                }
+            ],
+        }
+        norm = TaskManagerCollectorAdapter._normalize_dropped_trace(
+            raw_rec,
+            run={"run_id": "r1", "version_tag": "20261130"},
+            candidate={"candidate_key": "candidate_model_2", "description": "新版"},
+            step_key="online-expert",
+            task_id="tm1",
+            fallback_case_key="eq_00011",
+            fallback_question="Don't redo it. Just lock in this correct manner.",
+            is_multi_turn=True,
+        )
+        self.assertEqual(
+            norm["traces"][0]["messages"][0]["content"],
+            "Don't redo it. Just lock in this correct manner.",
+        )
+        self.assertIn("Turn 1 daily brief", norm["meta"]["original_dropped_user_question"])
 
 
 if __name__ == "__main__":

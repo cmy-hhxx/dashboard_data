@@ -869,7 +869,12 @@ def build_task_spec_for_candidates(
     steps: list[dict[str, Any]] = []
     for idx, cand in enumerate(live_candidates):
         ckey = str(cand["candidate_key"])
-        step_key = _sanitize_step_key(ckey, f"candidate_{idx + 1}")
+        is_online_cand = bool(cand.get("online"))
+        tpl_step_key = str(base_tpl_step.get("key") or "").strip() if isinstance(base_tpl_step, dict) else ""
+        if is_online_cand and len(live_candidates) == 1 and tpl_step_key:
+            step_key = _sanitize_step_key(tpl_step_key, f"candidate_{idx + 1}")
+        else:
+            step_key = _sanitize_step_key(ckey, f"candidate_{idx + 1}")
         step: dict[str, Any] = {
             "key": step_key,
             "fetcher": "new",

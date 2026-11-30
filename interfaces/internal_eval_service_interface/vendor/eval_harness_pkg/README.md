@@ -22,7 +22,7 @@ python human_read_eval.py -c config.yaml
 
 ```yaml
 api:
-  base_url: "https://your-gateway.example.com/v1"  # OpenAI Responses 协议端点
+  base_url: "https://your-gateway.example.com/v1"  # 默认 OpenAI Responses 协议，可选 api: "openai-completions"
   model: "gpt-5.4"
   api_key_env: "OPENAI_API_KEY"                    # 或直接填写 api_key
 
@@ -46,7 +46,7 @@ prepare:
 ## 执行评测（`run_eval.py`）
 
 - 支持单轮扁平 `messages`（A / B 两种轨迹格式）及多轮 `traces` 会话 JSONL。
-- 通过 OpenAI Responses API 执行归因评测，逐条追加写入 `output` 指定的 JSONL 文件（每条样本一行归因结论）。
+- 默认通过 OpenAI Responses API 执行归因评测（也可在 `api.api` 中显式切换为 `openai-completions`），逐条追加写入 `output` 指定的 JSONL 文件（每条样本一行归因结论）。
 - **断点续跑**：默认开启 `resume: true`，重跑相同命令会自动修补尾部截断行并跳过 `output` 中已完成的样本；传入 `--no-resume` 可清空重评。
 
 常用参数：`--limit N`（冒烟测试）、`--concurrency N`、`--no-resume`、`--fail-on-reject`、`-q`。

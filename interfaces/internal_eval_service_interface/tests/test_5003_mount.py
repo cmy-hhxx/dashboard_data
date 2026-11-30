@@ -85,7 +85,7 @@ class TestUnifiedAuthAndHTTP(unittest.TestCase):
         return srv, f"http://{host}:{port}", app
 
     def test_remote_role_enforcement(self) -> None:
-        _, base, _ = self._start_server(allow_localhost=False)
+        _, base, app = self._start_server(allow_localhost=False)
 
         # Public endpoints require no token
         st, h = _http_call(base, "GET", "/api/v1/internal-eval/healthz")
@@ -152,6 +152,37 @@ class TestUnifiedAuthAndHTTP(unittest.TestCase):
         st, cancelled = _http_call(base, "POST", f"/api/v1/internal-eval/runs/{run_id}/cancel", token="tok_rw", body={})
         self.assertEqual(st, 200)
         self.assertEqual(cancelled["data"]["status"], "cancelled")
+
+        # POST /runs/{run_id}/candidates: ro -> 403, missing -> 404, no targets -> 400
+        st, _ = _http_call(base, "POST", f"/api/v1/internal-eval/runs/{run_id}/candidates", token="tok_ro", body={"online": True})
+        self.assertEqual(st, 403)
+        st, _ = _http_call(base, "POST", "/api/v1/internal-eval/runs/nonexistent/candidates", token="tok_rw", body={"online": True})
+        self.assertEqual(st, 404)
+        st, _ = _http_call(base, "POST", f"/api/v1/internal-eval/runs/{run_id}/candidates", token="tok_rw", body={"online": True})
+        self.assertEqual(st, 400)
+
+        # Seed targets on the cancelled run and append an online candidate -> 201
+        app.store.set_targets_and_init_cases(run_id, [{"eq_index": 1, "case_key": "eq_00001", "question": "Q1", "source_trace_id": "t1"}])
+        st, app_resp = _http_call(
+            base,
+            "POST",
+            f"/api/v1/internal-eval/runs/{run_id}/candidates",
+            token="tok_rw",
+            body={"candidate_key": "candidate_2", "online": True, "description": "线上新版"},
+        )
+        self.assertEqual(st, 201)
+        self.assertEqual(app_resp["data"]["added_candidates"][0]["candidate_key"], "candidate_2")
+        self.assertEqual(app_resp["data"]["run"]["status"], "queued")
+
+        # While queued (active), appending again -> 409
+        st, _ = _http_call(
+            base,
+            "POST",
+            f"/api/v1/internal-eval/runs/{run_id}/candidates",
+            token="tok_rw",
+            body={"candidate_key": "candidate_3", "online": True},
+        )
+        self.assertEqual(st, 409)
 
     def test_localhost_exempt_from_token(self) -> None:
         _, base, _ = self._start_server(allow_localhost=True)

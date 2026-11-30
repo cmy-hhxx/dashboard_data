@@ -24,6 +24,7 @@ class ApiConfig:
     model: str
     api_key: str | None = None
     api_key_env: str | None = None
+    api: str = "openai-responses"
     thinking: str = "low"
     compact_thinking: str = "off"
     trace_thinking: str = "off"
@@ -107,8 +108,8 @@ class HumanReadConfig:
     max_tokens: int = 16384
     timeout_seconds: int = 180
     max_retries: int = 8
-    problem_batch_size: int = 3
-    compact_batch_size: int = 12
+    problem_batch_size: int = 8
+    compact_batch_size: int = 24
     limit: int | None = None
     retry_failed: bool = False
     runtime_config: Path | None = None
@@ -365,11 +366,15 @@ def load_config(
             base_url_raw = _validate_url(base_url_raw)
         api_key = str(api_raw["api_key"]).strip() if api_raw.get("api_key") is not None else None
         api_key_env = str(api_raw["api_key_env"]).strip() if api_raw.get("api_key_env") is not None else None
+        api_protocol = str(api_raw.get("api") or "openai-responses").strip()
+        if api_protocol not in ("openai-responses", "openai-completions"):
+            raise ValueError("api.api must be 'openai-responses' or 'openai-completions'")
         api_cfg = ApiConfig(
             base_url=base_url_raw,
             model=model_raw,
             api_key=api_key or None,
             api_key_env=api_key_env or None,
+            api=api_protocol,
             thinking=_thinking(api_raw.get("thinking"), "api.thinking", "low"),
             compact_thinking=_thinking(api_raw.get("compact_thinking"), "api.compact_thinking", "off"),
             trace_thinking=_thinking(api_raw.get("trace_thinking"), "api.trace_thinking", "off"),
@@ -490,8 +495,8 @@ def load_config(
         max_tokens=_positive_int(hr_raw.get("max_tokens"), "human_read.max_tokens", 16384),
         timeout_seconds=_positive_int(hr_raw.get("timeout_seconds"), "human_read.timeout_seconds", 180),
         max_retries=_positive_int(hr_raw.get("max_retries"), "human_read.max_retries", 8, minimum=0),
-        problem_batch_size=_positive_int(hr_raw.get("problem_batch_size"), "human_read.problem_batch_size", 3),
-        compact_batch_size=_positive_int(hr_raw.get("compact_batch_size"), "human_read.compact_batch_size", 12),
+        problem_batch_size=_positive_int(hr_raw.get("problem_batch_size"), "human_read.problem_batch_size", 8),
+        compact_batch_size=_positive_int(hr_raw.get("compact_batch_size"), "human_read.compact_batch_size", 24),
         limit=hr_limit,
         retry_failed=bool(hr_raw.get("retry_failed", False)),
         runtime_config=_resolve_path(hr_raw.get("runtime_config"), anchor),

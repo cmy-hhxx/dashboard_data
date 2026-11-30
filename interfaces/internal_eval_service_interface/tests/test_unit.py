@@ -62,6 +62,64 @@ class TestConfigAndAuthTokens(unittest.TestCase):
         self.assertEqual(r_other["template_task_id"], "tpl_default")
         self.assertEqual(r_other["concurrency_limit"], 8)
 
+    def test_tm_online_route_preserves_template_concurrency(self) -> None:
+        cfg = load_config(
+            env={
+                "INTERNAL_EVAL_TASK_MANAGER_TEMPLATE_TASK_ID": "2740e85cb7b34909",
+                "INTERNAL_EVAL_TASK_MANAGER_ONLINE_TEMPLATE_TASK_ID": "d2f68436629c4ac9",
+                "INTERNAL_EVAL_TASK_MANAGER_CONCURRENCY": "10",
+            },
+            env_file=Path("/nonexistent_env_file"),
+        )
+        r_default = cfg.resolve_tm_route("aime_expert")
+        self.assertEqual(r_default["template_task_id"], "2740e85cb7b34909")
+        self.assertEqual(r_default["concurrency_limit"], 10)
+
+        r_online = cfg.resolve_tm_route("aime_expert", online=True)
+        self.assertEqual(r_online["template_task_id"], "d2f68436629c4ac9")
+        self.assertNotIn("concurrency_limit", r_online)
+        self.assertEqual(cfg.task_manager_max_history_turns, 5)
+
+    def test_extract_history_from_nested_trace_message_pool_stops_at_subagent_system(self) -> None:
+        from internal_eval.bench_sampler import extract_history_messages
+        from internal_eval.task_manager import build_testset_cases
+
+        doc = {
+            "question": "Don't redo it. Just lock in this correct manner.",
+            "traces": [
+                {
+                    "messages": [{"role": "user", "type": "user_question", "content": "Don't redo it. Just lock in this correct manner."}],
+                    "message_pool": [
+                        {"role": "system", "content": "Main AIME system prompt"},
+                        {"role": "user", "content": "[2026-11-05T07:00:00-05:00] Daily market brief please"},
+                        {"role": "assistant", "content": "Here is the brief"},
+                        {"role": "user", "content": "Why is the 596 ticker list missing?"},
+                        {"role": "assistant", "content": "You're right to push on this"},
+                        {"role": "user", "content": "[2026-11-05T07:10:00-05:00] Don't redo it. Just lock in this correct manner."},
+                        {"role": "system", "content": "Sub-agent FinQuery system prompt"},
+                        {"role": "user", "content": "Don't redo it. Just lock in this correct manner."},
+                    ],
+                }
+            ],
+        }
+        hist = extract_history_messages(doc)
+        user_qs = [m["content"] for m in hist if m["role"] == "user"]
+        self.assertEqual(user_qs, ["Daily market brief please", "Why is the 596 ticker list missing?"])
+
+        cases = build_testset_cases(
+            "run_mt",
+            [{"case_key": "eq_00011", "eq_index": 11, "turn": "multi", "question": doc["question"], "history_messages": hist}],
+            max_history_turns=5,
+        )
+        self.assertEqual(
+            [x["query"] for x in cases[0]["input_list"]],
+            [
+                "Daily market brief please",
+                "Why is the 596 ticker list missing?",
+                "Don't redo it. Just lock in this correct manner.",
+            ],
+        )
+
 
 class TestMinimalContractValidation(unittest.TestCase):
     def setUp(self) -> None:
@@ -146,6 +204,36 @@ class TestMinimalContractValidation(unittest.TestCase):
         run, _ = self.pm.submit_run({"agent_id": "a1", "count": 7, "description": "抽7题"})
         self.assertEqual(run["model"], "aime_expert")
         self.assertEqual(run["requested_count"], 7)
+
+    def test_online_candidate_validation(self) -> None:
+        run, created = self.pm.submit_run(
+            {
+                "bench_key": "bench_custom_v1",
+                "online": True,
+                "description": "线上默认模型",
+            }
+        )
+        self.assertTrue(created)
+        cands = self.store.get_candidates(run["run_id"])
+        self.assertEqual(len(cands), 1)
+        self.assertTrue(cands[0]["online"])
+        self.assertEqual(cands[0]["agent_id"], "")
+        self.assertEqual(cands[0]["source_mode"], "live")
+
+        # Reject online=True with non-empty agent_id, slice mode, or mixed batch
+        for bad in (
+            {"bench_key": "bench_custom_v1", "online": True, "agent_id": "a1"},
+            {"bench_key": "bench_custom_v1", "online": True, "source_mode": "slice"},
+            {
+                "bench_key": "bench_custom_v1",
+                "candidates": [
+                    {"online": True, "description": "线上"},
+                    {"agent_id": "a1", "description": "预发"},
+                ],
+            },
+        ):
+            with self.assertRaises(ValueError, msg=f"Should reject {bad}"):
+                self.pm.submit_run(bad)
 
 
 class TestCompare1ToN(unittest.TestCase):

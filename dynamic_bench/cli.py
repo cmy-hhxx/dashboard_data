@@ -54,7 +54,14 @@ def run_build(args: argparse.Namespace) -> dict[str, Any]:
     stats = collections.Counter()
     with connect_direct(cfg, app_name="dynamic_bench_build") as conn:
         tax = load_pg_taxonomy(conn, cfg.product, models)
-        raw_cases = load_pg_cases(conn, cfg.product, models, real_users_only=real_users_only)
+        raw_cases = load_pg_cases(
+            conn,
+            cfg.product,
+            models,
+            real_users_only=real_users_only,
+            data_root=cfg.data_root,
+            verify_pg_history=True,
+        )
 
     stats["raw_evaluated_cases"] = len(raw_cases)
     clustered_cases = resolve_and_filter_cases(raw_cases, stats)

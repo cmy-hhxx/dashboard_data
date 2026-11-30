@@ -209,7 +209,8 @@ def repair_question_in_row(row: dict[str, Any]) -> tuple[dict[str, Any], bool]:
        skipping missing-question mutation for `lf_plugin_v2` captured-question rows).
     2) Single-trace multi-turn records can carry Turn 1's stale question,
        placeholders, transcript dumps, or internal `--- ---` wrapper blocks in
-       `messages[-1]` / `meta.question`; normalize them identically to `chunking.py`.
+       `messages[-1]` / `meta.question`; normalize them consistently with the
+       main repository's input normalization rules.
     """
     meta = row.get("meta") if isinstance(row.get("meta"), dict) else {}
     is_lf_v2 = meta.get("fetched_by") == "lf_plugin_v2"

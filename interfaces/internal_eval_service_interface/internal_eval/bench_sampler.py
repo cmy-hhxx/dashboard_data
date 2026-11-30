@@ -24,9 +24,23 @@ def _clean_pool_content(content: Any) -> Any:
     return content
 
 
+def _norm_match_text(text: Any) -> str:
+    return re.sub(r"\s+", " ", _clean_pool_content(str(text or ""))).strip()
+
+
 def extract_history_messages(row: dict[str, Any]) -> list[dict[str, Any]]:
-    """Extract prior conversation turns before the final target user question."""
+    """Extract prior conversation turns before the final target user question.
+
+    Supports both top-level `messages`/`message_pool` and nested `traces[0].messages`/`traces[0].message_pool`.
+    In `message_pool`, stops at any subsequent `role='system'` boundary so sub-agent internal prompts
+    (e.g. FinQuery repeating the current query) never pollute the main conversation history.
+    """
+    traces = row.get("traces") if isinstance(row.get("traces"), list) else []
+    t0 = traces[0] if traces and isinstance(traces[0], dict) else {}
+
     messages = row.get("messages")
+    if not (isinstance(messages, list) and messages):
+        messages = t0.get("messages")
     if isinstance(messages, list) and messages:
         last_user_idx = -1
         for idx, msg in enumerate(messages):
@@ -57,14 +71,23 @@ def extract_history_messages(row: dict[str, Any]) -> list[dict[str, Any]]:
                 return history
 
     pool = row.get("message_pool")
+    if not (isinstance(pool, list) and pool):
+        pool = t0.get("message_pool")
     if not isinstance(pool, list) or not pool:
         return []
-    target_q = str(row.get("question") or "").strip()
+    target_q = _norm_match_text(row.get("question") or "")
     pool_turns: list[dict[str, Any]] = []
+    seen_non_system = False
     for msg in pool:
         if not isinstance(msg, dict):
             continue
-        role = msg.get("role")
+        role = str(msg.get("role") or "").strip().lower()
+        if role == "system":
+            if seen_non_system:
+                # Hit a sub-agent system prompt boundary; stop so main conversation stays pure.
+                break
+            continue
+        seen_non_system = True
         if role not in ("user", "assistant"):
             continue
         content = _clean_pool_content(msg.get("content"))
@@ -79,7 +102,7 @@ def extract_history_messages(row: dict[str, Any]) -> list[dict[str, Any]]:
     cut_idx = -1
     if target_q:
         for idx in range(len(pool_turns) - 1, -1, -1):
-            if pool_turns[idx]["role"] == "user" and str(pool_turns[idx]["content"]).strip() == target_q:
+            if pool_turns[idx]["role"] == "user" and _norm_match_text(pool_turns[idx]["content"]) == target_q:
                 cut_idx = idx
                 break
     if cut_idx < 0:

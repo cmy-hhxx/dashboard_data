@@ -141,6 +141,7 @@ def _load_tm_routes(
     routes_file: Path | None,
     *,
     default_template_task_id: str,
+    online_template_task_id: str = "",
     default_concurrency: int,
     default_is_pre: bool | None,
 ) -> dict[str, dict[str, Any]]:
@@ -172,6 +173,11 @@ def _load_tm_routes(
     if default_is_pre is not None and "is_pre" not in default_route:
         default_route["is_pre"] = default_is_pre
     routes["default"] = default_route
+
+    if online_template_task_id:
+        online_route = dict(routes.get("online") or {})
+        online_route.setdefault("template_task_id", online_template_task_id)
+        routes["online"] = online_route
     return routes
 
 
@@ -220,13 +226,14 @@ class ServiceConfig:
     task_manager_base_url: str = ""
     task_manager_user_id: str = ""
     task_manager_template_task_id: str = "2740e85cb7b34909"
+    task_manager_online_template_task_id: str = ""
     task_manager_concurrency: int = 10
     task_manager_batch_size: int = 100
     task_manager_poll_interval_sec: float = 10.0
     task_manager_recovery_interval_sec: float = 900.0
     task_manager_max_recovery_rounds: int = 10
     task_manager_retry_recall_wait_sec: int = 60
-    task_manager_max_history_turns: int = 0
+    task_manager_max_history_turns: int = 5
     task_manager_judge_source: str = "drop_dir"  # drop_dir | auto | api
     task_manager_drop_wait_timeout_sec: float = 3600.0
     task_manager_routes: dict[str, dict[str, Any]] = field(default_factory=dict)
@@ -254,8 +261,20 @@ class ServiceConfig:
     rate_limit_window_sec: float = 60.0
     gzip_min_bytes: int = 1024
 
-    def resolve_tm_route(self, model: str) -> dict[str, Any]:
-        """Resolve server-side TaskManager routing table entry for `model` with `default` fallback."""
+    def resolve_tm_route(self, model: str, *, online: bool = False) -> dict[str, Any]:
+        """Resolve server-side TaskManager routing table entry for `model` (or `online` prod route)."""
+        if online:
+            base = dict(self.task_manager_routes.get("online") or {})
+            specific = self.task_manager_routes.get(f"{model}:online")
+            if isinstance(specific, dict):
+                base.update(specific)
+            if not base.get("template_task_id"):
+                tpl = self.task_manager_online_template_task_id or self.task_manager_template_task_id
+                if tpl:
+                    base["template_task_id"] = tpl
+            # Do NOT inject default `task_manager_concurrency` into online routes so
+            # the online template's own `concurrency_limit` & `concurrency_schedule` take effect.
+            return base
         base = dict(self.task_manager_routes.get("default") or {})
         specific = self.task_manager_routes.get(model)
         if isinstance(specific, dict):
@@ -365,6 +384,7 @@ def load_config(
 
     tpl_task_raw = merged.get("INTERNAL_EVAL_TASK_MANAGER_TEMPLATE_TASK_ID")
     template_task_id = "2740e85cb7b34909" if tpl_task_raw is None else str(tpl_task_raw).strip()
+    online_template_task_id = get("INTERNAL_EVAL_TASK_MANAGER_ONLINE_TEMPLATE_TASK_ID")
     tm_concurrency = _as_int(merged.get("INTERNAL_EVAL_TASK_MANAGER_CONCURRENCY"), 10, minimum=1)
     default_is_pre_raw = merged.get("INTERNAL_EVAL_TASK_MANAGER_IS_PRE")
     default_is_pre = _as_bool(default_is_pre_raw, False) if default_is_pre_raw not in (None, "") else None
@@ -374,6 +394,7 @@ def load_config(
         get("INTERNAL_EVAL_TM_ROUTES_JSON"),
         routes_file,
         default_template_task_id=template_task_id,
+        online_template_task_id=online_template_task_id,
         default_concurrency=tm_concurrency,
         default_is_pre=default_is_pre,
     )
@@ -419,13 +440,14 @@ def load_config(
         task_manager_base_url=_normalize_task_manager_url(get("INTERNAL_EVAL_TASK_MANAGER_BASE_URL")),
         task_manager_user_id=get("INTERNAL_EVAL_TASK_MANAGER_USER_ID"),
         task_manager_template_task_id=template_task_id,
+        task_manager_online_template_task_id=online_template_task_id,
         task_manager_concurrency=tm_concurrency,
         task_manager_batch_size=_as_int(merged.get("INTERNAL_EVAL_TASK_MANAGER_BATCH_SIZE"), 100, minimum=1),
         task_manager_poll_interval_sec=_as_float(merged.get("INTERNAL_EVAL_TASK_MANAGER_POLL_INTERVAL_SEC"), 10.0, minimum=0.05),
         task_manager_recovery_interval_sec=_as_float(merged.get("INTERNAL_EVAL_TASK_MANAGER_RECOVERY_INTERVAL_SEC"), 900.0, minimum=0.5),
         task_manager_max_recovery_rounds=_as_int(merged.get("INTERNAL_EVAL_TASK_MANAGER_MAX_RECOVERY_ROUNDS"), 10, minimum=0),
         task_manager_retry_recall_wait_sec=_as_int(merged.get("INTERNAL_EVAL_TASK_MANAGER_RETRY_RECALL_WAIT_SEC"), 60, minimum=1),
-        task_manager_max_history_turns=_as_int(merged.get("INTERNAL_EVAL_TASK_MANAGER_MAX_HISTORY_TURNS"), 0, minimum=0),
+        task_manager_max_history_turns=_as_int(merged.get("INTERNAL_EVAL_TASK_MANAGER_MAX_HISTORY_TURNS"), 5, minimum=0),
         task_manager_judge_source=judge_source,
         task_manager_drop_wait_timeout_sec=_as_float(merged.get("INTERNAL_EVAL_TASK_MANAGER_DROP_WAIT_TIMEOUT_SEC"), 3600.0, minimum=1.0),
         task_manager_routes=tm_routes,

@@ -88,6 +88,7 @@ def run_eval(
             "base_url": cfg.api.base_url,
             "api_key_env": api_key_env,
             "model": cfg.api.model,
+            "api": cfg.api.api,
             "thinking": cfg.api.thinking,
             "compact_thinking": cfg.api.compact_thinking,
             "trace_thinking": cfg.api.trace_thinking,

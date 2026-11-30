@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import collections
+import re
+from pathlib import Path
 from typing import Any
 
 from .common import (
     SEV_ORDER,
     URL_ONLY_RE,
     TaxonomyMap,
+    blacklist_reason,
     clean,
     iso_time,
     norm_question,
@@ -48,6 +51,50 @@ def load_pg_taxonomy(conn, product: str, models: list[str]) -> TaxonomyMap:
     return tax
 
 
+_LEADING_STAMP_RE = re.compile(
+    r"^(?:\[client_id=[^\]]+\][ \t]+)?\[\d{4}-\d{2}-\d{2}T[^\]]{1,40}\][ \t]*"
+)
+
+
+def _has_pool_prior_user_turn(inp_doc: Any, current_question: str) -> bool:
+    """Return True if `traces[0].message_pool` (primary conversation segment) has a prior user turn."""
+    if not isinstance(inp_doc, dict):
+        return False
+    traces = inp_doc.get("traces") if isinstance(inp_doc.get("traces"), list) else []
+    t0 = traces[0] if traces and isinstance(traces[0], dict) else inp_doc
+    pool = t0.get("message_pool") if isinstance(t0.get("message_pool"), list) else inp_doc.get("message_pool")
+    if not isinstance(pool, list) or not pool:
+        return False
+    seen_non_system = False
+    user_msgs: list[str] = []
+    for msg in pool:
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get("role") or "").strip().lower()
+        if role == "system":
+            if seen_non_system:
+                break
+            continue
+        seen_non_system = True
+        if role != "user":
+            continue
+        raw = msg.get("content")
+        if not isinstance(raw, str):
+            continue
+        cleaned = _LEADING_STAMP_RE.sub("", raw).strip()
+        if not cleaned:
+            continue
+        if user_msgs and user_msgs[-1] == cleaned:
+            continue
+        user_msgs.append(cleaned)
+    if len(user_msgs) >= 2:
+        return True
+    cur = _LEADING_STAMP_RE.sub("", str(current_question or "")).strip()
+    if len(user_msgs) == 1 and cur and user_msgs[0] != cur:
+        return True
+    return False
+
+
 def load_pg_cases(
     conn,
     product: str,
@@ -55,6 +102,8 @@ def load_pg_cases(
     *,
     batch_size: int = 20000,
     real_users_only: bool = True,
+    data_root: Path | None = None,
+    verify_pg_history: bool = False,
 ) -> list[dict[str, Any]]:
     """Query evaluated non-deleted inputs with blobs + latest outputs + problems from PG.
 
@@ -104,7 +153,9 @@ def load_pg_cases(
         q, qfull = split_question(r["question_text"])
         rt = iso_time(r["request_time"])
         bday = request_day(r["biz_day"]) or request_day(rt)
-        sround = int(r["session_round"] or 0) or int(r["turn_index"] or 0) or 1
+        tidx = int(r["turn_index"] or 0)
+        sround = int(r["session_round"] or 0) or tidx or 1
+        eff_turn_idx = tidx if tidx > 0 else sround
         oid = int(r["output_id"])
         raw_probs = probs_by_oid.get(oid, [])
         norm_probs: list[dict[str, Any]] = []
@@ -140,8 +191,8 @@ def load_pg_cases(
                 "batch_id": clean(ex.get("batch_id")) or bday,
                 "group": clean(ex.get("group")) or clean(r["source"]) or "0_daily_eval",
                 "session_round": sround,
-                "turn_index": int(r["turn_index"] or 1),
-                "turn": "multi" if sround > 1 else "single",
+                "turn_index": eff_turn_idx,
+                "turn": "multi" if eff_turn_idx > 1 else "single",
                 "total_tokens": int(r["total_tokens"] or 0),
                 "input_tokens": int(r["input_tokens"] or 0),
                 "tool_count": int(r["tool_count"] or 0),
@@ -158,6 +209,41 @@ def load_pg_cases(
                 "primary_cluster": "",
             }
         )
+
+    # Strictly verify multi-turn history is traceable in PG `eval_inputs` by `session_id`
+    # (at least 1 prior non-empty user turn with `request_time < current` in the same session).
+    if verify_pg_history or data_root is not None:
+        multi_cases = [c for c in cases if c["turn"] == "multi"]
+        if multi_cases:
+            sids = sorted({c["session_id"] for c in multi_cases if c.get("session_id")})
+            min_ts_by_sid: dict[str, str] = {}
+            cnt_by_sid: dict[str, int] = {}
+            for start in range(0, len(sids), max(1, int(batch_size))):
+                chunk = sids[start : start + batch_size]
+                srows = conn.execute(
+                    """
+                    SELECT session_id,
+                           MIN(request_time) AS min_ts,
+                           COUNT(*) FILTER (WHERE NULLIF(btrim(question_text), '') IS NOT NULL) AS cnt
+                    FROM public.eval_inputs
+                    WHERE product = %s AND NOT is_deleted AND session_id = ANY(%s)
+                    GROUP BY session_id
+                    """,
+                    (product, chunk),
+                ).fetchall()
+                for sr in srows:
+                    sid = clean(sr["session_id"]).strip()
+                    min_ts_by_sid[sid] = iso_time(sr["min_ts"])
+                    cnt_by_sid[sid] = int(sr["cnt"] or 0)
+
+            for c in multi_cases:
+                sid = c.get("session_id") or ""
+                has_pg_prior = bool(
+                    sid
+                    and cnt_by_sid.get(sid, 0) > 1
+                    and (not c["request_time"] or c["request_time"] > min_ts_by_sid.get(sid, ""))
+                )
+                c["has_history"] = has_pg_prior
     return cases
 
 
@@ -238,9 +324,25 @@ def dedupe_and_gate(
         if not nq:
             st["empty_question"] += 1
             continue
+        raw_tidx = int(c.get("turn_index") or 0)
         sround = int(c.get("session_round") or 1)
-        multi = sround > 1
+        eff_turn_idx = raw_tidx if raw_tidx > 0 else sround
+        multi = eff_turn_idx > 1
         c["turn"] = "multi" if multi else "single"
+        if drop_low_quality:
+            bl = blacklist_reason(c.get("question") or "")
+            if bl is not None:
+                if bl == "url_only":
+                    st["q_url_only"] += 1
+                elif bl == "trivial_fragment" and not multi and len(nq) < min_question_chars:
+                    st["q_too_short"] += 1
+                else:
+                    st["q_blacklisted"] += 1
+                    st[f"q_blacklist_{bl}"] += 1
+                continue
+        if drop_low_quality and multi and c.get("has_history") is False:
+            st["multi_no_history_dropped"] += 1
+            continue
         if drop_low_quality and not multi:
             if len(nq) < min_question_chars:
                 st["q_too_short"] += 1

@@ -193,6 +193,7 @@ def build_progress_payload(
                 "candidate_key": ckey,
                 "candidate_idx": c["candidate_idx"],
                 "agent_id": c.get("agent_id") or "",
+                "online": bool(c.get("online")),
                 "description": c.get("description") or ckey,
                 "base_url": c.get("base_url") or None,
                 "source_mode": c.get("source_mode") or "live",
@@ -383,6 +384,9 @@ class RunStore:
         raise NotImplementedError
 
     def get_candidates(self, run_id: str) -> list[dict[str, Any]]:
+        raise NotImplementedError
+
+    def append_candidates(self, run_id: str, candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
         raise NotImplementedError
 
     def set_targets_and_init_cases(self, run_id: str, targets: list[dict[str, Any]]) -> None:
@@ -639,6 +643,7 @@ class PgRunStore(RunStore):
             "candidate_idx": int(row["candidate_idx"]),
             "candidate_key": str(row["candidate_key"]),
             "agent_id": str(acfg.get("agent_id") or ""),
+            "online": bool(acfg.get("online", False)),
             "base_url": acfg.get("base_url"),
             "description": str(row.get("description") or row["candidate_key"]),
             "is_baseline": bool(row.get("is_baseline")),
@@ -723,6 +728,127 @@ class PgRunStore(RunStore):
         found = {str(r["trace_id"]) for r in rows}
         return [tid for tid in tids if tid not in found]
 
+    def _resolve_target_history(
+        self,
+        conn,
+        *,
+        in_path: str | None,
+        in_offset: int | None,
+        in_len: int | None,
+        question: str,
+        session_id: str | None,
+        trace_id: str | None,
+        request_time: Any,
+    ) -> list[dict[str, Any]]:
+        """Two-tier history recovery: (1) `traces[0].message_pool`, (2) PG `eval_inputs` same-session prior turns."""
+        if in_path and in_len:
+            try:
+                inp_doc = self._pread_json(self.pg_cfg.data_root / in_path, int(in_offset or 0), int(in_len))
+                if isinstance(inp_doc, dict):
+                    traces = inp_doc.get("traces") if isinstance(inp_doc.get("traces"), list) else []
+                    t0 = traces[0] if traces and isinstance(traces[0], dict) else inp_doc
+                    probe = {
+                        "question": question or "",
+                        "messages": t0.get("messages") if isinstance(t0.get("messages"), list) else [],
+                        "message_pool": t0.get("message_pool") or inp_doc.get("message_pool") or [],
+                    }
+                    hist = extract_history_messages(probe)
+                    if hist:
+                        return hist
+            except Exception:
+                pass
+
+        sid = str(session_id or "").strip()
+        if not sid:
+            return []
+        try:
+            prows = conn.execute(
+                """
+                SELECT question_text
+                FROM public.eval_inputs
+                WHERE product = %s
+                  AND NOT is_deleted
+                  AND session_id = %s
+                  AND trace_id <> %s
+                  AND (%s::timestamptz IS NULL OR request_time < %s::timestamptz)
+                ORDER BY request_time ASC NULLS LAST, input_id ASC
+                """,
+                (self.pg_cfg.product, sid, str(trace_id or ""), request_time, request_time),
+            ).fetchall()
+        except Exception:
+            return []
+
+        cur_q = str(question or "").strip()
+        hist_pg: list[dict[str, Any]] = []
+        for pr in prows:
+            pq = str(pr["question_text"] or "").strip()
+            if not pq or pq == cur_q:
+                continue
+            if hist_pg and hist_pg[-1]["content"] == pq:
+                continue
+            hist_pg.append({"role": "user", "content": pq})
+        return hist_pg
+
+    def backfill_round_target_history(self, run_id: str) -> dict[str, Any]:
+        """Backfill `ab_targets.extra.history_messages` for an existing round using two-tier recovery."""
+        updated = 0
+        with_history = 0
+        total = 0
+        with self.dc.db.transaction() as conn:
+            rrow = conn.execute("SELECT round_id FROM public.ab_rounds WHERE round_key = %s", (run_id,)).fetchone()
+            if not rrow:
+                raise KeyError(run_id)
+            round_id = int(rrow["round_id"])
+            rows = conn.execute(
+                """
+                SELECT t.target_id, t.case_key, t.source_trace_id, t.question_text,
+                       t.turn_type, t.session_round, t.extra,
+                       i.session_id AS ei_session_id, i.request_time AS ei_request_time,
+                       i.turn_index AS ei_turn_index,
+                       pf.rel_path AS in_path, i.input_offset, i.input_len
+                FROM public.ab_targets t
+                LEFT JOIN public.eval_inputs i ON i.input_id = t.source_input_id
+                LEFT JOIN public.pack_files pf ON pf.file_id = i.input_file_id
+                WHERE t.round_id = %s
+                ORDER BY t.eq_index ASC
+                """,
+                (round_id,),
+            ).fetchall()
+            total = len(rows)
+            for r in rows:
+                ex = dict(r["extra"]) if isinstance(r["extra"], dict) else {}
+                sid = str(r["ei_session_id"] or ex.get("source_session_id") or "").strip()
+                tidx = int(r["ei_turn_index"] or 0)
+                sround = int(r["session_round"] or 1)
+                eff_tidx = tidx if tidx > 0 else sround
+                need_hist = (str(r["turn_type"] or "").lower() == "multi") or (eff_tidx > 1)
+                hist = (
+                    self._resolve_target_history(
+                        conn,
+                        in_path=r["in_path"],
+                        in_offset=r["input_offset"],
+                        in_len=r["input_len"],
+                        question=str(r["question_text"] or ""),
+                        session_id=sid,
+                        trace_id=r["source_trace_id"],
+                        request_time=r["ei_request_time"],
+                    )
+                    if need_hist
+                    else []
+                )
+                if hist:
+                    with_history += 1
+                new_turn = "multi" if (eff_tidx > 1 or bool(hist)) else "single"
+                prev_hist = ex.get("history_messages") or []
+                if hist != prev_hist or new_turn != str(r["turn_type"] or ""):
+                    ex["history_messages"] = hist
+                    conn.execute(
+                        "UPDATE public.ab_targets SET turn_type = %s, extra = %s WHERE target_id = %s",
+                        (new_turn, self._Jsonb(ex), int(r["target_id"])),
+                    )
+                    updated += 1
+        return {"run_id": run_id, "total_targets": total, "updated": updated, "with_history": with_history}
+
     def sample_bench_targets(
         self,
         *,
@@ -734,24 +860,6 @@ class PgRunStore(RunStore):
         ignore_missing: bool = False,
     ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         norm_extra = normalize_extra_traces(extra_traces) if extra_traces else []
-
-        def _read_history(in_path: str | None, in_offset: int | None, in_len: int | None, qtext: str) -> list[dict[str, Any]]:
-            if not in_path or not in_len:
-                return []
-            try:
-                inp_doc = self._pread_json(self.pg_cfg.data_root / in_path, int(in_offset or 0), int(in_len))
-                if isinstance(inp_doc, dict):
-                    traces = inp_doc.get("traces") if isinstance(inp_doc.get("traces"), list) else []
-                    t0 = traces[0] if traces and isinstance(traces[0], dict) else inp_doc
-                    probe = {
-                        "question": qtext or "",
-                        "messages": t0.get("messages") if isinstance(t0.get("messages"), list) else [],
-                        "message_pool": t0.get("message_pool") or inp_doc.get("message_pool") or [],
-                    }
-                    return extract_history_messages(probe)
-            except Exception:
-                return []
-            return []
 
         targets: list[dict[str, Any]] = []
         by_trace_id: dict[str, dict[str, Any]] = {}
@@ -840,26 +948,43 @@ class PgRunStore(RunStore):
                     idx = len(targets) + 1
                     case_key = f"eq_{idx:05d}"
                     bex = r["extra"] if isinstance(r["extra"], dict) else {}
-                    turn = str(r["turn_type"] or ("multi" if int(r["session_round"] or 1) > 1 else "single")).lower()
-                    if turn not in ("single", "multi"):
-                        turn = "single"
+                    tidx = int(r["turn_index"] or 0)
+                    sround = int(r["session_round"] or 1)
+                    eff_tidx = tidx if tidx > 0 else sround
+                    raw_turn = str(r["turn_type"] or "").lower()
                     qtext = str(r["question_text"] or "").strip()
-                    hist = _read_history(r["in_path"], r["input_offset"], r["input_len"], qtext) if turn == "multi" else []
                     tid = str(r["trace_id"] or "")
+                    sid = str(r["session_id"] or "")
+                    need_hist = (eff_tidx > 1) or (raw_turn == "multi")
+                    hist = (
+                        self._resolve_target_history(
+                            conn,
+                            in_path=r["in_path"],
+                            in_offset=r["input_offset"],
+                            in_len=r["input_len"],
+                            question=qtext,
+                            session_id=sid,
+                            trace_id=tid,
+                            request_time=r["request_time"],
+                        )
+                        if need_hist
+                        else []
+                    )
+                    turn = "multi" if (eff_tidx > 1 or bool(hist)) else "single"
                     t_obj = {
                         "case_key": case_key,
                         "eq_index": idx,
                         "source_input_id": int(r["input_id"]) if r["input_id"] is not None else None,
                         "source_trace_id": tid,
-                        "source_session_id": str(r["session_id"] or ""),
+                        "source_session_id": sid,
                         "source_model": str(r["input_model"] or resolved_model),
                         "source_origin": ORIGIN_BENCH,
                         "user_id": str(r["user_id"] or ""),
                         "model": resolved_model,
                         "question": qtext,
                         "turn": turn,
-                        "session_round": int(r["session_round"] or 1),
-                        "turn_index": int(r["turn_index"] or 1),
+                        "session_round": sround,
+                        "turn_index": eff_tidx,
                         "request_time": _iso_str(r["request_time"]) or str(bex.get("request_time") or ""),
                         "bench_rank": int(r["rank"] or (idx - 1)),
                         "bench_severity": str(r["severity"] or "").strip().upper(),
@@ -914,20 +1039,31 @@ class PgRunStore(RunStore):
                             continue
                         idx = len(targets) + 1
                         sround = int(er.get("session_round") or 1)
-                        tidx = int(er.get("turn_index") or 1)
-                        turn = "multi" if (sround > 1 or tidx > 1) else "single"
+                        tidx = int(er.get("turn_index") or 0)
+                        eff_tidx = tidx if tidx > 0 else sround
                         qtext = str(er.get("question_text") or item.get("question") or "").strip()
+                        sid = str(er.get("session_id") or "")
                         hist = (
-                            _read_history(er.get("in_path"), er.get("input_offset"), er.get("input_len"), qtext)
-                            if turn == "multi"
+                            self._resolve_target_history(
+                                conn,
+                                in_path=er.get("in_path"),
+                                in_offset=er.get("input_offset"),
+                                in_len=er.get("input_len"),
+                                question=qtext,
+                                session_id=sid,
+                                trace_id=tid,
+                                request_time=er.get("request_time"),
+                            )
+                            if (eff_tidx > 1 or sround > 1)
                             else []
                         )
+                        turn = "multi" if (eff_tidx > 1 or bool(hist)) else "single"
                         t_obj = {
                             "case_key": f"eq_{idx:05d}",
                             "eq_index": idx,
                             "source_input_id": int(er["input_id"]),
                             "source_trace_id": tid,
-                            "source_session_id": str(er.get("session_id") or ""),
+                            "source_session_id": sid,
                             "source_model": str(er.get("model") or resolved_model),
                             "source_origin": ORIGIN_EXTRA,
                             "user_id": str(er.get("user_id") or ""),
@@ -935,7 +1071,7 @@ class PgRunStore(RunStore):
                             "question": qtext,
                             "turn": turn,
                             "session_round": sround,
-                            "turn_index": tidx,
+                            "turn_index": eff_tidx,
                             "request_time": _iso_str(er.get("request_time")) or "",
                             "bench_rank": idx - 1,
                             "bench_severity": str(er.get("max_severity") or "").strip().upper(),
@@ -1252,7 +1388,9 @@ class PgRunStore(RunStore):
             ).fetchone()
             round_id = int(rrow["round_id"])
             for c in spec["candidates"]:
-                acfg = {"agent_id": c.get("agent_id") or ""}
+                acfg: dict[str, Any] = {"agent_id": c.get("agent_id") or ""}
+                if c.get("online"):
+                    acfg["online"] = True
                 if c.get("base_url"):
                     acfg["base_url"] = c["base_url"]
                 conn.execute(
@@ -1449,6 +1587,120 @@ class PgRunStore(RunStore):
                 (run_id,),
             ).fetchall()
         return [self._row_to_candidate(dict(r)) for r in rows]
+
+    def append_candidates(self, run_id: str, candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        added_rows: list[dict[str, Any]] = []
+        with self.dc.db.transaction() as conn:
+            rrow = conn.execute("SELECT * FROM public.ab_rounds WHERE round_key = %s FOR UPDATE", (run_id,)).fetchone()
+            if not rrow:
+                raise KeyError(run_id)
+            cur_status = str(rrow["status"] or "")
+            if cur_status in ACTIVE_RUN_STATUSES:
+                raise RuntimeError(f"任务当前处于 {cur_status} 状态，请等待结束或先取消后再追加候选")
+            round_id = int(rrow["round_id"])
+
+            existing_cands = conn.execute(
+                "SELECT candidate_idx, candidate_key FROM public.ab_candidates WHERE round_id = %s ORDER BY candidate_idx ASC",
+                (round_id,),
+            ).fetchall()
+            existing_keys = {str(c["candidate_key"]) for c in existing_cands}
+            for c in candidates:
+                if str(c["candidate_key"]) in existing_keys:
+                    raise FileExistsError(f"候选标识已存在：{c['candidate_key']}")
+
+            target_rows = conn.execute(
+                "SELECT target_id, eq_index FROM public.ab_targets WHERE round_id = %s ORDER BY eq_index ASC",
+                (round_id,),
+            ).fetchall()
+            if not target_rows:
+                raise ValueError(f"轮次 {run_id} 尚无固定题单，无法追加候选")
+
+            # Normalize legacy terminal historical cases (`evaluated` -> `ready`) so v2.0
+            # treats previously completed candidates as ready while the new candidate runs.
+            if cur_status in TERMINAL_RUN_STATUSES:
+                conn.execute(
+                    """
+                    UPDATE public.ab_candidate_cases
+                    SET status = 'ready', updated_at = now()
+                    WHERE round_id = %s AND status = 'evaluated'
+                    """,
+                    (round_id,),
+                )
+
+            for c in candidates:
+                acfg: dict[str, Any] = {"agent_id": c.get("agent_id") or ""}
+                if c.get("online"):
+                    acfg["online"] = True
+                if c.get("base_url"):
+                    acfg["base_url"] = c["base_url"]
+                crow = conn.execute(
+                    """
+                    INSERT INTO public.ab_candidates(
+                        round_id, candidate_idx, candidate_key, description, is_baseline,
+                        source_mode, agent_config, extra
+                    )
+                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s)
+                    RETURNING *
+                    """,
+                    (
+                        round_id,
+                        int(c["candidate_idx"]),
+                        str(c["candidate_key"]),
+                        str(c["description"]),
+                        bool(c.get("is_baseline", False)),
+                        str(c.get("source_mode") or "live"),
+                        self._Jsonb(acfg),
+                        self._Jsonb({}),
+                    ),
+                ).fetchone()
+                added_rows.append(dict(crow))
+                cid = int(crow["candidate_id"])
+                for trow in target_rows:
+                    conn.execute(
+                        """
+                        INSERT INTO public.ab_candidate_cases(
+                            round_id, candidate_id, target_id, eq_index, status
+                        )
+                        VALUES (%s,%s,%s,%s,'pending')
+                        ON CONFLICT (round_id, candidate_id, target_id) DO NOTHING
+                        """,
+                        (round_id, cid, int(trow["target_id"]), int(trow["eq_index"])),
+                    )
+
+            extra = dict(rrow["extra"]) if isinstance(rrow["extra"], dict) else {}
+            rt = dict(extra.get("runtime")) if isinstance(extra.get("runtime"), dict) else {}
+            prev_tm = rt.get("task_manager")
+            if isinstance(prev_tm, dict) and prev_tm.get("task_id"):
+                hist = list(rt.get("task_manager_history") or [])
+                hist.append(dict(prev_tm))
+                rt["task_manager_history"] = hist
+            rt["task_manager"] = {}
+            rt["inference"] = {}
+            rt["cancel_requested"] = False
+            rt.pop("error_code", None)
+            rt.pop("error_message", None)
+            extra["runtime"] = rt
+
+            conn.execute(
+                """
+                UPDATE public.ab_rounds
+                SET status = 'queued', stage = 'queued', finished_at = NULL, updated_at = now(), extra = %s
+                WHERE round_id = %s
+                """,
+                (self._Jsonb(extra), round_id),
+            )
+            conn.execute(
+                """
+                INSERT INTO public.ab_run_events(round_id, level, stage, event_type, message, details)
+                VALUES (%s,'info','queued','candidates_appended',%s,%s)
+                """,
+                (
+                    round_id,
+                    f"已向轮次追加 {len(added_rows)} 个候选并重新入队",
+                    self._Jsonb({"candidates": [str(r["candidate_key"]) for r in added_rows]}),
+                ),
+            )
+        return [self._row_to_candidate(r) for r in added_rows]
 
     def set_targets_and_init_cases(self, run_id: str, targets: list[dict[str, Any]]) -> None:
         with self.dc.db.transaction() as conn:
@@ -2755,12 +3007,17 @@ class InMemoryRunStore(RunStore):
                     "candidate_idx": int(c["candidate_idx"]),
                     "candidate_key": str(c["candidate_key"]),
                     "agent_id": str(c.get("agent_id") or ""),
+                    "online": bool(c.get("online", False)),
                     "base_url": c.get("base_url"),
                     "description": str(c["description"]),
                     "is_baseline": bool(c.get("is_baseline")),
                     "source_mode": str(c.get("source_mode") or "live"),
                     "cluster_rel_dir": None,
-                    "agent_config": {"agent_id": c.get("agent_id") or "", **({"base_url": c["base_url"]} if c.get("base_url") else {})},
+                    "agent_config": {
+                        "agent_id": c.get("agent_id") or "",
+                        **({"online": True} if c.get("online") else {}),
+                        **({"base_url": c["base_url"]} if c.get("base_url") else {}),
+                    },
                     "extra": {},
                 }
                 for idx, c in enumerate(spec["candidates"], 1)
@@ -2874,6 +3131,120 @@ class InMemoryRunStore(RunStore):
     def get_candidates(self, run_id: str) -> list[dict[str, Any]]:
         with self._lock:
             return [dict(c) for c in self._candidates.get(run_id, [])]
+
+    def append_candidates(self, run_id: str, candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        with self._lock:
+            r = self._runs.get(run_id)
+            if not r:
+                raise KeyError(run_id)
+            cur_status = str(r.get("status") or "")
+            if cur_status in ACTIVE_RUN_STATUSES:
+                raise RuntimeError(f"任务当前处于 {cur_status} 状态，请等待结束或先取消后再追加候选")
+            existing = self._candidates.get(run_id, [])
+            existing_keys = {c["candidate_key"] for c in existing}
+            for c in candidates:
+                if str(c["candidate_key"]) in existing_keys:
+                    raise FileExistsError(f"候选标识已存在：{c['candidate_key']}")
+            targets = self._targets.get(run_id, [])
+            if not targets:
+                raise ValueError(f"轮次 {run_id} 尚无固定题单，无法追加候选")
+
+            cmap = self._cases[run_id]
+            if cur_status in TERMINAL_RUN_STATUSES:
+                for case in cmap.values():
+                    if case.get("status") == "evaluated":
+                        case["status"] = "ready"
+                        case["updated_at"] = utc_rfc3339()
+
+            next_cid = max((int(c["candidate_id"]) for c in existing), default=0) + 1
+            added: list[dict[str, Any]] = []
+            for c in candidates:
+                obj = {
+                    "candidate_id": next_cid,
+                    "candidate_idx": int(c["candidate_idx"]),
+                    "candidate_key": str(c["candidate_key"]),
+                    "agent_id": str(c.get("agent_id") or ""),
+                    "online": bool(c.get("online", False)),
+                    "base_url": c.get("base_url"),
+                    "description": str(c["description"]),
+                    "is_baseline": bool(c.get("is_baseline", False)),
+                    "source_mode": str(c.get("source_mode") or "live"),
+                    "cluster_rel_dir": None,
+                    "agent_config": {
+                        "agent_id": c.get("agent_id") or "",
+                        **({"online": True} if c.get("online") else {}),
+                        **({"base_url": c["base_url"]} if c.get("base_url") else {}),
+                    },
+                    "extra": {},
+                }
+                next_cid += 1
+                existing.append(obj)
+                added.append(dict(obj))
+                ckey = obj["candidate_key"]
+                for t in targets:
+                    key = (ckey, t["case_key"])
+                    if key not in cmap:
+                        cmap[key] = {
+                            "case_id": len(cmap) + 1,
+                            "round_id": r["round_id"],
+                            "candidate_id": obj["candidate_id"],
+                            "candidate_key": ckey,
+                            "target_id": t["eq_index"],
+                            "case_key": t["case_key"],
+                            "eq_index": t["eq_index"],
+                            "status": "pending",
+                            "failed_stage": None,
+                            "error_code": None,
+                            "error_message": None,
+                            "retry_count": 0,
+                            "linked_input_id": None,
+                            "linked_output_id": None,
+                            "trace_id": "",
+                            "session_id": "",
+                            "request_time": "",
+                            "is_gold": False,
+                            "problem_count": 0,
+                            "max_severity": None,
+                            "severity_counts": {"P0": 0, "P1": 0, "P2": 0, "P3": 0, "P4": 0},
+                            "is_correct": None,
+                            "attribution_summary": "",
+                            "human_read_status": "skipped",
+                            "human_read_summary": None,
+                            "problems": [],
+                            "cluster_paths": [],
+                            "change_seq": 0,
+                            "updated_at": utc_rfc3339(),
+                            "extra": {},
+                        }
+
+            rt = dict(r.get("runtime") or {})
+            prev_tm = rt.get("task_manager")
+            if isinstance(prev_tm, dict) and prev_tm.get("task_id"):
+                hist = list(rt.get("task_manager_history") or [])
+                hist.append(dict(prev_tm))
+                rt["task_manager_history"] = hist
+            rt["task_manager"] = {}
+            rt["inference"] = {}
+            rt["cancel_requested"] = False
+            rt.pop("error_code", None)
+            rt.pop("error_message", None)
+            r["runtime"] = rt
+            r["extra"]["runtime"] = rt
+            r["status"] = "queued"
+            r["stage"] = "queued"
+            r["finished_at"] = None
+            r["cancel_requested"] = False
+            r["error_code"] = None
+            r["error_message"] = None
+            r["updated_at"] = utc_rfc3339()
+            self.add_event(
+                run_id,
+                "queued",
+                "candidates_appended",
+                f"已向轮次追加 {len(added)} 个候选并重新入队",
+                details={"candidates": [c["candidate_key"] for c in added]},
+            )
+            return added
 
     def set_targets_and_init_cases(self, run_id: str, targets: list[dict[str, Any]]) -> None:
         with self._lock:
