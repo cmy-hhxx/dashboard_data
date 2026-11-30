@@ -4,7 +4,7 @@
 
 ## 核心口径
 
-- **唯一真源**：直连 PG 16 读取 `eval_inputs`（`eval_status='evaluated'` & `has_input_blob`）、`eval_outputs(is_latest)`、`eval_problems` 与 `cluster_trees/cluster_nodes`。
+- **唯一真源**：直连 PG 16 读取 `eval_inputs`（`eval_status='evaluated'` & `has_input_blob`）关联 `users`（默认仅 `is_real=TRUE` 真实用户，可用 `--include-non-real` 排查对比）、`eval_outputs(is_latest)`、`eval_problems` 与 `cluster_trees/cluster_nodes`。
 - **准入与去重**：保留 `GOLD` 与所有问题均有合法 `L3/L4` 叶子节点（`S*.M*.*`）的样本；过滤单轮短/裸 URL 问句（保留多轮短追问）；按 `(model, norm_q, turn)` 去重，优先早期/多问题/重严重度代表。
 - **分层配额与嵌套**：`total_tokens >= 65536` 分流 `long` 池；每档严格保持 `GOLD≈20%`、`P0<=25%`、`P1:P2:P3:P4=4:3:2:1`、每个 `L2` 机制至少 1 条、单多轮 `75:25`、确定性哈希 `md5(seed\x1ftrace_id)`，且 `tier_500 ⊂ tier_1000 ⊂ tier_5000 ⊂ tier_10000` 并按 `min_tier` 单调排序 `rank`。
 - **发布与消费**：经 `POST /api/v1/data-core/benches/publish`（支持 gzip）落库 `<model>:pool`、`<model>:tier_<N>`、`<model>:tier_<M>_long`；看板与 `internal_eval` 直读 PG；需要文件时按需流式导出 Zstd 原文。

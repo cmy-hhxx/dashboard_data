@@ -35,6 +35,7 @@ def run_build(args: argparse.Namespace) -> dict[str, Any]:
     cfg = load_config(role="ro", data_root=args.data_root or None)
     models = [m.strip() for m in str(args.models).split(",") if m.strip()]
     tiers = sorted({int(t) for t in str(args.tiers).split(",") if t.strip()})
+    real_users_only = not bool(getattr(args, "include_non_real", False))
     params = {
         "seed": str(args.seed),
         "golden_share": float(args.golden_share),
@@ -43,6 +44,7 @@ def run_build(args: argparse.Namespace) -> dict[str, Any]:
         "long_share": float(args.long_share),
         "min_question_chars": int(args.min_question_chars),
         "drop_low_quality": not args.keep_low_quality,
+        "real_users_only": real_users_only,
         "tiers": tiers,
         "long_tiers": sorted({max(1, int(round(t * float(args.long_share)))) for t in tiers}),
         "models": models,
@@ -52,7 +54,7 @@ def run_build(args: argparse.Namespace) -> dict[str, Any]:
     stats = collections.Counter()
     with connect_direct(cfg, app_name="dynamic_bench_build") as conn:
         tax = load_pg_taxonomy(conn, cfg.product, models)
-        raw_cases = load_pg_cases(conn, cfg.product, models)
+        raw_cases = load_pg_cases(conn, cfg.product, models, real_users_only=real_users_only)
 
     stats["raw_evaluated_cases"] = len(raw_cases)
     clustered_cases = resolve_and_filter_cases(raw_cases, stats)
@@ -115,6 +117,7 @@ def run_build(args: argparse.Namespace) -> dict[str, Any]:
         "built_at": built_at,
         "dry_run": bool(args.dry_run),
         "pool_only": bool(args.pool_only),
+        "real_users_only": real_users_only,
         "raw_evaluated_cases": stats["raw_evaluated_cases"],
         "usable_cases": len(usable_cases),
         "join_rate": join_rate,
@@ -158,6 +161,7 @@ def main(argv: list[str] | None = None) -> int:
     pb.add_argument("--long-share", type=float, default=0.02)
     pb.add_argument("--min-question-chars", type=int, default=6)
     pb.add_argument("--keep-low-quality", action="store_true")
+    pb.add_argument("--include-non-real", action="store_true", help="Include non-real/test users (default: real users only)")
     pb.add_argument("--pool-only", action="store_true")
     pb.add_argument("--dry-run", action="store_true")
     pb.set_defaults(func=run_build)

@@ -48,22 +48,35 @@ def load_pg_taxonomy(conn, product: str, models: list[str]) -> TaxonomyMap:
     return tax
 
 
-def load_pg_cases(conn, product: str, models: list[str], *, batch_size: int = 20000) -> list[dict[str, Any]]:
-    """Query all evaluated non-deleted inputs with blobs + latest outputs + problems from PG."""
+def load_pg_cases(
+    conn,
+    product: str,
+    models: list[str],
+    *,
+    batch_size: int = 20000,
+    real_users_only: bool = True,
+) -> list[dict[str, Any]]:
+    """Query evaluated non-deleted inputs with blobs + latest outputs + problems from PG.
+
+    When `real_users_only=True` (default), joins `public.users` with `u.is_real = TRUE`
+    to exclude test/internal/unrecognized accounts before quality gating and dedup.
+    """
+    user_join = "        JOIN public.users u ON u.user_id = i.user_id\n" if real_users_only else ""
+    user_where = "          AND u.is_real = TRUE\n" if real_users_only else ""
     in_rows = conn.execute(
-        """
+        f"""
         SELECT i.input_id, i.model, i.trace_id, i.session_id, i.request_time, i.biz_day,
                i.question_text, i.session_round, i.turn_index, i.total_tokens, i.input_tokens,
                i.tool_count, i.latency_ms, i.source, i.extra AS input_extra,
                o.output_id, o.max_severity, o.problem_count
         FROM public.eval_inputs i
         JOIN public.eval_outputs o ON o.input_id = i.input_id AND o.is_latest = TRUE
-        WHERE i.product = %s
+{user_join}        WHERE i.product = %s
           AND NOT i.is_deleted
           AND i.eval_status = 'evaluated'
           AND i.has_input_blob = TRUE
           AND i.model = ANY(%s)
-        ORDER BY i.model ASC, i.input_id ASC
+{user_where}        ORDER BY i.model ASC, i.input_id ASC
         """,
         (product, models),
     ).fetchall()

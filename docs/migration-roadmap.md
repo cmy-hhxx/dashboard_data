@@ -5,7 +5,7 @@
 独立模块位于 `dynamic_bench/`（部署 `/opt/dynamic_bench`，守护 `tmux dynamic-bench-aime`），已替代 `cluster_algorithm/bench_module/` 与静态 `3_dynamic_bench/*.jsonl` 副本：
 
 1. **主池与抽档（PG-Native）**：
-   - 直连 PG 查询 `eval_inputs`（`eval_status='evaluated'` & `has_input_blob`）/ `eval_outputs(is_latest)` / `eval_problems`（仅纳管 `GOLD` 与全部问题具备合法 `S*.M*.*` L3/L4 叶子的样本）及 `cluster_trees/cluster_nodes`。
+   - 直连 PG 查询 `eval_inputs`（`eval_status='evaluated'` & `has_input_blob`）关联 `users(is_real=TRUE)` / `eval_outputs(is_latest)` / `eval_problems`（仅纳管 `GOLD` 与全部问题具备合法 `S*.M*.*` L3/L4 叶子的样本）及 `cluster_trees/cluster_nodes`。
    - 保持既有抽样不变式：`tier_500 ⊆ tier_1000 ⊆ tier_5000 ⊆ tier_10000`、`min_tier` 单调 `rank`、长上下文 `>= 65536` 分流 `long`、确定性哈希 `md5(seed\x1ftrace_id)`、配额（golden 20% + P0 cap 25% + P1:P2:P3:P4 = 4:3:2:1）与维度覆盖度校验。
    - 结果通过 `POST /api/v1/data-core/benches/publish`（gzip）写入 PG `bench_sets` / `bench_items`。
 2. **按需流式导出**：外部推理需要文件时，通过 `dynamic_bench export`（`GET /benches/<key>/items?include_payload=true` + Zstd `pread`）实时拼接完整 `messages`，不再预存静态 JSONL。

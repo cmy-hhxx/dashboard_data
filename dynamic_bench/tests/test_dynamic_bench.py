@@ -11,6 +11,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from dynamic_bench import __version__ as BENCH_VERSION
+from dynamic_bench.cli import main as cli_main
 from dynamic_bench.common import TaxonomyMap, norm_question, parse_cluster_path, split_question
 from dynamic_bench.exporter import export_bench, format_export_row
 from dynamic_bench.pg_source import dedupe_and_gate, load_pg_cases, resolve_and_filter_cases
@@ -264,8 +266,11 @@ class TestDynamicBenchInvariants(unittest.TestCase):
             def fetchall(self):
                 return self._rows
 
+        executed_sql: list[str] = []
+
         class _FakeConn:
             def execute(self, sql, params=None):
+                executed_sql.append(sql)
                 if "FROM public.eval_inputs" in sql:
                     return _FakeResult(
                         [
@@ -316,6 +321,58 @@ class TestDynamicBenchInvariants(unittest.TestCase):
         self.assertEqual(res[0]["l3"], "S3.M2.4")
         self.assertEqual(res[0]["primary_cluster"], "S3.M2.4.1")
         self.assertEqual(res[0]["group"], "prelaunch")
+        # Default filters strictly to real users via public.users.is_real = TRUE
+        self.assertIn("JOIN public.users u ON u.user_id = i.user_id", executed_sql[0])
+        self.assertIn("u.is_real = TRUE", executed_sql[0])
+
+        # Explicit opt-out omits the users join/filter
+        executed_sql.clear()
+        load_pg_cases(_FakeConn(), "aime", ["aime_expert"], real_users_only=False)
+        self.assertNotIn("public.users", executed_sql[0])
+        self.assertNotIn("is_real", executed_sql[0])
+
+    def test_cli_build_real_users_only_default_and_opt_out(self) -> None:
+        self.assertEqual(BENCH_VERSION, "2.1.0")
+        seen_flags: list[bool] = []
+        seen_params: list[dict] = []
+
+        class _DummyCtx:
+            def __enter__(self):
+                return object()
+
+            def __exit__(self, *a):
+                return False
+
+        def fake_load_cases(conn, product, models, *, real_users_only=True, **kw):
+            seen_flags.append(real_users_only)
+            return []
+
+        def fake_publish(**kw):
+            seen_params.append(dict(kw["params"]))
+            return []
+
+        fake_cfg = mock.MagicMock(product="aime")
+        fake_cfg_mod = mock.MagicMock(load_config=mock.MagicMock(return_value=fake_cfg))
+        fake_db_mod = mock.MagicMock(connect_direct=mock.MagicMock(return_value=_DummyCtx()))
+        with (
+            mock.patch("dynamic_bench.cli.ensure_pg_data_core_path"),
+            mock.patch.dict("sys.modules", {"pg_data_core.config": fake_cfg_mod, "pg_data_core.db": fake_db_mod}),
+            mock.patch("dynamic_bench.cli.load_pg_taxonomy", return_value=_make_taxonomy()),
+            mock.patch("dynamic_bench.cli.load_pg_cases", side_effect=fake_load_cases),
+            mock.patch("dynamic_bench.cli.publish_model_benches", side_effect=fake_publish),
+            mock.patch("builtins.print") as mock_print,
+        ):
+            rc1 = cli_main(["build", "--models", "aime_expert", "--dry-run"])
+            out1 = json.loads(mock_print.call_args[0][0])
+            rc2 = cli_main(["build", "--models", "aime_expert", "--include-non-real", "--dry-run"])
+            out2 = json.loads(mock_print.call_args[0][0])
+
+        self.assertEqual((rc1, rc2), (0, 0))
+        self.assertEqual(seen_flags, [True, False])
+        self.assertTrue(seen_params[0]["real_users_only"])
+        self.assertFalse(seen_params[1]["real_users_only"])
+        self.assertTrue(out1["real_users_only"])
+        self.assertFalse(out2["real_users_only"])
 
 
 if __name__ == "__main__":
