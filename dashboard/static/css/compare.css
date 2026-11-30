@@ -292,7 +292,7 @@ html[data-compare-full="1"], html[data-compare-full="1"] body { overflow: hidden
 .compare-tl-empty { padding: 0; min-height: 0; grid-template-rows: auto; }
 .compare-tl-empty .empty { padding: 72px 0; }
 .compare-tl-plot {
-  --axis: 50%; position: relative; width: 100%; height: clamp(320px, 44vh, 430px);
+  --axis: 50%; position: relative; width: 100%; height: clamp(340px, 46vh, 440px);
 }
 .compare-tl-plot::before {
   content: ""; position: absolute; z-index: 0; left: 50%; top: var(--axis); width: min(56%, 740px); aspect-ratio: 2.6;
@@ -361,7 +361,7 @@ html[data-compare-full="1"], html[data-compare-full="1"] body { overflow: hidden
 .compare-tl-node[data-side="down"] { top: calc(var(--axis) - 5px); flex-direction: column-reverse; }
 
 .compare-tl-body {
-  display: grid; gap: 6px; min-width: 176px; max-width: 236px; padding: 12px 16px;
+  display: grid; gap: 6px; min-width: 176px; max-width: 248px; padding: 12px 16px;
   border-radius: var(--r-well); background: var(--lift); box-shadow: var(--shadow);
   text-align: left;
   transition: background var(--snap), box-shadow var(--snap), transform var(--spring);
@@ -370,15 +370,18 @@ html[data-compare-full="1"], html[data-compare-full="1"] body { overflow: hidden
 .compare-tl-node[data-side="down"] .compare-tl-body { margin-top: 10px; }
 
 .compare-tl-top {
-  display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0;
+  display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; min-width: 0;
 }
 .compare-tl-name {
-  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  font-size: var(--fs-title); font-weight: var(--w-title); letter-spacing: -0.015em; line-height: 1.2;
+  min-width: 0; overflow-wrap: anywhere;
+  font-size: var(--fs-title); font-weight: var(--w-title); letter-spacing: -0.015em; line-height: 1.3;
   color: var(--ink); transition: color var(--snap);
 }
+.compare-tl-note {
+  color: var(--muted); font-size: var(--fs-meta); line-height: 1.35; overflow-wrap: anywhere;
+}
 .compare-tl-model {
-  flex: none; padding: 1px 6px; border-radius: var(--r-chip);
+  flex: none; margin-top: 1px; padding: 1px 6px; border-radius: var(--r-chip);
   background: var(--well); color: var(--muted);
   font-size: var(--fs-micro); font-weight: var(--w-medium); line-height: 1.5; white-space: nowrap;
 }

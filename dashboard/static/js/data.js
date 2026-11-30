@@ -151,12 +151,12 @@ const fieldTotal = (g) => (Number.isFinite(g?.total) ? g.total : (g?.cells || []
 
 function fieldCard(p, u) {
   const groups = p.field
-    .map((g, gi) => {
-      const tot = fieldTotal(g);
-      return `<div class="fgroup" data-g="${gi}"><div class="fgroup-head"><b>${esc(groupName(p, g))}</b><span class="num">${fmt(tot)} 条 · ${fmt(g.sessions ?? tot)} 场</span>${
-        g.lost ? `<span class="fgroup-lost"><i></i>流失会话 ${fmt(g.lost)}</span>` : ""
-      }</div><div class="tiles"></div><div class="pager field-pager" data-pager="${gi}" hidden></div></div>`;
-    })
+    .map(
+      (g, gi) =>
+        `<div class="fgroup" data-g="${gi}"><div class="fgroup-head"><b>${esc(groupName(p, g))}</b>${
+          g.lost ? `<span class="fgroup-lost"><i></i>流失会话 ${fmt(g.lost)}</span>` : ""
+        }</div><div class="tiles"></div><div class="pager field-pager" data-pager="${gi}" hidden></div></div>`,
+    )
     .join("");
   const legend = `<div class="legend end" id="fieldLegend">${WORST.map(
     (w, i) => `<button type="button" style="--c:${sevColor(i)}" data-w="${i}" aria-pressed="${u.field.w === String(i)}"><i></i>${SEV_NAME[w]}<b class="num">${fmt(p.worst[w])}</b></button>`,

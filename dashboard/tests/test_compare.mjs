@@ -5,7 +5,7 @@ import test from "node:test";
 // the other front-end tests (core.js reads location.search at import time).
 globalThis.location = { search: "" };
 globalThis.window = {};
-const { parseCompareURL, resolveCompareFace, pickRound, sortPairs, filterPairs, pagePairs, pairGaps, readyOf, detailReady, timelineModel } =
+const { parseCompareURL, resolveCompareFace, pickRound, sortPairs, filterPairs, pagePairs, pairGaps, readyOf, detailReady, timelineModel, splitRoundTitle, timelinePlotHTML } =
   await import("../static/js/compare.js");
 
 const pair = (eq, before, after, q = `题目 ${eq}`) => ({ id: `t${eq}`, eq, q, before: { n: before, detail: "s1" }, after: after == null ? null : { n: after, detail: eq } });
@@ -120,4 +120,19 @@ test("resolveCompareFace defaults to timeline and enters ab / detail on explicit
   assert.equal(resolveCompareFace("?view=compare&pair=t7", { hasAB: true, isStandalone: false }), "detail");
   assert.equal(resolveCompareFace("?view=compare", { hasAB: true, isStandalone: true }), "detail");
   assert.equal(resolveCompareFace("?view=compare", { hasAB: false, isStandalone: false }), "detail");
+});
+
+test("splitRoundTitle separates parenthetical notes and timelinePlotHTML renders title tooltip", () => {
+  assert.deepEqual(splitRoundTitle("1127 内部评测"), { title: "1127 内部评测", note: "" });
+  assert.deepEqual(splitRoundTitle("1127 内部评测（Bench500+专项203）"), {
+    title: "1127 内部评测",
+    note: "Bench500+专项203",
+  });
+  const model = timelineModel([
+    { id: "r1", label: "1127 内部评测（Bench500+专项203）", title: "AIME v1127 内部评测", released_at: "2026-11-27", models: ["expert"] },
+  ], 1200);
+  const html = timelinePlotHTML(model);
+  assert.match(html, /class="compare-tl-name">1127 内部评测</);
+  assert.match(html, /class="compare-tl-note">Bench500\+专项203</);
+  assert.match(html, /title="AIME v1127 内部评测 · expert"/);
 });

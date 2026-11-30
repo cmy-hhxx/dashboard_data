@@ -95,7 +95,8 @@ export function abRoundsHTML(rounds, active) {
   return (Array.isArray(rounds) ? rounds : []).map((r, i) => {
     const badge = modelBadge(r);
     const label = roundLabel(r, i);
-    return `<button type="button" class="ab-round" data-act="round" data-i="${i}" aria-pressed="${i === active}" title="${esc(label)}${badge ? ` · ${badge}` : ""}"><b>${esc(label)}</b>${badge ? `<small class="ab-model">${esc(badge)}</small>` : ""}</button>`;
+    const tip = r.title && r.title !== label ? r.title : label;
+    return `<button type="button" class="ab-round" data-act="round" data-i="${i}" aria-pressed="${i === active}" title="${esc(tip)}${badge ? ` · ${badge}` : ""}"><b>${esc(label)}</b>${badge ? `<small class="ab-model">${esc(badge)}</small>` : ""}</button>`;
   }).join("");
 }
 

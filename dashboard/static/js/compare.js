@@ -70,6 +70,13 @@ export function predictionRate(productData, model) {
 const roundName = (round, i = 0) => round?.label || round?.title || round?.version || `第 ${i + 1} 期`;
 const roundDate = (round) => String(round?.released_at || round?.release_label || "").slice(0, 10);
 
+export function splitRoundTitle(raw) {
+  const text = String(raw || "").trim();
+  const match = text.match(/^(.+?)\s*[（(]([^）)]+)[）)]\s*$/);
+  if (!match) return { title: text, note: "" };
+  return { title: match[1].trim(), note: match[2].trim() };
+}
+
 /* ---------------------------------------------------------------- testset timeline */
 const DAY = 86400000;
 const monthStart = (ms) => {
@@ -110,7 +117,7 @@ export function timelineModel(rounds, width = 1200) {
   }));
   const lo = (inset / width) * 100;
   const hi = 100 - lo;
-  const gap = (Math.max(150, Math.min(224, width * 0.165)) / width) * 100;
+  const gap = (Math.max(150, Math.min(252, width * 0.21)) / width) * 100;
   const spread = (side) => {
     const items = nodes.filter((node) => node.side === side).sort((a, b) => a.x - b.x);
     if (items.length < 2) return;
@@ -187,12 +194,13 @@ function timelineModelTag(round) {
   return (Array.isArray(round?.models) ? round.models : []).filter(Boolean).join("+");
 }
 
-function timelinePlotHTML(model) {
+export function timelinePlotHTML(model) {
   const ticks = model.months.map((month, i) => `<span class="compare-tl-tick" style="--x:${month.x.toFixed(3)}%;--i:${i}" aria-hidden="true"><i></i><b${month.label ? "" : " hidden"}>${esc(month.label || "")}</b></span>`).join("");
   const lastIdx = model.nodes.length - 1;
   const nodes = model.nodes.map((node, i) => {
     const round = node.round;
     const name = roundName(round, i);
+    const { title, note } = splitRoundTitle(name);
     const date = roundDate(round);
     const tag = timelineModelTag(round);
     const qCount = Number(round?.common?.total) || (Array.isArray(round?.pairs) ? round.pairs.length : 0) || Number(round?.targets) || 0;
@@ -209,13 +217,16 @@ function timelinePlotHTML(model) {
     const footHTML = (date || qCount)
       ? `<span class="compare-tl-foot num">${date ? `<span class="compare-tl-date">${esc(date)}</span>` : ""}${qCount ? `<span class="compare-tl-qcount">${fmt(qCount)} 题</span>` : ""}</span>`
       : "";
+    const tipBase = round?.title && round.title !== name ? round.title : name;
+    const tip = `${tipBase}${tag ? ` · ${tag}` : ""}`;
     const aria = [name, tag, stat?.ready ? `${stat.pctText}（${fmt(stat.bHits)} → ${fmt(stat.aHits)}）` : "", date, qCount ? `${fmt(qCount)} 题` : ""].filter(Boolean).join("，");
-    return `<button type="button" class="compare-tl-node${isLatest ? " is-latest" : ""}" data-round="${esc(round.id)}" data-side="${node.side}" style="--x:${node.x.toFixed(3)}%;--i:${i};--dir:${node.side === "up" ? -1 : 1}" aria-label="${esc(aria)}">
+    return `<button type="button" class="compare-tl-node${isLatest ? " is-latest" : ""}" data-round="${esc(round.id)}" data-side="${node.side}" style="--x:${node.x.toFixed(3)}%;--i:${i};--dir:${node.side === "up" ? -1 : 1}" title="${esc(tip)}" aria-label="${esc(aria)}">
       <span class="compare-tl-body">
         <span class="compare-tl-top">
-          <span class="compare-tl-name">${esc(name)}</span>
+          <span class="compare-tl-name">${esc(title)}</span>
           ${tag ? `<span class="compare-tl-model">${esc(tag)}</span>` : ""}
         </span>
+        ${note ? `<span class="compare-tl-note">${esc(note)}</span>` : ""}
         ${metricHTML}
         ${footHTML}
       </span>
