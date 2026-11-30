@@ -135,10 +135,22 @@ def build_progress_payload(
         c_ready = c_failed = c_rejected = 0
         sev_dist = {s: 0 for s in SEVERITY_ORDER}
 
+        is_terminal_run = status in TERMINAL_RUN_STATUSES
         for row in cl:
             st = str(row.get("status") or "pending")
             hr_st = str(row.get("human_read_status") or "")
-            if st == "pending":
+            if st == "ready" or (is_terminal_run and st == "evaluated"):
+                c_fetched += 1
+                c_prepared += 1
+                c_evaluated += 1
+                if hr_st in ("done", "degraded", "skipped", ""):
+                    c_translated += 1
+                c_clustered += 1
+                c_ready += 1
+                sev = row.get("max_severity") or ("GOLD" if row.get("is_gold") else "P4")
+                if sev in sev_dist:
+                    sev_dist[sev] += 1
+            elif st == "pending":
                 c_pending += 1
             elif st == "fetched":
                 c_fetched += 1
@@ -157,17 +169,6 @@ def build_progress_payload(
                 c_prepared += 1
                 c_evaluated += 1
                 c_translated += 1
-            elif st == "ready":
-                c_fetched += 1
-                c_prepared += 1
-                c_evaluated += 1
-                if hr_st in ("done", "degraded", "skipped", ""):
-                    c_translated += 1
-                c_clustered += 1
-                c_ready += 1
-                sev = row.get("max_severity") or ("GOLD" if row.get("is_gold") else "P4")
-                if sev in sev_dist:
-                    sev_dist[sev] += 1
             elif st == "failed":
                 c_failed += 1
             elif st == "rejected":
@@ -2344,6 +2345,8 @@ class PgRunStore(RunStore):
         limit: int = 50,
         offset: int = 0,
     ) -> dict[str, Any]:
+        run = self.get_run(run_id) or {}
+        ready_statuses = {"ready", "evaluated"} if run.get("status") in TERMINAL_RUN_STATUSES else {"ready"}
         cands = {c["candidate_key"]: c for c in self.get_candidates(run_id)}
         targets = {t["case_key"]: t for t in self.get_targets(run_id)}
         all_cases = self.get_candidate_cases(run_id)
@@ -2352,14 +2355,14 @@ class PgRunStore(RunStore):
         if paired_only and len(cands) >= 2:
             ready_by_ck: dict[str, set[str]] = {}
             for c in all_cases:
-                if c["status"] == "ready":
+                if c["status"] in ready_statuses:
                     ready_by_ck.setdefault(c["case_key"], set()).add(c["candidate_key"])
             all_ckeys = set(cands.keys())
             paired_keys = {ck for ck, got in ready_by_ck.items() if got >= all_ckeys}
 
         filtered: list[dict[str, Any]] = []
         for c in all_cases:
-            if only_ready and c["status"] != "ready":
+            if only_ready and c["status"] not in ready_statuses:
                 continue
             if candidate_key and c["candidate_key"] != candidate_key:
                 continue
@@ -2408,9 +2411,11 @@ class PgRunStore(RunStore):
         candidate_key: str | None = None,
         limit: int = 200,
     ) -> dict[str, Any]:
+        run = self.get_run(run_id) or {}
+        ready_statuses = ("ready", "evaluated") if run.get("status") in TERMINAL_RUN_STATUSES else ("ready",)
         cands = {c["candidate_key"]: c for c in self.get_candidates(run_id)}
         targets = {t["case_key"]: t for t in self.get_targets(run_id)}
-        all_cases = self.get_candidate_cases(run_id, candidate_key=candidate_key, statuses=("ready",))
+        all_cases = self.get_candidate_cases(run_id, candidate_key=candidate_key, statuses=ready_statuses)
         changed = [c for c in all_cases if int(c["change_seq"]) > since_seq]
         changed.sort(key=lambda x: (int(x["change_seq"]), int(x["eq_index"]), x["candidate_key"]))
         page = changed[:limit]
@@ -3251,6 +3256,8 @@ class InMemoryRunStore(RunStore):
         limit: int = 50,
         offset: int = 0,
     ) -> dict[str, Any]:
+        run = self.get_run(run_id) or {}
+        ready_statuses = {"ready", "evaluated"} if run.get("status") in TERMINAL_RUN_STATUSES else {"ready"}
         cands = {c["candidate_key"]: c for c in self.get_candidates(run_id)}
         targets = {t["case_key"]: t for t in self.get_targets(run_id)}
         all_cases = self.get_candidate_cases(run_id)
@@ -3259,14 +3266,14 @@ class InMemoryRunStore(RunStore):
         if paired_only and len(cands) >= 2:
             ready_by_ck: dict[str, set[str]] = {}
             for c in all_cases:
-                if c["status"] == "ready":
+                if c["status"] in ready_statuses:
                     ready_by_ck.setdefault(c["case_key"], set()).add(c["candidate_key"])
             all_ckeys = set(cands.keys())
             paired_keys = {ck for ck, got in ready_by_ck.items() if got >= all_ckeys}
 
         filtered: list[dict[str, Any]] = []
         for c in all_cases:
-            if only_ready and c["status"] != "ready":
+            if only_ready and c["status"] not in ready_statuses:
                 continue
             if candidate_key and c["candidate_key"] != candidate_key:
                 continue
@@ -3316,9 +3323,11 @@ class InMemoryRunStore(RunStore):
         candidate_key: str | None = None,
         limit: int = 200,
     ) -> dict[str, Any]:
+        run = self.get_run(run_id) or {}
+        ready_statuses = ("ready", "evaluated") if run.get("status") in TERMINAL_RUN_STATUSES else ("ready",)
         cands = {c["candidate_key"]: c for c in self.get_candidates(run_id)}
         targets = {t["case_key"]: t for t in self.get_targets(run_id)}
-        all_cases = self.get_candidate_cases(run_id, candidate_key=candidate_key, statuses=("ready",))
+        all_cases = self.get_candidate_cases(run_id, candidate_key=candidate_key, statuses=ready_statuses)
         changed = [c for c in all_cases if int(c["change_seq"]) > since_seq]
         changed.sort(key=lambda x: (int(x["change_seq"]), int(x["eq_index"]), x["candidate_key"]))
         page = changed[:limit]

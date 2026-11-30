@@ -57,8 +57,9 @@ def _candidate_summary(
     cases: dict[str, dict[str, Any]],
     total_targets: int,
     top_leaves: int,
+    ready_statuses: set[str],
 ) -> dict[str, Any]:
-    ready = [c for c in cases.values() if c["status"] == "ready"]
+    ready = [c for c in cases.values() if c["status"] in ready_statuses]
     failed = sum(1 for c in cases.values() if c["status"] == "failed")
     rejected = sum(1 for c in cases.values() if c["status"] == "rejected")
     ready_n = len(ready)
@@ -131,6 +132,7 @@ def _build_pairwise(
     all_tgt_cases: dict[str, dict[str, Any]],
     paired_only: bool,
     top_leaves: int,
+    ready_statuses: set[str],
 ) -> dict[str, Any]:
     total_targets = len(targets)
     target_by_key = {t["case_key"]: t for t in targets}
@@ -140,8 +142,8 @@ def _build_pairwise(
         for t in targets
         if (bc := base_cases.get(t["case_key"]))
         and (tc := tgt_cases.get(t["case_key"]))
-        and bc["status"] == "ready"
-        and tc["status"] == "ready"
+        and bc["status"] in ready_statuses
+        and tc["status"] in ready_statuses
     ]
     paired_n = len(paired_keys)
 
@@ -205,10 +207,10 @@ def _build_pairwise(
             unchanged += 1
 
     b_pool = [base_cases[ck] for ck in paired_keys] if paired_only else [
-        c for c in base_cases.values() if c["status"] == "ready"
+        c for c in base_cases.values() if c["status"] in ready_statuses
     ]
     t_pool = [tgt_cases[ck] for ck in paired_keys] if paired_only else [
-        c for c in tgt_cases.values() if c["status"] == "ready"
+        c for c in tgt_cases.values() if c["status"] in ready_statuses
     ]
 
     b_sev_cnt = Counter(c.get("max_severity") or ("GOLD" if c.get("is_gold") else "P4") for c in b_pool)
@@ -283,8 +285,8 @@ def _build_pairwise(
             for t in sub
             if (bc := all_base_cases.get(t["case_key"]))
             and (tc := all_tgt_cases.get(t["case_key"]))
-            and bc["status"] == "ready"
-            and tc["status"] == "ready"
+            and bc["status"] in ready_statuses
+            and tc["status"] in ready_statuses
         ]
         pn = len(p_keys)
         sub_imp = sub_reg = sub_unc = sub_bg = sub_tg = 0
@@ -384,9 +386,14 @@ def build_compare_payload(
     if target_key and target_key not in cand_by_key:
         raise ValueError(f"target={target_key!r} 不在候选列表 {list(cand_by_key)} 中")
 
+    ready_statuses = (
+        {"ready", "evaluated"}
+        if str(run.get("status") or "") in ("succeeded", "completed_with_errors", "failed", "cancelled")
+        else {"ready"}
+    )
     total_targets = len(filtered_targets)
     cand_summaries = [
-        _candidate_summary(c, filtered_cases.get(c["candidate_key"], {}), total_targets, top_leaves)
+        _candidate_summary(c, filtered_cases.get(c["candidate_key"], {}), total_targets, top_leaves, ready_statuses)
         for c in candidates
     ]
 
@@ -417,6 +424,7 @@ def build_compare_payload(
                     all_tgt_cases=all_cases_by_cand.get(tkey, {}),
                     paired_only=paired_only,
                     top_leaves=top_leaves,
+                    ready_statuses=ready_statuses,
                 )
             )
 
