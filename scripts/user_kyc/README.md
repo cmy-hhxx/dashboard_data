@@ -1,6 +1,6 @@
 # 用户 KYC 库（使用与运维手册）
 
-位于弗吉尼亚 `/mnt/aime_eval_ssd/1_aime/user_kyc/`：从 `0_daily_eval_input` 抽取 `user_id` 拉取脱敏 KYC 画像并落 SQLite（WAL），每 6 小时增量更新。设计说明见 `eval_data_server/docs/用户KYC库.md`。
+位于弗吉尼亚 `/mnt/aime_eval_ssd/1_aime/user_kyc/`：从 `0_daily_eval_input` 抽取 `user_id` 拉取脱敏 KYC 画像并落 SQLite（WAL），每 6 小时增量更新。设计说明见 `eval_data_server/docs/data_core/用户KYC库.md`。
 
 ## 1. 数据位置与交付物
 

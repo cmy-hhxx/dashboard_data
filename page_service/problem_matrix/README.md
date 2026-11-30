@@ -53,7 +53,7 @@ URL 参数沿用看板：`product=wencai|aime` 可指定产品（不写时用该
 同步到 `/opt/page_service/`。`sample_details/server.py` 启动时导入本模块；模块缺失时
 样本详情页照常工作。
 
-对外地址与样本详情页一致（见 [接口使用指南](../../docs/接口使用指南.md) 第二节）：
+对外地址与样本详情页一致（见 [接口使用指南](../../docs/data_core/接口使用指南.md) 第二节）：
 
 - 乌兰察布（问财）：`http://117.50.195.94:2833/matrix/?matrix=1`
 - 弗吉尼亚（AIME）：`http://10.217.219.2:2476/matrix/?matrix=1`

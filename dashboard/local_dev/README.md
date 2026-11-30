@@ -32,7 +32,7 @@ datasets/
     eval_output/cluster/<model>/cluster_tree.json
 ```
 
-线上目录结构与字段见 [docs/data-server.md](../../docs/data-server.md)。数据目录不提交到 Git。目录尚不存在或没有文件时，生成空数据索引。
+线上目录结构与字段见 [docs/data_core/data-server.md](../../docs/data_core/data-server.md)。数据目录不提交到 Git。目录尚不存在或没有文件时，生成空数据索引。
 
 放好或更新数据后执行：
 

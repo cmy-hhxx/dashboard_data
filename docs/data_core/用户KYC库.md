@@ -1,6 +1,6 @@
 # 用户 KYC 库与即用即查（弗吉尼亚）
 
-将 `daily eval input` 中出现的 `user_id` 批量拉取 KYC 画像、脱敏后落入可查询 SQLite 库，同时保留独立实时即查脚本。部署于弗吉尼亚 `/mnt/aime_eval_ssd/1_aime/user_kyc/`（服务器同目录 [scripts/user_kyc/README.md](../scripts/user_kyc/README.md) 供使用方与运维直接查用）。
+将 `daily eval input` 中出现的 `user_id` 批量拉取 KYC 画像、脱敏后落入可查询 SQLite 库，同时保留独立实时即查脚本。部署于弗吉尼亚 `/mnt/aime_eval_ssd/1_aime/user_kyc/`（服务器同目录 [scripts/user_kyc/README.md](../../scripts/user_kyc/README.md) 供使用方与运维直接查用）。
 
 ## 1. 两种查询方式
 

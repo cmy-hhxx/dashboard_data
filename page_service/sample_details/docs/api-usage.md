@@ -7,7 +7,7 @@
 | **乌兰察布** | `http://117.50.195.94:2833` | `https://rtahz.10jqka.com.cn/bmtp/proxy/dsw/trace-detail` | `wencai` |
 | **弗吉尼亚** | `http://10.217.219.2:2476` | `https://rtahz.10jqka.com.cn/bmtp/proxy/dsw/trace-detail-oversea` | `aime` |
 
-集群内跨容器用 `http://interactive-i6piqwvlnsr5:5002`（问财）、`http://interactive-s3ynzadcvm9c:5002`（AIME）。端口总表见 [docs/接口使用指南.md](../../../docs/接口使用指南.md)。
+集群内跨容器用 `http://interactive-i6piqwvlnsr5:5002`（问财）、`http://interactive-s3ynzadcvm9c:5002`（AIME）。端口总表见 [docs/data_core/接口使用指南.md](../../../docs/data_core/接口使用指南.md)。
 
 ## 1. 详情页 URL
 

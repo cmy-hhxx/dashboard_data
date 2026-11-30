@@ -4,7 +4,7 @@
 
 - 消费方接入：[docs/接入说明.md](docs/接入说明.md)（AIME）、[docs_wencai/接入说明.md](docs_wencai/接入说明.md)（问财）
 - 增量同步：[docs/incremental.md](docs/incremental.md)、[docs_wencai/incremental.md](docs_wencai/incremental.md)
-- 与 5002 联动指南：[../../docs/接口使用指南.md](../../docs/接口使用指南.md)
+- 与 5002 联动指南：[../../docs/data_core/接口使用指南.md](../../docs/data_core/接口使用指南.md)
 
 ## 1. 部署与数据源
 

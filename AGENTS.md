@@ -9,16 +9,13 @@
 
 - **单篇文档严格 ≤ 100 行**（新增或修改任何 `.md` 文档前必须核对行数，超限即精简或拆分）。
 - **言简意赅、逻辑严谨**：只写当前生效的架构、接口、口径与操作；**禁止**保留巡检流水账、一次性故障实录或过期数据快照。
+- **目录分类**：新增文档按职责放入 `docs/{data_core,eval_layer,cluster_layer,forecast_layer,dashboard_ops}/`，并同步更新 `docs/README.md`。
 
-## 文档入口（按层级与模块）
+## 文档入口（总目录 `docs/README.md`）
 
-- **数据底座（Data Core）**
-  - 四层架构总览：`docs/eval-architecture.md`
-  - AIME PG 16 + 多帧 Zstd 内核：`docs/pg-data-core.md`（源码 `pg_data_core/`）
-  - 5003 供数与 5002 页面速查：`docs/接口使用指南.md`
-  - 弗吉尼亚数据根与字段：`docs/data-server.md`、用户 KYC 库：`docs/用户KYC库.md`
-- **评测层**：评测评测规范 `docs/eval-of-eval.md`、内部评测 `interfaces/internal_eval_service_interface/README.md`、推理接口 `docs/数据推理.md`
-- **聚类层与动态 Bench**：PG-Native 动态 Bench `dynamic_bench/README.md`、非 PG 迁移清理 `docs/migration-roadmap.md`
-- **预测层**：AIME 供数与回写契约 `docs/forecast-layer.md`、看板预测卡片协议 `docs/prediction-data.md`
-- **看板内部与部署**：看板开发与内部架构 `handoff.md`、视觉规范 `docs/design-principles.md`、部署守护 `docs/dashboard-deployment.md`、弗吉尼亚重建 `docs/virginia-restart.md`
+- **数据底座（`docs/data_core/`）**：`eval-architecture.md`、`pg-data-core.md`、`接口使用指南.md`、`data-server.md`、`aime-input-packaging.md`、`用户KYC库.md`
+- **评测层（`docs/eval_layer/`）**：`eval-of-eval.md`、`数据推理.md`、内部评测 `interfaces/internal_eval_service_interface/README.md`
+- **聚类层（`docs/cluster_layer/`）**：`migration-roadmap.md`、动态 Bench `dynamic_bench/README.md`
+- **预测层（`docs/forecast_layer/`）**：`forecast-layer.md`（供数/回写契约）、`prediction-data.md`（看板卡片协议）
+- **看板与运维（`docs/dashboard_ops/`）**：看板内部 `handoff.md`、`design-principles.md`、`dashboard-deployment.md`、`virginia-restart.md`
 - **测试与发布**：`scripts/run_tests.sh`（服务器上跑）；各服务发布用对应目录 `deploy.sh`。

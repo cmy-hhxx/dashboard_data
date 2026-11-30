@@ -3,7 +3,7 @@
 
 库文件默认放在脚本同目录的 `kyc.sqlite3`（可用 `KYC_DB` 或 `--db` 覆盖）。
 
-表结构（详见 docs/用户KYC库.md）：
+表结构（详见 docs/data_core/用户KYC库.md）：
 
 | 表 | 作用 |
 |---|---|

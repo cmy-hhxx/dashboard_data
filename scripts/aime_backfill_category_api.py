@@ -6,7 +6,7 @@
     POST http://10.217.216.85:8888/api/v1/proxy/investment-plan/harness/v1/dialog/agent/run/page_list/
     {"run_started_at": [<ET 墙钟起>, <ET 墙钟止>], "page_num": 0, "page_size": 1000, "trace_id": [...]}
 
-接口要点（都实测过，改之前先看 docs/data-server.md）：
+接口要点（都实测过，改之前先看 docs/data_core/data-server.md）：
 
 * 时间是 **America/New_York 墙钟**（9/10 月 -4，11 月 -5），日期窗必须按记录自身日期换算；
 * 时间窗**必填**、跨度 **≤31 天**；`page_size` **≤1000**；`page_num` 从 0 开始；

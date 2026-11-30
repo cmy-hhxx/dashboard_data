@@ -1,6 +1,6 @@
 # 弗吉尼亚数据服务器（AIME）
 
-AIME 的评测数据、PostgreSQL 16 主库、看板（5001）、页面接口（5002）与供数/内部评测/Data Core 接口（5003）均部署在弗吉尼亚容器内。本机 `~/.ssh/config` 用 `600` 权限私钥 + `ControlMaster` 复用长连接（详见 [dashboard-deployment.md](dashboard-deployment.md)）。
+AIME 的评测数据、PostgreSQL 16 主库、看板（5001）、页面接口（5002）与供数/内部评测/Data Core 接口（5003）均部署在弗吉尼亚容器内。本机 `~/.ssh/config` 用 `600` 权限私钥 + `ControlMaster` 复用长连接（详见 [dashboard-deployment.md](../dashboard_ops/dashboard-deployment.md)）。
 
 ## 1. 主机与端口
 

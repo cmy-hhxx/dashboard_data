@@ -28,7 +28,7 @@
 - **聚类 / Bench / 标答（5）**：`cluster_trees`、`cluster_nodes`、`bench_sets`、`bench_items`、`bench_references`。
 - **多权重 AB（6）**：`ab_rounds`（动态模型校验）、`ab_candidates`、`ab_targets`、`ab_candidate_cases`、`ab_candidate_problems`、`ab_run_events`。
 - **评测评测（5）**：`evaluator_versions`、`eval_regression_sets`、`eval_regression_cases`、`eval_eval_runs`、`eval_eval_trials`。
-- **预测层（3）**：`forecast_records`、`forecast_targets`、`forecast_daily_snapshots`（详见 [forecast-layer.md](forecast-layer.md)）。
+- **预测层（3）**：`forecast_records`、`forecast_targets`、`forecast_daily_snapshots`（详见 [forecast-layer.md](../forecast_layer/forecast-layer.md)）。
 - **物化视图（3，5 分钟 `CONCURRENTLY` 刷新）**：`stats_daily_overview`、`stats_daily_intent`、`stats_daily_cluster`。
 
 ## 3. 统一 HTTP 网关（`/api/v1/data-core/*`）与鉴权分级

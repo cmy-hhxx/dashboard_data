@@ -9,7 +9,7 @@ Layout read under the datasets root (repo ``datasets/`` locally, ``EVAL_DATASETS
     <n>_<product>/eval_output/<split>/<model>/compact/<model>_compact-<date>.jsonl
     <n>_<product>/eval_output/**/cluster/<model>/{cluster_tree.json,item_index.jsonl}
 
-    4_forecast/<product>/prediction.json            optional 预测体系 feed (docs/prediction-data.md)
+    4_forecast/<product>/prediction.json            optional 预测体系 feed (docs/forecast_layer/prediction-data.md)
 
 The CSV pins each attribution line to its input and compact line (verified by SHA-256).
 Without it, triples are paired inside one model/date file by session id + request time;

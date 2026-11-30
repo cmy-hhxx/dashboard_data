@@ -1707,7 +1707,7 @@ function cluTree(p, tax) {
   return { id: "c", name: "全部", n: p.kpi.problems, sev: toSev(sevPair(p.severity)), children: phases };
 }
 
-/* ---------------------------------------------------------------- 预测体系 (docs/prediction-data.md) */
+/* ---------------------------------------------------------------- 预测体系 (docs/forecast_layer/prediction-data.md) */
 function when(v) {
   if (v == null || v === "") return null;
   if (typeof v === "number") return v;

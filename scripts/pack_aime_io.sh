@@ -2,7 +2,7 @@
 #
 # pack_aime_io.sh — AIME 评测输入 + 输出一键打成单个 tar.zst（常规打包口径）
 #
-# 用法（脚本在远端 eval_data 上执行，见 docs/aime-input-packaging.md）:
+# 用法（脚本在远端 eval_data 上执行，见 docs/data_core/aime-input-packaging.md）:
 #   scp scripts/pack_aime_io.sh eval_data:/tmp/
 #   ssh eval_data 'chmod +x /tmp/pack_aime_io.sh && /tmp/pack_aime_io.sh'
 #   ./pack_aime_io.sh                                  # 默认 eval_input + eval_output

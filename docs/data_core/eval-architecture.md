@@ -9,7 +9,7 @@
 | **数据层** | `eval_data_server`（`pg_data_core`） | 唯一真源（26 表 + 3 视图）、Zstd 分包、看板/供数/内部评测 | HTTP `/api/v1/data-core/*` + `queries.py` |
 | **评测层** | `eval_agent_harness` | 日常归因（`eval-runner data-core`）、人话翻译、评测评测回归 | `POST /inputs/claim`、`outputs`、`eval-eval/*` |
 | **聚类层** | `cluster_algorithm` | L3 归类 + L4 下钻 + 整树发版（`pg_cluster.py`）；动态 Bench 由 `dynamic_bench/` 承接 | `POST /clusters/{claim,bind,fail,publish}`、`benches/*` |
-| **预测层** | `forecastX` | 独立旁路预测题筛题、目标抽取、到期行情回填与错因归因（见 [forecast-layer.md](forecast-layer.md)） | `GET /forecasts/{inputs,items}`、`POST /forecasts/{inputs/content,items}` |
+| **预测层** | `forecastX` | 独立旁路预测题筛题、目标抽取、到期行情回填与错因归因（见 [forecast-layer.md](../forecast_layer/forecast-layer.md)） | `GET /forecasts/{inputs,items}`、`POST /forecasts/{inputs/content,items}` |
 
 > 边界：本架构覆盖 **AIME（弗吉尼亚）** 全量 PG-Native 链路；**问财（乌兰察布）**继续运行既有文件/SQLite 通道（含 `4_forecast/wencai/`），不强迁。
 
@@ -46,4 +46,4 @@ eval_inputs (意图回填完成或超 120m 自动放行)
 
 ### 2.4 评测评测（Eval-of-Eval）
 
-每次评测器（`evaluator_version`）迭代前注册版本并跑 `eval_regression_sets`（`badcase` + `goldencase`）与 K 次重复试次，经 `POST /eval-eval/runs/<id>/trials` 自动产出 **评级一致率 / 证据闭环 / 问题准确率 / 重复一致率** 与门禁结论（见 [eval-of-eval.md](eval-of-eval.md)）。
+每次评测器（`evaluator_version`）迭代前注册版本并跑 `eval_regression_sets`（`badcase` + `goldencase`）与 K 次重复试次，经 `POST /eval-eval/runs/<id>/trials` 自动产出 **评级一致率 / 证据闭环 / 问题准确率 / 重复一致率** 与门禁结论（见 [eval-of-eval.md](../eval_layer/eval-of-eval.md)）。
