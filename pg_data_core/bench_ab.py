@@ -790,7 +790,7 @@ class BenchABStore:
                 elif probs:
                     max_sev = next((s for s in ("P0", "P1", "P2", "P3", "P4") if sev_counts[s] > 0), "P4")
                 else:
-                    max_sev = "GOLD" if str(c.get("status") or "evaluated") == "evaluated" else None
+                    max_sev = "GOLD" if str(c.get("status") or "evaluated") in ("evaluated", "ready") else None
 
                 is_gold = bool(c["is_gold"]) if "is_gold" in c else (max_sev == "GOLD" and len(probs) == 0)
                 in_p = blob_ptrs.get((idx, "input"), (None, None, None))
@@ -1021,7 +1021,9 @@ class BenchABStore:
                 """
                 SELECT c.*,
                        COUNT(cc.case_id)::INT AS total_cases,
-                       COUNT(cc.case_id) FILTER (WHERE cc.status = 'evaluated')::INT AS evaluated_cases,
+                       COUNT(cc.case_id) FILTER (WHERE cc.status IN ('evaluated', 'ready'))::INT AS evaluated_cases,
+                       COUNT(cc.case_id) FILTER (WHERE cc.status = 'ready')::INT AS ready_cases,
+                       COUNT(cc.case_id) FILTER (WHERE cc.status = 'failed')::INT AS failed_cases,
                        COUNT(cc.case_id) FILTER (WHERE cc.is_gold)::INT AS gold_cases,
                        COALESCE(SUM(cc.problem_count), 0)::INT AS total_problems,
                        COALESCE(SUM(cc.p0_cnt), 0)::INT AS p0_cnt,
@@ -1062,7 +1064,7 @@ class BenchABStore:
                     JOIN public.ab_candidate_cases t
                       ON t.round_id = b.round_id AND t.target_id = b.target_id
                     WHERE b.round_id = %s AND b.candidate_id = %s AND t.candidate_id = %s
-                      AND b.status = 'evaluated' AND t.status = 'evaluated'
+                      AND b.status IN ('evaluated', 'ready') AND t.status IN ('evaluated', 'ready')
                     """,
                     (round_id, b_cand["candidate_id"], t_cand["candidate_id"]),
                 ).fetchall()

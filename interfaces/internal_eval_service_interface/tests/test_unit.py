@@ -1,4 +1,4 @@
-"""Unit tests for config, bench_sampler, ab_layout, state_store, and compare."""
+"""Unit tests for v2.0 internal_eval config, contract validation, routing, and 1..N compare."""
 
 from __future__ import annotations
 
@@ -8,435 +8,196 @@ import tempfile
 import unittest
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
-REPO_ROOT = ROOT.parent.parent
-sys.path.insert(0, str(ROOT))
+PKG_ROOT = Path(__file__).resolve().parent.parent
+if str(PKG_ROOT) not in sys.path:
+    sys.path.insert(0, str(PKG_ROOT))
 
-from internal_eval.ab_layout import allocate_round_dir, init_round_layout, sync_round_manifests
-from internal_eval.bench_sampler import sample_bench_targets, write_targets_and_dispatch_files
 from internal_eval.compare import build_compare_payload
-from internal_eval.config import load_config
-from internal_eval.state_store import StateStore
+from internal_eval.config import load_config, parse_data_core_tokens, validate_model_name
+from internal_eval.pipeline import PipelineManager
+from internal_eval.store import InMemoryRunStore
 
 
-def _write_fake_bench(bench_root: Path, model: str = "aime_expert", count: int = 6) -> Path:
-    mdir = bench_root / model
-    mdir.mkdir(parents=True, exist_ok=True)
-    path = mdir / "tier_500.jsonl"
-    rows = []
-    for i in range(count):
-        is_multi = (i % 3 == 0)
-        messages = (
-            [
-                {"role": "user", "type": "user_question", "content": f"Prior question {i}"},
-                {"role": "assistant", "type": "final_answer", "content": f"Prior answer {i}"},
-                {"role": "user", "type": "user_question", "content": f"Target question {i}"},
-                {"role": "assistant", "type": "final_answer", "content": f"Old model answer {i}"},
-            ]
-            if is_multi
-            else [
-                {"role": "user", "type": "user_question", "content": f"Target question {i}"},
-                {"role": "assistant", "type": "final_answer", "content": f"Old model answer {i}"},
-            ]
+class TestConfigAndAuthTokens(unittest.TestCase):
+    def test_parse_data_core_tokens_roles(self) -> None:
+        toks = parse_data_core_tokens("ro:tok_ro,rw:tok_rw,admin:tok_adm,bare_tok")
+        self.assertEqual(
+            toks,
+            (("ro", "tok_ro"), ("rw", "tok_rw"), ("admin", "tok_adm"), ("rw", "bare_tok")),
         )
-        rows.append(
+
+    def test_legacy_internal_eval_tokens_ignored(self) -> None:
+        cfg = load_config(
+            env={
+                "INTERNAL_EVAL_API_TOKENS": "legacy:should_ignore",
+                "DATA_CORE_API_TOKENS": "ro:r1,rw:w1",
+            },
+            env_file=Path("/nonexistent_env_file"),
+        )
+        self.assertEqual(cfg.auth_tokens, (("ro", "r1"), ("rw", "w1")))
+
+    def test_dynamic_model_validation(self) -> None:
+        self.assertEqual(validate_model_name("aime_expert"), "aime_expert")
+        self.assertEqual(validate_model_name("aime_v3.2-preview"), "aime_v3.2-preview")
+        with self.assertRaises(ValueError):
+            validate_model_name("bad model/name")
+
+    def test_tm_route_resolution(self) -> None:
+        routes_json = json.dumps(
             {
-                "trace_id": f"src_tid_{i:04d}",
-                "session_id": f"src_sid_{i:04d}",
-                "model": model,
-                "question": f"Target question {i}",
-                "request_time": "2026-11-20T10:00:00Z",
-                "batch_id": "2026-11-20",
-                "turn": "multi" if is_multi else "single",
-                "session_round": 2 if is_multi else 1,
-                "severity": "GOLD" if i == 0 else "P1",
-                "primary": {} if i == 0 else {"l1": "S9", "l2": "S9.M5", "l3": "S9.M5.2"},
-                "messages": messages,
-                "bench": {"tier": 500, "rank": i, "seed": "20261118"},
+                "default": {"template_task_id": "tpl_default", "concurrency_limit": 8, "is_pre": True},
+                "aime_custom": {"template_task_id": "tpl_custom", "concurrency_limit": 4},
             }
         )
-    path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
-    return path
+        cfg = load_config(
+            env={"INTERNAL_EVAL_TM_ROUTES_JSON": routes_json},
+            env_file=Path("/nonexistent_env_file"),
+        )
+        r_custom = cfg.resolve_tm_route("aime_custom")
+        self.assertEqual(r_custom["template_task_id"], "tpl_custom")
+        self.assertEqual(r_custom["concurrency_limit"], 4)
+        self.assertTrue(r_custom["is_pre"])
+
+        r_other = cfg.resolve_tm_route("aime_new_model")
+        self.assertEqual(r_other["template_task_id"], "tpl_default")
+        self.assertEqual(r_other["concurrency_limit"], 8)
 
 
-class UnitTests(unittest.TestCase):
-    def test_config_gateway_normalization_and_no_secret_leak(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            env_file = Path(td) / "secret.env"
-            env_file.write_text(
-                "export INTERNAL_EVAL_GATEWAY_BASE_URL=http://10.217.220.51/ai-gateway/\n"
-                "export INTERNAL_EVAL_GATEWAY_API_KEY=sk-test-secret-should-not-leak\n"
-                "export INTERNAL_EVAL_API_TOKENS='alice:tok-alice-secret, bob:tok-bob-secret, tok-bare-secret'\n"
-                "export INTERNAL_EVAL_API_TOKEN=tok-legacy-secret\n"
-                "export INTERNAL_EVAL_AUTH_MODE=all\n"
-                "export INTERNAL_EVAL_MAX_QUEUED_RUNS=0\n"
-                "export INTERNAL_EVAL_MAX_INFLIGHT_PER_CALLER=4\n"
-                "export INTERNAL_EVAL_RATE_LIMIT_PER_MINUTE=60\n",
-                encoding="utf-8",
-            )
-            cfg = load_config(env={}, env_file=env_file)
-            self.assertEqual(cfg.gateway_base_url, "http://10.217.220.51/ai-gateway/v1")
-            self.assertEqual(cfg.gateway_api_key, "sk-test-secret-should-not-leak")
-            self.assertEqual(
-                cfg.resolved_api_tokens(),
-                (
-                    ("alice", "tok-alice-secret"),
-                    ("bob", "tok-bob-secret"),
-                    ("token_1", "tok-bare-secret"),
-                    ("default", "tok-legacy-secret"),
-                ),
-            )
-            summary = cfg.public_summary()
-            self.assertTrue(summary["gateway_configured"])
-            self.assertTrue(summary["auth_enabled"])
-            self.assertEqual(summary["auth_mode"], "all")
-            self.assertEqual(summary["auth_token_count"], 4)
-            self.assertEqual(summary["max_queued_runs"], 0)
-            self.assertEqual(summary["max_inflight_per_caller"], 4)
-            self.assertEqual(summary["rate_limit_per_minute"], 60)
-            serialized = json.dumps(summary)
-            for secret in (
-                "sk-test-secret-should-not-leak",
-                "tok-alice-secret",
-                "tok-bob-secret",
-                "tok-bare-secret",
-                "tok-legacy-secret",
-            ):
-                self.assertNotIn(secret, serialized)
+class TestMinimalContractValidation(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.cfg = load_config(
+            env={
+                "INTERNAL_EVAL_WORK_ROOT": self.tmp.name,
+                "INTERNAL_EVAL_COLLECTOR_MODE": "mock",
+            },
+            env_file=Path("/nonexistent_env_file"),
+        )
+        self.store = InMemoryRunStore()
+        self.store.seed_bench(
+            bench_key="bench_custom_v1",
+            model="aime_v3_beta",
+            bench_type="curated",
+            items=[
+                {"trace_id": "t1", "question": "Q1"},
+                {"trace_id": "t2", "question": "Q2"},
+                {"trace_id": "t3", "question": "Q3"},
+            ],
+        )
+        self.store.seed_bench(
+            bench_key="tier_aime_expert_500",
+            model="aime_expert",
+            bench_type="tier",
+            tier_size=500,
+            items=[{"trace_id": f"e{i}", "question": f"EQ{i}"} for i in range(1, 21)],
+        )
+        self.pm = PipelineManager(self.cfg, self.store, start_worker=False)
 
-    def test_bench_sampler_extracts_history_and_writes_two_dispatch_jsonls(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            tmp = Path(td)
-            _write_fake_bench(tmp / "bench", count=6)
-            targets, meta = sample_bench_targets(tmp / "bench", "aime_expert", 500, limit_override=6)
-            self.assertEqual(len(targets), 6)
-            self.assertEqual(meta["multi_turn"], 2)
-            self.assertEqual(meta["single_turn"], 4)
-            # Multi-turn history must exclude the target question and old final answer
-            self.assertEqual(len(targets[0]["history_messages"]), 2)
-            self.assertEqual(targets[0]["history_messages"][0]["content"], "Prior question 0")
-            self.assertEqual(targets[0]["history_messages"][1]["content"], "Prior answer 0")
-            # Single-turn has empty history
-            self.assertEqual(targets[1]["history_messages"], [])
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
 
-            files = write_targets_and_dispatch_files(
-                run_id="run_test_1",
-                version="1124",
-                model="aime_expert",
-                tier=500,
-                sides=["before", "after"],
-                before_agent={"name": "v1"},
-                after_agent={"name": "v2"},
-                targets=targets,
-                targets_jsonl_path=tmp / "bench" / "bench.jsonl",
-                dispatch_dir=tmp / "dispatch",
-                split_mode="both",
-            )
-            self.assertTrue(Path(files["before"]).is_file())
-            self.assertTrue(Path(files["after"]).is_file())
-            self.assertTrue(Path(files["single_turn"]).is_file())
-            self.assertTrue(Path(files["multi_turn"]).is_file())
+    def test_single_candidate_shorthand_with_bench_key_inherits_model(self) -> None:
+        run, created = self.pm.submit_run(
+            {
+                "bench_key": "bench_custom_v1",
+                "agent_id": "analyst-rc1",
+                "base_url": "http://unused.internal/v1",
+                "description": "新版分析师 Agent",
+                "count": 2,
+            }
+        )
+        self.assertTrue(created)
+        self.assertEqual(run["model"], "aime_v3_beta")
+        self.assertEqual(run["bench_key"], "bench_custom_v1")
+        self.assertEqual(run["requested_count"], 2)
+        self.assertEqual(run["status"], "queued")
+        cands = self.store.get_candidates(run["run_id"])
+        self.assertEqual(len(cands), 1)
+        self.assertEqual(cands[0]["candidate_key"], "candidate_1")
+        self.assertEqual(cands[0]["agent_id"], "analyst-rc1")
+        self.assertEqual(cands[0]["base_url"], "http://unused.internal/v1")
+        self.assertEqual(cands[0]["description"], "新版分析师 Agent")
 
-            before_lines = [json.loads(l) for l in Path(files["before"]).read_text().splitlines()]
-            self.assertEqual(len(before_lines), 6)
-            self.assertEqual(before_lines[0]["side"], "before")
-            self.assertEqual(before_lines[0]["case_key"], "eq_00001")
-            self.assertTrue(before_lines[0]["case_id"].endswith("_eq_00001"))
+    def test_deprecated_fields_rejected(self) -> None:
+        for bad in (
+            {"before_agent": "a", "after_agent": "b", "count": 5},
+            {"agent_id": "a1", "count": 5, "sides": ["before", "after"]},
+            {"agent_id": "a1", "count": 5, "before_mode": "historical"},
+            {"agent_id": "a1", "count": 5, "task_manager": {"template_task_id": "x"}},
+            {"agent_id": "a1", "count": 5, "template_task_id": "x"},
+            {"agent_id": "a1", "count": 5, "is_pre": True},
+            {"agent_id": "a1", "count": 5, "concurrency_limit": 20},
+            {"candidates": [{"agent_id": "a1", "is_pre": True}], "count": 5},
+        ):
+            with self.assertRaises(ValueError, msg=f"Should reject {bad}"):
+                self.pm.submit_run(bad)
 
-    def test_ab_layout_allocates_non_overwriting_rounds_and_matches_dashboard_parser(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            ds = Path(td)
-            ab_root = ds / "1_aime" / "ab_test"
-            (ab_root / "version_20261106_aime_expert").mkdir(parents=True)
-            (ab_root / "version_20261112_aime_expert").mkdir(parents=True)
-
-            o1, n1, d1 = allocate_round_dir(ab_root, "20261124", "aime_expert")
-            self.assertEqual(o1, 2)
-            self.assertEqual(n1, "version_20261124_aime_expert")
-
-            # Same date + model must reject duplicate instead of appending _r2
-            with self.assertRaises(FileExistsError):
-                allocate_round_dir(ab_root, "20261124", "aime_expert")
-
-            # Non-date suffix version must be rejected cleanly
-            with self.assertRaises(ValueError):
-                allocate_round_dir(ab_root, "20261124smoke", "aime_expert")
-
-            # 4-digit MMDD + aime_fast succeeds with strict naming
-            o2, n2, d2 = allocate_round_dir(ab_root, "1125", "aime_fast")
-            self.assertEqual(o2, 3)
-            self.assertRegex(n2, r"^version_\d{4}1125_aime_fast$")
-            self.assertNotEqual(d1, d2)
-
-            init_round_layout(
-                round_dir=d1,
-                version="20261124",
-                model="aime_expert",
-                tier=500,
-                before_agent_label="v1",
-                after_agent_label="v2",
-                run_id="run_abc",
-                base_taxonomy_dir=ROOT / "vendor" / "cluster_pkg" / "builtin_taxonomy",
-            )
-            self.assertTrue((d1 / "index_stats" / "meta.json").is_file())
-            self.assertTrue((d1 / ".work" / "taxonomy" / "inventory.json").is_file())
-
-            # Verify dashboard/ab_test.py recognizes our round layout cleanly!
-            dash_dir = REPO_ROOT / "dashboard"
-            if dash_dir.is_dir():
-                sys.path.insert(0, str(dash_dir))
-                import ab_test as dash_ab  # type: ignore
-
-                self.assertTrue(dash_ab.is_ab_round(d1))
-                found = dash_ab.ab_round_dirs(ds, "aime")
-                names = [p.name for _, _, p in found]
-                self.assertIn("version_20261124_aime_expert", names)
-                # Ensure .service_state is ignored by dashboard scanner
-                (ab_root / ".service_state").mkdir(exist_ok=True)
-                found2 = dash_ab.ab_round_dirs(ds, "aime")
-                self.assertNotIn(".service_state", [p.name for _, _, p in found2])
-
-    def test_compare_engine_paired_migration_and_leaf_delta(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            store = StateStore(Path(td) / "state.sqlite3")
-            run = store.create_run(
+    def test_bench_key_model_conflict_rejected(self) -> None:
+        with self.assertRaises(ValueError):
+            self.pm.submit_run(
                 {
-                    "run_id": "run_cmp_1",
-                    "version": "1124",
-                    "round_order": 0,
-                    "round_dir_name": "0_version1124_test",
-                    "round_dir_path": td,
+                    "bench_key": "bench_custom_v1",
                     "model": "aime_expert",
-                    "tier": 500,
-                    "requested_count": 3,
-                    "sides": ["before", "after"],
-                    "before_agent": {"name": "old"},
-                    "after_agent": {"name": "new"},
-                    "before_agent_label": "old",
-                    "after_agent_label": "new",
+                    "agent_id": "a1",
                 }
             )
-            targets = [
-                {"case_key": "eq_00001", "eq_index": 1, "source_trace_id": "s1", "question": "Q1", "turn": "single"},
-                {"case_key": "eq_00002", "eq_index": 2, "source_trace_id": "s2", "question": "Q2", "turn": "single"},
-                {"case_key": "eq_00003", "eq_index": 3, "source_trace_id": "s3", "question": "Q3", "turn": "multi"},
-            ]
-            store.save_targets("run_cmp_1", targets, ["before", "after"])
 
-            # Case 1: before=P0 -> after=GOLD (improved!)
-            store.mark_fetched("run_cmp_1", "before", "eq_00001", trace_id="bt1")
-            store.mark_evaluated("run_cmp_1", "before", "eq_00001", trace_id="bt1", session_id="bs1", attribution_file="a", problems=[{"severity": "P0", "label": "bad", "component": "finquery"}])
-            store.mark_clustered_ready("run_cmp_1", "before", "eq_00001", {0: {"path": "S9.M6.4", "name": "凭空补出数值"}}, {"S9.M6.4": "凭空补出数值"})
-            store.mark_fetched("run_cmp_1", "after", "eq_00001", trace_id="at1")
-            self.assertTrue(store.mark_evaluated("run_cmp_1", "after", "eq_00001", trace_id="at1", session_id="as1", attribution_file="a", problems=[]))
+    def test_arbitrary_count_without_bench_key_defaults_to_aime_expert(self) -> None:
+        run, _ = self.pm.submit_run({"agent_id": "a1", "count": 7, "description": "抽7题"})
+        self.assertEqual(run["model"], "aime_expert")
+        self.assertEqual(run["requested_count"], 7)
 
-            # Case 2: before=GOLD -> after=P2 (regressed!)
-            store.mark_fetched("run_cmp_1", "before", "eq_00002", trace_id="bt2")
-            store.mark_evaluated("run_cmp_1", "before", "eq_00002", trace_id="bt2", session_id="bs2", attribution_file="a", problems=[])
-            store.mark_fetched("run_cmp_1", "after", "eq_00002", trace_id="at2")
-            store.mark_evaluated("run_cmp_1", "after", "eq_00002", trace_id="at2", session_id="as2", attribution_file="a", problems=[{"severity": "P2", "label": "slow", "component": "search"}])
-            store.mark_clustered_ready("run_cmp_1", "after", "eq_00002", {0: {"path": "S5.M3.1", "name": "抓取失败返回全空字段"}}, {"S5.M3.1": "抓取失败返回全空字段"})
 
-            # Case 3: before=P1 -> after=P1 same problem count (unchanged)
-            store.mark_fetched("run_cmp_1", "before", "eq_00003", trace_id="bt3")
-            store.mark_evaluated("run_cmp_1", "before", "eq_00003", trace_id="bt3", session_id="bs3", attribution_file="a", problems=[{"severity": "P1", "label": "err", "component": "x"}])
-            store.mark_clustered_ready("run_cmp_1", "before", "eq_00003", {0: {"path": "S9.M6.4", "name": "凭空补出数值"}}, {"S9.M6.4": "凭空补出数值"})
-            store.mark_fetched("run_cmp_1", "after", "eq_00003", trace_id="at3")
-            store.mark_evaluated("run_cmp_1", "after", "eq_00003", trace_id="at3", session_id="as3", attribution_file="a", problems=[{"severity": "P1", "label": "err", "component": "x"}])
-            store.mark_clustered_ready("run_cmp_1", "after", "eq_00003", {0: {"path": "S9.M6.4", "name": "凭空补出数值"}}, {"S9.M6.4": "凭空补出数值"})
+class TestCompare1ToN(unittest.TestCase):
+    def test_compare_single_and_three_candidates(self) -> None:
+        run = {"run_id": "version_20261130_aime_expert_abc123", "model": "aime_expert", "status": "succeeded"}
+        targets = [
+            {"case_key": "eq_00001", "question": "Q1", "source_origin": "bench"},
+            {"case_key": "eq_00002", "question": "Q2", "source_origin": "算法提供"},
+        ]
+        cands = [
+            {"candidate_key": "candidate_1", "candidate_idx": 1, "agent_id": "a1", "description": "基线", "source_mode": "slice", "is_baseline": True},
+            {"candidate_key": "candidate_2", "candidate_idx": 2, "agent_id": "a2", "description": "新模型A", "source_mode": "live", "is_baseline": False},
+            {"candidate_key": "candidate_3", "candidate_idx": 3, "agent_id": "a3", "description": "新模型B", "source_mode": "live", "is_baseline": False},
+        ]
+        cases_by_cand = {
+            "candidate_1": {
+                "eq_00001": {"status": "ready", "is_gold": False, "max_severity": "P1", "problem_count": 1, "cluster_paths": ["S1.M1.L1"], "problems": [{"cluster_code": "S1.M1.L1", "cluster_name": "叶子1"}]},
+                "eq_00002": {"status": "ready", "is_gold": True, "max_severity": "GOLD", "problem_count": 0, "cluster_paths": [], "problems": []},
+            },
+            "candidate_2": {
+                "eq_00001": {"status": "ready", "is_gold": True, "max_severity": "GOLD", "problem_count": 0, "cluster_paths": [], "problems": []},
+                "eq_00002": {"status": "ready", "is_gold": True, "max_severity": "GOLD", "problem_count": 0, "cluster_paths": [], "problems": []},
+            },
+            "candidate_3": {
+                "eq_00001": {"status": "ready", "is_gold": False, "max_severity": "P0", "problem_count": 2, "cluster_paths": ["S2.M2.L2"], "problems": [{"cluster_code": "S2.M2.L2", "cluster_name": "叶子2"}]},
+                "eq_00002": {"status": "ready", "is_gold": False, "max_severity": "P2", "problem_count": 1, "cluster_paths": ["S2.M2.L2"], "problems": [{"cluster_code": "S2.M2.L2", "cluster_name": "叶子2"}]},
+            },
+        }
+        # Single candidate -> 0 pairwise & no redundant round_key
+        single = build_compare_payload(run=run, candidates=cands[:1], targets=targets, cases_by_candidate={"candidate_1": cases_by_cand["candidate_1"]})
+        self.assertEqual(single["run_id"], run["run_id"])
+        self.assertNotIn("round_key", single)
+        self.assertEqual(len(single["candidates"]), 1)
+        self.assertEqual(single["pairwise_comparisons"], [])
 
-            before_map = {c["case_key"]: c for c in store.get_side_cases("run_cmp_1", side="before")}
-            after_map = {c["case_key"]: c for c in store.get_side_cases("run_cmp_1", side="after")}
-            cmp = build_compare_payload(run=run, targets=targets, before_cases=before_map, after_cases=after_map)
+        # 3 candidates -> 2 pairwise (candidate_1 vs candidate_2, candidate_1 vs candidate_3)
+        multi = build_compare_payload(run=run, candidates=cands, targets=targets, cases_by_candidate=cases_by_cand)
+        self.assertEqual(len(multi["candidates"]), 3)
+        self.assertEqual(len(multi["pairwise_comparisons"]), 2)
+        pw1 = multi["pairwise_comparisons"][0]
+        self.assertEqual(pw1["baseline_key"], "candidate_1")
+        self.assertEqual(pw1["target_key"], "candidate_2")
+        self.assertEqual(pw1["paired_summary"]["improved"], 1)
+        self.assertEqual(pw1["severity_migration_matrix"]["P1"]["GOLD"], 1)
 
-            self.assertEqual(cmp["paired_summary"]["paired_ready_count"], 3)
-            self.assertEqual(cmp["paired_summary"]["improved"], 1)
-            self.assertEqual(cmp["paired_summary"]["regressed"], 1)
-            self.assertEqual(cmp["paired_summary"]["unchanged"], 1)
-            self.assertEqual(cmp["severity_migration_matrix"]["P0"]["GOLD"], 1)
-            self.assertEqual(cmp["severity_migration_matrix"]["GOLD"]["P2"], 1)
-            self.assertEqual(cmp["severity_migration_matrix"]["P1"]["P1"], 1)
-
-            # Verify sync_round_manifests writes canonical index_stats files without error
-            round_dir = Path(td) / "version_20261124_aime_expert"
-            sync_round_manifests(
-                round_dir=round_dir,
-                run=run,
-                targets=targets,
-                before_cases=before_map,
-                after_cases=after_map,
-                compare_payload=cmp,
-            )
-            self.assertTrue((round_dir / "index_stats" / "meta.json").is_file())
-            self.assertTrue((round_dir / "index_stats" / "pairs_index.csv").is_file())
-            self.assertTrue((round_dir / "index_stats" / "stats.json").is_file())
-
-    def test_mixed_bench_and_extra_traces_dedupe_and_source_breakdown(self) -> None:
-        from internal_eval.ab_layout import resolve_round_dir_name
-        from internal_eval.bench_sampler import normalize_extra_traces
-        from internal_eval.pipeline import _eval_version_id
-
-        self.assertEqual(
-            _eval_version_id({"model": "aime_expert", "before_agent_label": "线上旧版", "after_agent_label": "线上新版(20261127 online-expert)"}, "before"),
-            "aime_expert_before",
+        # Explicit baseline & target
+        explicit = build_compare_payload(
+            run=run, candidates=cands, targets=targets, cases_by_candidate=cases_by_cand,
+            baseline_key="candidate_2", target_key="candidate_3",
         )
-        self.assertEqual(
-            _eval_version_id({"model": "aime_expert", "before_agent_label": "线上旧版", "after_agent_label": "线上新版(20261127 online-expert)"}, "after"),
-            "20261127_online-expert",
-        )
-
-        self.assertEqual(
-            resolve_round_dir_name("20261127", "aime_expert", round_tag="smoke"),
-            "version_20261127_aime_expert_smoke",
-        )
-        norm = normalize_extra_traces([
-            "src_tid_0001",
-            {"trace_id": "src_tid_0005", "group": "ignored-tag"},
-            {"trace_id": "src_tid_0001"},
-            {"question": "Brand new custom query"},
-        ])
-        self.assertEqual(len(norm), 3)
-        self.assertEqual(norm[0], {"trace_id": "src_tid_0001"})
-        self.assertEqual(norm[1], {"trace_id": "src_tid_0005"})
-        self.assertEqual(norm[2], {"question": "Brand new custom query"})
-
-        with tempfile.TemporaryDirectory() as td:
-            bench_root = Path(td) / "bench"
-            _write_fake_bench(bench_root, "aime_expert", count=8)
-
-            # 3 from bench (src_tid_0000..0002) + 1 overlap (src_tid_0001) + 1 extra in bench pool (src_tid_0005) + 1 pure question
-            targets, meta = sample_bench_targets(
-                bench_root,
-                "aime_expert",
-                tier=3,
-                extra_traces=[
-                    {"trace_id": "src_tid_0001"},
-                    {"trace_id": "src_tid_0005"},
-                    {"question": "Brand new custom query"},
-                ],
-            )
-            self.assertEqual(len(targets), 5)
-            self.assertEqual(meta["bench_count"], 3)
-            self.assertEqual(meta["extra_added_count"], 2)
-            self.assertEqual(meta["overlap_count"], 1)
-            origins = [t["source_origin"] for t in targets]
-            self.assertEqual(origins, ["bench", "bench+算法提供", "bench", "算法提供", "算法提供"])
-
-            # Strict missing trace_id raises ValueError by default
-            with self.assertRaises(ValueError):
-                sample_bench_targets(
-                    bench_root,
-                    "aime_expert",
-                    tier=2,
-                    extra_traces=[{"trace_id": "nonexistent_tid_999"}],
-                )
-
-            # Verify compare source_breakdown + source_origin filtering
-            store = StateStore(Path(td) / "state.sqlite3")
-            run = store.create_run(
-                {
-                    "run_id": "run_mix",
-                    "version": "20261127",
-                    "round_order": 0,
-                    "round_dir_name": "version_20261127_aime_expert",
-                    "round_dir_path": str(Path(td) / "version_20261127_aime_expert"),
-                    "model": "aime_expert",
-                    "tier": 3,
-                    "requested_count": 3,
-                    "sides": ["before", "after"],
-                    "before_mode": "historical",
-                    "before_agent": {"name": "线上旧版"},
-                    "after_agent": {"name": "线上新版"},
-                    "before_agent_label": "线上旧版",
-                    "after_agent_label": "线上新版",
-                }
-            )
-            store.save_targets("run_mix", targets, ["before", "after"])
-            store.save_historical_cases_bulk(
-                "run_mix",
-                "before",
-                [
-                    {
-                        "case_key": t["case_key"],
-                        "linked_input_id": idx + 100,
-                        "linked_output_id": idx + 200,
-                        "trace_id": t["source_trace_id"] or f"h_{idx}",
-                        "problems": [{"severity": "P0", "label": "err", "component": "c", "cluster_path": "S1.M1.1", "cluster_name": "n"}],
-                    }
-                    for idx, t in enumerate(targets)
-                ],
-            )
-            for idx, t in enumerate(targets):
-                store.mark_fetched("run_mix", "after", t["case_key"], trace_id=f"a_{idx}")
-                store.mark_evaluated("run_mix", "after", t["case_key"], trace_id=f"a_{idx}", session_id="", attribution_file="", problems=[])
-
-            saved_targets = store.get_targets("run_mix")
-            bmap = {c["case_key"]: c for c in store.get_side_cases("run_mix", side="before")}
-            amap = {c["case_key"]: c for c in store.get_side_cases("run_mix", side="after")}
-            self.assertEqual(bmap["eq_00001"]["linked_output_id"], 200)
-            cmp_all = build_compare_payload(run=run, targets=saved_targets, before_cases=bmap, after_cases=amap)
-            self.assertEqual(cmp_all["source_breakdown"]["bench"]["total_targets"], 3)
-            self.assertEqual(cmp_all["source_breakdown"]["算法提供"]["total_targets"], 3)
-            self.assertEqual(cmp_all["source_breakdown"]["bench+算法提供"]["total_targets"], 1)
-
-            cmp_extra = build_compare_payload(
-                run=run, targets=saved_targets, before_cases=bmap, after_cases=amap, source_origin="算法提供"
-            )
-            self.assertEqual(cmp_extra["paired_summary"]["paired_ready_count"], 3)
-            self.assertEqual(cmp_extra["source_breakdown"]["bench"]["total_targets"], 3)
-
-            res_extra = store.query_results("run_mix", side="before", source_origin="算法提供")
-            self.assertEqual(res_extra["total"], 3)
-
-    def test_human_read_retries_and_salvages_partial_failures(self) -> None:
-        from unittest.mock import patch
-        from internal_eval.config import load_config
-        from internal_eval.engines import VendoredEngineBackend, ensure_vendor_on_path
-
-        ensure_vendor_on_path()
-        import eval_harness
-
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            inp = root / "in.jsonl"
-            attr = root / "pg_attribution.jsonl"
-            out = root / "out.jsonl"
-            work = root / "work"
-            inp.write_text('{"trace_id":"t1"}\n', encoding="utf-8")
-            attr.write_text('{"trace_id":"t1"}\n{"trace_id":"t2"}\n', encoding="utf-8")
-
-            calls: list[dict] = []
-
-            def fake_hr(cfg_dict, *, retry_failed=None, quiet=False):
-                calls.append({"retry_failed": retry_failed, "quiet": quiet})
-                out_file = Path(cfg_dict["human_read"]["output_root"]) / "pg_attribution.jsonl"
-                out_file.parent.mkdir(parents=True, exist_ok=True)
-                out_file.write_text('{"trace_id":"t1","_human_read":{"model":"m"}}\n', encoding="utf-8")
-                raise eval_harness.EvalRunError(
-                    "Human-read translation finished with failures (failed=1)",
-                    returncode=2,
-                    summary={"ok": 1, "failed": 1},
-                )
-
-            cfg = load_config(env={"INTERNAL_EVAL_GATEWAY_API_KEY": "test-key"})
-            adapter = VendoredEngineBackend(cfg)
-            with patch.object(eval_harness, "human_read_eval", side_effect=fake_hr):
-                res = adapter.human_read(
-                    input_path=inp,
-                    attribution_path=attr,
-                    output_path=out,
-                    work_dir=work,
-                )
-
-            self.assertEqual(len(calls), 2)
-            self.assertIsNone(calls[0]["retry_failed"])
-            self.assertTrue(calls[1]["retry_failed"])
-            self.assertTrue(res["copied"])
-            self.assertTrue(res["partial_failures"])
-            self.assertTrue(res["retried_failed"])
-            self.assertEqual(res["failed"], 1)
-            self.assertTrue(out.is_file())
-            self.assertIn("_human_read", out.read_text(encoding="utf-8"))
+        self.assertEqual(len(explicit["pairwise_comparisons"]), 1)
+        self.assertEqual(explicit["pairwise_comparisons"][0]["paired_summary"]["regressed"], 2)
 
 
 if __name__ == "__main__":

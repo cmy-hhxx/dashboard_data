@@ -216,7 +216,7 @@ def judge_record_to_eval_trace(
     judge_record: dict[str, Any],
     *,
     run_id: str,
-    side: str,
+    candidate_key: str,
     version: str,
     agent_label: str,
     step_key: str,
@@ -239,7 +239,9 @@ def judge_record_to_eval_trace(
 
     case_key = extract_case_key(judge_record) or fallback_case_key
     tm_case_id = str(judge_record.get("case_id") or "").strip()
-    canonical_case_id = f"{run_id}_{side}_{case_key}" if case_key else (tm_case_id or f"{run_id}_{side}_unknown")
+    canonical_case_id = (
+        f"{run_id}_{candidate_key}_{case_key}" if case_key else (tm_case_id or f"{run_id}_{candidate_key}_unknown")
+    )
 
     trace_id = str(
         judge_record.get("trace_id")
@@ -806,40 +808,22 @@ class TaskManagerClient:
         return records
 
 
-def build_task_spec_from_template(
+def build_task_spec_for_candidates(
     *,
     run: dict[str, Any],
-    sides: list[str],
+    live_candidates: list[dict[str, Any]],
+    route_cfg: dict[str, Any],
     client: TaskManagerClient,
-    default_template_task_id: str = "",
 ) -> tuple[dict[str, Any], dict[str, str], dict[str, Any]]:
-    """Build TaskManager `pipeline`, `{side: step_key}`, and inherited task-level defaults.
+    """Build TaskManager `pipeline`, `{candidate_key: step_key}`, and task defaults from server route table.
 
-    Copies `pipeline`, positional `steps[idx]`, `concurrency_limit`, and `concurrency_schedule`
-    from `template_task_id` (default `2740e85cb7b34909`), preserving template step keys
-    unless explicitly overridden per side.
+    All TaskManager details (`template_task_id`, `is_pre`, `concurrency_limit`, `step` fields)
+    come strictly from server-side routing config, never from external caller payloads.
+    Each live candidate gets its own step with `step.key = candidate_key` and `step.agent_id = candidate.agent_id`.
     """
-    tm_meta = run.get("meta", {}).get("task_manager") if isinstance(run.get("meta"), dict) else {}
-    if not isinstance(tm_meta, dict):
-        tm_meta = {}
-
-    run_template_id = str(tm_meta.get("template_task_id") or default_template_task_id or "").strip()
-    template_doc_cache: dict[str, dict[str, Any]] = {}
-
-    def _fetch_template_doc(tid: str) -> dict[str, Any]:
-        if not tid:
-            return {}
-        if tid not in template_doc_cache:
-            task_doc = client.get_task(tid)
-            template_doc_cache[tid] = dict(task_doc) if isinstance(task_doc, dict) else {}
-        return template_doc_cache[tid]
-
-    def _fetch_template_pipeline(tid: str) -> dict[str, Any]:
-        doc = _fetch_template_doc(tid)
-        pipe = doc.get("pipeline")
-        return dict(pipe) if isinstance(pipe, dict) else {}
-
+    template_task_id = str(route_cfg.get("template_task_id") or "").strip()
     is_fast = "fast" in str(run.get("model") or "").lower()
+
     base_pipeline: dict[str, Any] = {
         "is_cn": False,
         "is_deep": False,
@@ -847,57 +831,47 @@ def build_task_spec_from_template(
         "raw_dir": "",
         "with_pic": False,
         "add_history": False,
-        "parallel": len(sides) > 1,
+        "parallel": len(live_candidates) > 1,
         "steps": [],
     }
     template_defaults: dict[str, Any] = {}
-    if run_template_id:
-        tpl_doc = _fetch_template_doc(run_template_id)
-        tpl_pipe = _fetch_template_pipeline(run_template_id)
-        for field in PIPELINE_OVERRIDE_FIELDS:
-            if field in tpl_pipe:
-                base_pipeline[field] = tpl_pipe[field]
-        tpl_cl = tpl_doc.get("concurrency_limit")
-        if isinstance(tpl_cl, int) and not isinstance(tpl_cl, bool) and tpl_cl > 0:
-            template_defaults["concurrency_limit"] = tpl_cl
-        tpl_cs = tpl_doc.get("concurrency_schedule")
-        if isinstance(tpl_cs, dict) and tpl_cs:
-            template_defaults["concurrency_schedule"] = dict(tpl_cs)
-        tpl_name = str(tpl_doc.get("task_name") or "").strip()
-        if tpl_name:
-            template_defaults["template_task_name"] = tpl_name
+    tpl_steps: list[dict[str, Any]] = []
 
-    pipe_overrides = tm_meta.get("pipeline") if isinstance(tm_meta.get("pipeline"), dict) else {}
+    if template_task_id:
+        tpl_doc = client.get_task(template_task_id)
+        if isinstance(tpl_doc, dict):
+            tpl_pipe = tpl_doc.get("pipeline") if isinstance(tpl_doc.get("pipeline"), dict) else {}
+            for field in PIPELINE_OVERRIDE_FIELDS:
+                if field in tpl_pipe:
+                    base_pipeline[field] = tpl_pipe[field]
+            if isinstance(tpl_pipe.get("steps"), list):
+                tpl_steps = [dict(s) for s in tpl_pipe["steps"] if isinstance(s, dict)]
+            tpl_cl = tpl_doc.get("concurrency_limit")
+            if isinstance(tpl_cl, int) and not isinstance(tpl_cl, bool) and tpl_cl > 0:
+                template_defaults["concurrency_limit"] = tpl_cl
+            tpl_cs = tpl_doc.get("concurrency_schedule")
+            if isinstance(tpl_cs, dict) and tpl_cs:
+                template_defaults["concurrency_schedule"] = dict(tpl_cs)
+            tpl_name = str(tpl_doc.get("task_name") or "").strip()
+            if tpl_name:
+                template_defaults["template_task_name"] = tpl_name
+
+    # Apply route-level pipeline overrides (server config only)
+    route_pipe = route_cfg.get("pipeline") if isinstance(route_cfg.get("pipeline"), dict) else {}
     for field in PIPELINE_OVERRIDE_FIELDS:
-        if field in pipe_overrides:
-            base_pipeline[field] = pipe_overrides[field]
+        if field in route_pipe:
+            base_pipeline[field] = route_pipe[field]
 
-    used_keys: set[str] = set()
-    side_to_step_key: dict[str, str] = {}
+    route_step_defaults = route_cfg.get("step") if isinstance(route_cfg.get("step"), dict) else {}
+    base_tpl_step = tpl_steps[0] if tpl_steps else {}
+
+    cand_to_step_key: dict[str, str] = {}
     steps: list[dict[str, Any]] = []
-
-    for idx_side, side in enumerate(sides):
-        agent_cfg = run["before_agent"] if side == "before" else run["after_agent"]
-        agent_label = run["before_agent_label"] if side == "before" else run["after_agent_label"]
-        agent_dict = agent_cfg if isinstance(agent_cfg, dict) else {}
-        nested_step = agent_dict.get("step") if isinstance(agent_dict.get("step"), dict) else {}
-        if not nested_step and isinstance(agent_dict.get("task_manager_step"), dict):
-            nested_step = agent_dict["task_manager_step"]
-
-        step_template_id = str(
-            agent_dict.get("template_task_id")
-            or nested_step.get("template_task_id")
-            or run_template_id
-            or ""
-        ).strip()
-        step_template_key = str(
-            agent_dict.get("template_step_key")
-            or nested_step.get("template_step_key")
-            or ""
-        ).strip()
-
+    for idx, cand in enumerate(live_candidates):
+        ckey = str(cand["candidate_key"])
+        step_key = _sanitize_step_key(ckey, f"candidate_{idx + 1}")
         step: dict[str, Any] = {
-            "key": "",
+            "key": step_key,
             "fetcher": "new",
             "is_pre": False,
             "is_deep": not is_fast,
@@ -910,70 +884,21 @@ def build_task_spec_from_template(
             "event_name": None,
             "ab_test_content": None,
         }
-
-        tpl_step_key = ""
-        if step_template_id:
-            tpl_pipe = _fetch_template_pipeline(step_template_id)
-            tpl_steps = tpl_pipe.get("steps") if isinstance(tpl_pipe.get("steps"), list) else []
-            chosen_tpl_step: dict[str, Any] | None = None
-            if step_template_key:
-                for ts in tpl_steps:
-                    if isinstance(ts, dict) and str(ts.get("key") or "") == step_template_key:
-                        chosen_tpl_step = ts
-                        break
-            if chosen_tpl_step is None and idx_side < len(tpl_steps) and isinstance(tpl_steps[idx_side], dict):
-                chosen_tpl_step = tpl_steps[idx_side]
-            if chosen_tpl_step is None and tpl_steps and isinstance(tpl_steps[0], dict):
-                chosen_tpl_step = tpl_steps[0]
-            if chosen_tpl_step:
-                step.update(dict(chosen_tpl_step))
-                tpl_step_key = str(chosen_tpl_step.get("key") or "").strip()
-
-        # Apply explicit overrides (nested `step` first, then top-level `agent_dict`)
-        for src in (nested_step, agent_dict):
-            for field in STEP_OVERRIDE_FIELDS:
-                if field in src:
-                    step[field] = src[field]
-
-        explicit_key = str(
-            agent_dict.get("step_key")
-            or nested_step.get("key")
-            or agent_dict.get("key")
-            or ""
-        ).strip()
-        raw_key = explicit_key or tpl_step_key or f"{side}-{agent_label}"
-        candidate_key = _sanitize_step_key(raw_key, f"{side}-step")
-        if candidate_key in used_keys:
-            candidate_key = _sanitize_step_key(f"{side}-{candidate_key}", f"{side}-step")
-        idx = 2
-        final_key = candidate_key
-        while final_key in used_keys:
-            final_key = f"{candidate_key}-{idx}"
-            idx += 1
-        used_keys.add(final_key)
-        step["key"] = final_key
+        if base_tpl_step:
+            step.update(dict(base_tpl_step))
+        for field in STEP_OVERRIDE_FIELDS:
+            if field in route_step_defaults:
+                step[field] = route_step_defaults[field]
+            elif field in route_cfg:
+                step[field] = route_cfg[field]
+        # Candidate identity overrides
+        step["key"] = step_key
+        if cand.get("agent_id"):
+            step["agent_id"] = str(cand["agent_id"]).strip()
 
         steps.append(step)
-        side_to_step_key[side] = final_key
+        cand_to_step_key[ckey] = step_key
 
     base_pipeline["steps"] = steps
-    if len(steps) > 1 and "parallel" not in pipe_overrides:
-        base_pipeline["parallel"] = True
-    return base_pipeline, side_to_step_key, template_defaults
-
-
-def build_pipeline_and_step_map(
-    *,
-    run: dict[str, Any],
-    sides: list[str],
-    client: TaskManagerClient,
-    default_template_task_id: str = "",
-) -> tuple[dict[str, Any], dict[str, str]]:
-    """Backward-compatible wrapper returning `(pipeline, {side: step_key})`."""
-    pipeline, side_to_step_key, _ = build_task_spec_from_template(
-        run=run,
-        sides=sides,
-        client=client,
-        default_template_task_id=default_template_task_id,
-    )
-    return pipeline, side_to_step_key
+    base_pipeline["parallel"] = len(steps) > 1
+    return base_pipeline, cand_to_step_key, template_defaults

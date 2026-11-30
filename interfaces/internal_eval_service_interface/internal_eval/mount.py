@@ -4,18 +4,13 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Any
 
 from .api import InternalEvalApp, create_app
 from .config import load_config
 
 
 def build_mounted_app(*, log=print) -> InternalEvalApp | None:
-    """Create and start the mounted InternalEvalApp when enabled on port 5003.
-
-    Enabled automatically when `ANALYSIS_DATASET` is `aime_eval` (default) unless
-    explicitly disabled via `INTERNAL_EVAL_ENABLED=0`.
-    """
+    """Create and start the PG-native InternalEvalApp when enabled on port 5003."""
     explicit = os.environ.get("INTERNAL_EVAL_ENABLED", "").strip().lower()
     if explicit in ("0", "false", "no", "off"):
         return None
@@ -28,7 +23,7 @@ def build_mounted_app(*, log=print) -> InternalEvalApp | None:
     app = create_app(cfg, start_worker=True)
     log(
         f"[internal-eval] mounted on {cfg.api_prefix} "
-        f"(ab_test={cfg.ab_test_root}, collector={cfg.collector_mode}, "
-        f"gateway_configured={bool(cfg.gateway_api_key)})"
+        f"(backend=pg_data_core, data_root={cfg.data_root}, collector={cfg.collector_mode}, "
+        f"queue={cfg.max_concurrent_runs}+{cfg.max_queued_runs}, auth=DATA_CORE_API_TOKENS)"
     )
     return app

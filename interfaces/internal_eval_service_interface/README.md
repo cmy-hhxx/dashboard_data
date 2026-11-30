@@ -1,63 +1,48 @@
-# internal_eval_service_interface
+# internal_eval_service_interface (v2.0)
 
-面向外部业务方的**内部评测与聚类自动化服务接口**，挂载于弗吉尼亚 `5003` 端口（`/api/v1/internal-eval/*`），串联：
+面向业务方的**内部评测与流式聚类自动化服务**，挂载于弗吉尼亚 `5003` 端口（`/api/v1/internal-eval/*`），零 SQLite 双写，全量直连 `pg_data_core`（PG 16 + 多帧 Zstd）与 `1..N` 候选模型：
 
-1. **Bench 抽题**：从 `/mnt/aime_eval_ssd/3_dynamic_bench/<model>/tier_<N>.jsonl`（`500 / 1000 / 5000 / 10000`）取题，产出 `version_{YYYYMMDD}_aime_{expert|fast}/bench/bench.jsonl`（严格日期+模型命名，同日同模型已存在返回 `409`）与 `.work/dispatch/` 下发文件；
-2. **可插拔数据拉取适配**：`TraceCollectorAdapter` 支持 `task_manager`（复制模板 `2740e85cb7b34909`，命名 `AIME_RSI_ABTEST_{YYYYMMDD-HHMMSS}`、不设 `limit`，在 `<round_dir>/<task_id>/` 创建落盘目录并消费顶层加工后 `{step}.jsonl`、忽略 `raw/` 与 `judge_data`，默认每 15 分钟巡检补缺重试）、`file_drop`、`http` 与 `mock`；
-3. **清洗 + 流式评测 + 人话 + 聚类**：内置 `eval_harness_pkg`（`prepare_eval` → `engine.mjs evaluate` → 后置 `human_read_eval` 生成 `attribution_human_read.jsonl`）与 `cluster_pkg` v4.6.0；无问题 trace（`GOLD`）评完即 `ready`，有问题 trace 首条立即聚类并按微批窗口增量供数。
+1. **Step 1 接收与排队**：极简 `POST /runs`（核心入参 `bench_key` + `candidates[]` 或单候选 `agent_id`、`base_url`、`description`、`count`），屏蔽全部 TaskManager 调度参数；支持服务端有界排队（`1` 并发 + 默认 `20` 排队，同日可多次发起无 `409`）。
+2. **Step 2 自动抽题与固定题单**：直读 PG `bench_sets`/`bench_items`（首选传 `bench_key` 自动继承 `model`，支持 `count` 截取；也支持按 `model + count` 自动选 `tier` 及 `extra_traces` 合并），写入 `ab_targets` 并预建 `ab_candidate_cases`；支持显式 `source_mode="slice"` 零拷贝克隆 PG 历史基线。
+3. **Step 3–4 服务端路由推理**：按服务端 `model -> default` 路由表创建单个并行 TaskManager 任务（`step.key = candidate_key`），消费 `<drop_root>/<run_id>/<task_id>/<candidate_key>.jsonl` 并每 15 分钟自动巡检恢复（`retry-recall`/`fill_missing`/`reset_failed`）。
+4. **Step 5–6 流式评测、翻译、聚类与直写 PG**：单条样本完成 `prepare -> eval -> human_read`（失败软降级不阻塞 `ready`）`-> cluster`（`GOLD` 立即就绪）即 **Blob-First** 写 Zstd 并更新 PG `ab_candidate_cases`（递增 `change_seq`），5001/5002 实时直读。
 
 ## 目录结构
 
 ```text
 internal_eval_service_interface/
-├── README.md
-├── deploy.sh                 # 部署到弗吉尼亚 /opt/internal_eval_service 并重载 5003
-├── run.py                    # 独立启动/状态查看 CLI
-├── scripts/sync_vendor.sh    # 同步外部 eval_harness_pkg & cluster_pkg 到 vendor/
-├── vendor/
-│   ├── VENDOR_MANIFEST.json
-│   ├── eval_harness_pkg/     # 评测引擎（零第三方 Python 依赖 + 内置 Node 引擎）
-│   └── cluster_pkg/          # 聚类引擎（纯 Python 标准库）
-├── docs/                     # 在线文档（GET /api/v1/internal-eval/docs 下发）
+├── README.md · deploy.sh · run.py
+├── docs/
 │   ├── 接入说明.md
 │   ├── 拉数同事接口契约.md
 │   └── 状态机与可视化字段.md
-├── internal_eval/            # 核心服务实现
-└── tests/                    # 单元测试 + 流式端到端测试 + 5003 挂载回归测试
+├── internal_eval/   # config, errors, store(PG+Memory), bench_sampler, task_manager, collectors, engines, compare, pipeline, api, mount
+├── vendor/          # eval_harness_pkg & cluster_pkg
+└── tests/           # 单元 + TaskManager + 流式 E2E + 统一鉴权回归
 ```
 
-## 服务端配置（不入库）
-
-在服务器端 `/opt/internal_eval_service/internal_eval.env`（权限 `600`，已在 `.gitignore` 中忽略）维护：
+## 服务端配置（`/opt/internal_eval_service/internal_eval.env`，权限 `600`）
 
 ```bash
-export EVAL_DATASETS=/mnt/aime_eval_ssd
+export AIME_DATA_ROOT=/mnt/aime_eval_ssd/1_aime
+export INTERNAL_EVAL_WORK_ROOT=/opt/internal_eval_service/work
 export INTERNAL_EVAL_GATEWAY_BASE_URL=http://10.217.220.51/ai-gateway/v1
 export INTERNAL_EVAL_GATEWAY_API_KEY=<服务端密钥>
 export INTERNAL_EVAL_MODEL=deepseek-v4.1-flash
-export INTERNAL_EVAL_THINKING=low
 export INTERNAL_EVAL_CLUSTER_MODEL=deepseek-v4.1-flash
-export INTERNAL_EVAL_CLUSTER_REASONING=none
-export INTERNAL_EVAL_COLLECTOR_MODE=task_manager
 export INTERNAL_EVAL_TASK_MANAGER_BASE_URL=http://10.217.216.85:8888/api/v1/task
 export INTERNAL_EVAL_TASK_MANAGER_USER_ID=<白名单用户>
 export INTERNAL_EVAL_TASK_MANAGER_TEMPLATE_TASK_ID=2740e85cb7b34909
-export INTERNAL_EVAL_TASK_MANAGER_RECOVERY_INTERVAL_SEC=900
-export INTERNAL_EVAL_TASK_MANAGER_JUDGE_SOURCE=drop_dir
-export INTERNAL_EVAL_TASK_MANAGER_DROP_WAIT_TIMEOUT_SEC=3600
-export INTERNAL_EVAL_HUMAN_READ_ENABLED=true
-export INTERNAL_EVAL_DISPATCH_SPLIT=by_side
-export INTERNAL_EVAL_PAGE_BASE_URL=http://10.217.219.2:2476
-export INTERNAL_EVAL_API_TOKENS='caller1:<token1>,caller2:<token2>'
-export INTERNAL_EVAL_AUTH_MODE=all
+export INTERNAL_EVAL_TM_ROUTES_JSON='{"default":{"template_task_id":"2740e85cb7b34909","concurrency_limit":10}}'
 export INTERNAL_EVAL_MAX_CONCURRENT_RUNS=1
-export INTERNAL_EVAL_MAX_QUEUED_RUNS=0
-export INTERNAL_EVAL_MAX_INFLIGHT_PER_CALLER=4
-export INTERNAL_EVAL_RATE_LIMIT_PER_MINUTE=60
+export INTERNAL_EVAL_MAX_QUEUED_RUNS=20
+export INTERNAL_EVAL_PAGE_BASE_URL=http://10.217.219.2:2476
+export DATA_CORE_API_TOKENS='ro:<ro_tok>,rw:<rw_tok>,admin:<admin_tok>'
+export DATA_CORE_ALLOW_LOCALHOST=true
 ```
 
 ## 本地测试
 
 ```bash
-python3 -m unittest discover -s tests -v
+cd interfaces/internal_eval_service_interface && python3 -m unittest discover -s tests -v
 ```

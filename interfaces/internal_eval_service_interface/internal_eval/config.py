@@ -1,16 +1,20 @@
-"""Runtime configuration for the internal evaluation & clustering service.
+"""Runtime configuration for internal_eval_service_interface.
 
-Gateway URL, model IDs, and API keys are converged server-side via environment
-variables or an untracked env file (never committed to Git and never chosen by
-external callers).
+Zero legacy baggage:
+- Single data core: PG 16 + Multi-Frame Zstd (`pg_data_core`), no local SQLite.
+- Unified auth: `DATA_CORE_API_TOKENS` (`ro:` / `rw:` / `admin:`, localhost exempt).
+- Dynamic model names aligned with PG `ab_rounds` (`^[A-Za-z0-9_.-]+$`).
+- Server-side TaskManager routing table (`model -> default`), hidden from callers.
 """
 
 from __future__ import annotations
 
+import json
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Mapping
+from typing import Any, Mapping
 
 PACKAGE_ROOT = Path(__file__).resolve().parent.parent
 VENDOR_DIR = PACKAGE_ROOT / "vendor"
@@ -18,11 +22,20 @@ EVAL_HARNESS_VENDOR_DIR = VENDOR_DIR / "eval_harness_pkg"
 CLUSTER_PKG_VENDOR_DIR = VENDOR_DIR / "cluster_pkg"
 DOCS_DIR = PACKAGE_ROOT / "docs"
 
-ALLOWED_TIERS = (500, 1000, 5000, 10000)
-ALLOWED_MODELS = ("aime_expert", "aime_fast")
-ALLOWED_SIDES = ("before", "after")
+MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+SAFE_KEY_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
+DEFAULT_MODEL = "aime_expert"
+ALLOWED_SOURCE_MODES = ("live", "slice")
 SEVERITY_ORDER = ("P0", "P1", "P2", "P3", "P4", "GOLD")
 SEVERITY_RANK = {"P0": 0, "P1": 1, "P2": 2, "P3": 3, "P4": 4, "GOLD": 5}
+ROLE_LEVELS = {"ro": 1, "rw": 2, "admin": 3}
+
+
+def validate_model_name(model: str) -> str:
+    clean = (model or "").strip()
+    if not clean or not MODEL_NAME_RE.match(clean):
+        raise ValueError(f"model={model!r} 不合法（需匹配 ^[A-Za-z0-9_.-]+$）")
+    return clean
 
 
 def _normalize_gateway_url(raw: str) -> str:
@@ -57,7 +70,7 @@ def _load_env_file(path: Path) -> dict[str, str]:
         if not line or line.startswith("#"):
             continue
         if line.startswith("export "):
-            line = line[len("export "):].strip()
+            line = line[len("export ") :].strip()
         if "=" not in line:
             continue
         key, _, val = line.partition("=")
@@ -96,50 +109,77 @@ def _as_float(value: str | None, default: float, minimum: float = 0.0) -> float:
     return max(minimum, parsed)
 
 
-def _parse_api_tokens(single_token: str = "", multi_tokens: str = "") -> tuple[tuple[str, str], ...]:
-    """Parse named/unnamed access tokens from `INTERNAL_EVAL_API_TOKENS` & `INTERNAL_EVAL_API_TOKEN`.
+def parse_data_core_tokens(raw: str) -> tuple[tuple[str, str], ...]:
+    """Parse `DATA_CORE_API_TOKENS` into `(role, token)` tuples.
 
-    Format for `INTERNAL_EVAL_API_TOKENS`: comma/semicolon/newline-separated items,
-    each either `caller_name:token` or `token`.
+    Supports `ro:<tok>`, `rw:<tok>`, `admin:<tok>`, or bare `<tok>` (defaults to `rw`).
     """
     entries: list[tuple[str, str]] = []
-    seen_tokens: set[str] = set()
-    unnamed_idx = 0
-
-    for chunk in (multi_tokens or "").replace("\n", ",").replace(";", ",").split(","):
-        raw = chunk.strip()
-        if not raw:
+    seen: set[str] = set()
+    for chunk in (raw or "").replace("\n", ",").replace(";", ",").split(","):
+        p = chunk.strip()
+        if not p:
             continue
-        if ":" in raw:
-            name_part, _, tok_part = raw.partition(":")
-            name = name_part.strip()
-            token = tok_part.strip()
-            if not name:
-                unnamed_idx += 1
-                name = f"token_{unnamed_idx}"
+        if ":" in p:
+            prefix, tok = p.split(":", 1)
+            prefix = prefix.strip().lower()
+            tok = tok.strip()
+            if not tok:
+                continue
+            role = prefix if prefix in ROLE_LEVELS else "rw"
         else:
-            unnamed_idx += 1
-            name = f"token_{unnamed_idx}"
-            token = raw
-        if not token or token in seen_tokens:
-            continue
-        seen_tokens.add(token)
-        entries.append((name, token))
-
-    single = (single_token or "").strip()
-    if single and single not in seen_tokens:
-        seen_tokens.add(single)
-        entries.append(("default", single))
-
+            role = "rw"
+            tok = p
+        if tok not in seen:
+            seen.add(tok)
+            entries.append((role, tok))
     return tuple(entries)
+
+
+def _load_tm_routes(
+    raw_json: str,
+    routes_file: Path | None,
+    *,
+    default_template_task_id: str,
+    default_concurrency: int,
+    default_is_pre: bool | None,
+) -> dict[str, dict[str, Any]]:
+    routes: dict[str, dict[str, Any]] = {}
+    if routes_file and routes_file.is_file():
+        try:
+            loaded = json.loads(routes_file.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                for k, v in loaded.items():
+                    if isinstance(v, dict):
+                        routes[str(k).strip()] = dict(v)
+        except ValueError:
+            pass
+    if raw_json.strip():
+        try:
+            loaded = json.loads(raw_json)
+            if isinstance(loaded, dict):
+                for k, v in loaded.items():
+                    if isinstance(v, dict):
+                        routes[str(k).strip()] = dict(v)
+        except ValueError:
+            pass
+
+    default_route = dict(routes.get("default") or {})
+    if default_template_task_id and "template_task_id" not in default_route:
+        default_route["template_task_id"] = default_template_task_id
+    if "concurrency_limit" not in default_route:
+        default_route["concurrency_limit"] = default_concurrency
+    if default_is_pre is not None and "is_pre" not in default_route:
+        default_route["is_pre"] = default_is_pre
+    routes["default"] = default_route
+    return routes
 
 
 @dataclass(frozen=True)
 class ServiceConfig:
-    datasets_root: Path
-    ab_test_root: Path
-    bench_root: Path
-    state_db_path: Path
+    data_root: Path
+    work_root: Path
+    task_manager_drop_root: Path
     base_taxonomy_dir: Path
     docs_dir: Path = DOCS_DIR
 
@@ -169,21 +209,14 @@ class ServiceConfig:
     cluster_final_auto_leaf: bool = True
     cluster_l4_enabled: bool = True
 
-    # Human-read translation defaults
+    # Human-read translation defaults (streaming per-sample/micro-batch)
     human_read_enabled: bool = True
     human_read_model: str = ""
     human_read_api: str = "openai-completions"
     human_read_workers: int = 8
 
-    # Colleague trace collector settings
-    collector_mode: str = "file_drop"  # file_drop | http | task_manager | mock
-    collector_base_url: str = ""
-    collector_token: str = ""
-    collector_dispatch_split: str = "by_side"  # by_side | by_turn | both
-    collector_silence_timeout_sec: float = 1800.0
-    collector_poll_interval_sec: float = 2.0
-
-    # TaskManager inference API settings (`collector_mode = "task_manager"`)
+    # Inference collector (`task_manager` in production, `mock` in tests)
+    collector_mode: str = "task_manager"
     task_manager_base_url: str = ""
     task_manager_user_id: str = ""
     task_manager_template_task_id: str = "2740e85cb7b34909"
@@ -196,79 +229,65 @@ class ServiceConfig:
     task_manager_max_history_turns: int = 0
     task_manager_judge_source: str = "drop_dir"  # drop_dir | auto | api
     task_manager_drop_wait_timeout_sec: float = 3600.0
-    task_manager_drop_root: Path | None = None
+    task_manager_routes: dict[str, dict[str, Any]] = field(default_factory=dict)
 
-    # Orchestrator & HTTP API settings
+    # Queue & orchestrator settings
     max_concurrent_runs: int = 1
-    max_queued_runs: int = 0
+    max_queued_runs: int = 20
     auto_resume_on_startup: bool = True
+    cleanup_work_on_finish: bool = False
+    eval_poll_interval_sec: float = 1.5
+    webhook_timeout_sec: float = 10.0
+    webhook_retries: int = 3
+
+    # Unified HTTP & DATA_CORE_API_TOKENS auth settings
     api_prefix: str = "/api/v1/internal-eval"
-    schema_version: str = "1.0"
-    api_write_token: str = ""
-    api_tokens: tuple[tuple[str, str], ...] = ()
-    auth_mode: str = "all"  # all | write_only
+    schema_version: str = "2.0"
+    auth_tokens: tuple[tuple[str, str], ...] = ()
+    allow_localhost: bool = True
     page_base_url: str = ""
     host: str = "0.0.0.0"
     port: int = 5003
     max_inflight: int = 32
-    max_inflight_per_caller: int = 4
-    rate_limit_per_minute: int = 60
+    max_inflight_per_caller: int = 8
+    rate_limit_per_minute: int = 120
     rate_limit_window_sec: float = 60.0
     gzip_min_bytes: int = 1024
-    allow_custom_tier: bool = False
-    webhook_timeout_sec: float = 10.0
-    webhook_retries: int = 3
-    eval_poll_interval_sec: float = 1.5
-    allowed_tiers: tuple[int, ...] = field(default_factory=lambda: ALLOWED_TIERS)
-    allowed_models: tuple[str, ...] = field(default_factory=lambda: ALLOWED_MODELS)
 
-    def resolved_api_tokens(self) -> tuple[tuple[str, str], ...]:
-        """Return deduplicated `(caller_name, token)` pairs without mutating config."""
-        entries: list[tuple[str, str]] = []
-        seen: set[str] = set()
-        for name, tok in self.api_tokens:
-            clean_tok = (tok or "").strip()
-            clean_name = (name or "caller").strip() or "caller"
-            if clean_tok and clean_tok not in seen:
-                seen.add(clean_tok)
-                entries.append((clean_name, clean_tok))
-        single = (self.api_write_token or "").strip()
-        if single and single not in seen:
-            entries.append(("default", single))
-        return tuple(entries)
+    def resolve_tm_route(self, model: str) -> dict[str, Any]:
+        """Resolve server-side TaskManager routing table entry for `model` with `default` fallback."""
+        base = dict(self.task_manager_routes.get("default") or {})
+        specific = self.task_manager_routes.get(model)
+        if isinstance(specific, dict):
+            base.update(specific)
+        base.setdefault("template_task_id", self.task_manager_template_task_id)
+        base.setdefault("concurrency_limit", self.task_manager_concurrency)
+        return base
 
-    def public_summary(self) -> dict[str, object]:
+    def public_summary(self) -> dict[str, Any]:
         """Safe runtime summary with zero secret leakage."""
-        tokens = self.resolved_api_tokens()
         return {
             "api_prefix": self.api_prefix,
             "schema_version": self.schema_version,
-            "ab_test_root": str(self.ab_test_root),
-            "bench_root": str(self.bench_root),
-            "state_db_path": str(self.state_db_path),
+            "storage_backend": "pg_data_core",
+            "data_root": str(self.data_root),
+            "work_root": str(self.work_root),
+            "task_manager_drop_root": str(self.task_manager_drop_root),
             "collector_mode": self.collector_mode,
-            "collector_dispatch_split": self.collector_dispatch_split,
             "human_read_enabled": self.human_read_enabled,
             "task_manager_base_url": self.task_manager_base_url or None,
             "task_manager_auth_configured": bool(self.task_manager_user_id),
-            "task_manager_template_task_id": self.task_manager_template_task_id or None,
-            "task_manager_recovery_interval_sec": self.task_manager_recovery_interval_sec,
-            "task_manager_max_recovery_rounds": self.task_manager_max_recovery_rounds,
+            "task_manager_routes": sorted(self.task_manager_routes.keys()),
             "task_manager_judge_source": self.task_manager_judge_source,
-            "task_manager_drop_wait_timeout_sec": self.task_manager_drop_wait_timeout_sec,
-            "task_manager_drop_root": str(self.task_manager_drop_root) if self.task_manager_drop_root else None,
+            "task_manager_recovery_interval_sec": self.task_manager_recovery_interval_sec,
             "max_concurrent_runs": self.max_concurrent_runs,
             "max_queued_runs": self.max_queued_runs,
-            "auth_enabled": bool(tokens),
-            "auth_mode": self.auth_mode,
-            "auth_token_count": len(tokens),
-            "write_auth_enabled": bool(tokens),
-            "max_inflight": self.max_inflight,
-            "max_inflight_per_caller": self.max_inflight_per_caller,
-            "rate_limit_per_minute": self.rate_limit_per_minute,
+            "auth_scheme": "DATA_CORE_API_TOKENS",
+            "auth_enabled": bool(self.auth_tokens),
+            "auth_token_count": len(self.auth_tokens),
+            "allow_localhost": self.allow_localhost,
             "gateway_configured": bool(self.gateway_api_key),
-            "allowed_tiers": list(self.allowed_tiers),
-            "allowed_models": list(self.allowed_models),
+            "dynamic_models": True,
         }
 
 
@@ -287,6 +306,7 @@ def load_config(
             candidate_env_files.append(Path(env_file_from_os).expanduser())
         for default_file in (
             PACKAGE_ROOT / "internal_eval.env",
+            Path("/opt/eval_analysis/deploy.env"),
             Path("/opt/eval_analysis/internal_eval.env"),
             Path("/opt/internal_eval_service/internal_eval.env"),
         ):
@@ -303,40 +323,30 @@ def load_config(
         val = merged.get(key)
         return default if val is None or val == "" else val
 
-    datasets_raw = get("EVAL_DATASETS")
-    if datasets_raw:
-        datasets_root = Path(datasets_raw).expanduser()
-    elif Path("/mnt/aime_eval_ssd").is_dir():
-        datasets_root = Path("/mnt/aime_eval_ssd")
+    aime_root_raw = get("AIME_DATA_ROOT")
+    if aime_root_raw:
+        data_root = Path(aime_root_raw).expanduser()
     else:
-        datasets_root = PACKAGE_ROOT.parent.parent / "datasets"
+        datasets_raw = get("EVAL_DATASETS")
+        if datasets_raw:
+            data_root = Path(datasets_raw).expanduser() / "1_aime"
+        elif Path("/mnt/aime_eval_ssd/1_aime").is_dir():
+            data_root = Path("/mnt/aime_eval_ssd/1_aime")
+        else:
+            data_root = PACKAGE_ROOT.parent.parent / "datasets" / "1_aime"
 
-    pg_mode = get("INTERNAL_EVAL_BACKEND").lower() in ("pg", "postgres", "postgresql")
-    default_ab_root = (
-        "/opt/internal_eval_service/work_ab"
-        if pg_mode
-        else str(datasets_root / "1_aime" / "ab_test")
-    )
-    ab_test_root = Path(
-        get("INTERNAL_EVAL_AB_TEST_ROOT", default_ab_root)
+    work_root = Path(
+        get("INTERNAL_EVAL_WORK_ROOT", "/opt/internal_eval_service/work")
     ).expanduser()
-    bench_root = Path(
-        get("INTERNAL_EVAL_BENCH_ROOT", str(datasets_root / "3_dynamic_bench"))
-    ).expanduser()
-    default_state_db = (
-        "/opt/internal_eval_service/state/internal_eval.sqlite3"
-        if pg_mode
-        else str(ab_test_root / ".service_state" / "internal_eval.sqlite3")
-    )
-    state_db_path = Path(
-        get("INTERNAL_EVAL_STATE_DB", default_state_db)
+    drop_root = Path(
+        get("INTERNAL_EVAL_TASK_MANAGER_DROP_ROOT", str(data_root / "ab_test"))
     ).expanduser()
 
     tax_raw = get("INTERNAL_EVAL_TAXONOMY_DIR")
     if tax_raw:
         base_taxonomy_dir = Path(tax_raw).expanduser()
     else:
-        prod_tax = datasets_root / "code" / "2_cluster_algorithm" / "taxonomy"
+        prod_tax = data_root.parent / "code" / "2_cluster_algorithm" / "taxonomy"
         base_taxonomy_dir = (
             prod_tax if prod_tax.is_dir() else CLUSTER_PKG_VENDOR_DIR / "builtin_taxonomy"
         )
@@ -352,18 +362,33 @@ def load_config(
 
     judge_source_raw = get("INTERNAL_EVAL_TASK_MANAGER_JUDGE_SOURCE", "drop_dir").strip().lower()
     judge_source = judge_source_raw if judge_source_raw in ("auto", "api", "drop_dir") else "drop_dir"
+
     tpl_task_raw = merged.get("INTERNAL_EVAL_TASK_MANAGER_TEMPLATE_TASK_ID")
     template_task_id = "2740e85cb7b34909" if tpl_task_raw is None else str(tpl_task_raw).strip()
-    api_write_token = get("INTERNAL_EVAL_API_TOKEN")
-    api_tokens = _parse_api_tokens(api_write_token, get("INTERNAL_EVAL_API_TOKENS"))
-    auth_mode_raw = get("INTERNAL_EVAL_AUTH_MODE", "all").strip().lower()
-    auth_mode = auth_mode_raw if auth_mode_raw in ("all", "write_only") else "all"
+    tm_concurrency = _as_int(merged.get("INTERNAL_EVAL_TASK_MANAGER_CONCURRENCY"), 10, minimum=1)
+    default_is_pre_raw = merged.get("INTERNAL_EVAL_TASK_MANAGER_IS_PRE")
+    default_is_pre = _as_bool(default_is_pre_raw, False) if default_is_pre_raw not in (None, "") else None
+    routes_file_raw = get("INTERNAL_EVAL_TM_ROUTES_FILE")
+    routes_file = Path(routes_file_raw).expanduser() if routes_file_raw else (PACKAGE_ROOT / "tm_routes.json")
+    tm_routes = _load_tm_routes(
+        get("INTERNAL_EVAL_TM_ROUTES_JSON"),
+        routes_file,
+        default_template_task_id=template_task_id,
+        default_concurrency=tm_concurrency,
+        default_is_pre=default_is_pre,
+    )
+
+    collector_raw = get("INTERNAL_EVAL_COLLECTOR_MODE", "task_manager").strip().lower()
+    collector_mode = "mock" if collector_raw == "mock" else "task_manager"
+
+    # Unified auth strictly from DATA_CORE_API_TOKENS
+    auth_tokens = parse_data_core_tokens(get("DATA_CORE_API_TOKENS"))
+    allow_localhost = _as_bool(merged.get("DATA_CORE_ALLOW_LOCALHOST"), True)
 
     return ServiceConfig(
-        datasets_root=datasets_root,
-        ab_test_root=ab_test_root,
-        bench_root=bench_root,
-        state_db_path=state_db_path,
+        data_root=data_root,
+        work_root=work_root,
+        task_manager_drop_root=drop_root,
         base_taxonomy_dir=base_taxonomy_dir,
         docs_dir=DOCS_DIR,
         gateway_base_url=gateway_base_url,
@@ -390,19 +415,11 @@ def load_config(
         human_read_model=get("INTERNAL_EVAL_HUMAN_READ_MODEL"),
         human_read_api=get("INTERNAL_EVAL_HUMAN_READ_API", "openai-completions"),
         human_read_workers=_as_int(merged.get("INTERNAL_EVAL_HUMAN_READ_WORKERS"), 8, minimum=1),
-        collector_mode=get("INTERNAL_EVAL_COLLECTOR_MODE", "file_drop").lower(),
-        collector_base_url=get("INTERNAL_EVAL_COLLECTOR_BASE_URL").rstrip("/"),
-        collector_token=get("INTERNAL_EVAL_COLLECTOR_TOKEN"),
-        collector_dispatch_split=get("INTERNAL_EVAL_DISPATCH_SPLIT", "by_side").lower(),
-        collector_silence_timeout_sec=_as_float(merged.get("INTERNAL_EVAL_COLLECTOR_SILENCE_TIMEOUT_SEC"), 1800.0, minimum=1.0),
-        collector_poll_interval_sec=_as_float(merged.get("INTERNAL_EVAL_COLLECTOR_POLL_INTERVAL_SEC"), 2.0, minimum=0.05),
-        task_manager_base_url=_normalize_task_manager_url(
-            get("INTERNAL_EVAL_TASK_MANAGER_BASE_URL")
-            or (get("INTERNAL_EVAL_COLLECTOR_BASE_URL") if get("INTERNAL_EVAL_COLLECTOR_MODE", "").lower() in ("task_manager", "taskmanager") else "")
-        ),
+        collector_mode=collector_mode,
+        task_manager_base_url=_normalize_task_manager_url(get("INTERNAL_EVAL_TASK_MANAGER_BASE_URL")),
         task_manager_user_id=get("INTERNAL_EVAL_TASK_MANAGER_USER_ID"),
         task_manager_template_task_id=template_task_id,
-        task_manager_concurrency=_as_int(merged.get("INTERNAL_EVAL_TASK_MANAGER_CONCURRENCY"), 10, minimum=1),
+        task_manager_concurrency=tm_concurrency,
         task_manager_batch_size=_as_int(merged.get("INTERNAL_EVAL_TASK_MANAGER_BATCH_SIZE"), 100, minimum=1),
         task_manager_poll_interval_sec=_as_float(merged.get("INTERNAL_EVAL_TASK_MANAGER_POLL_INTERVAL_SEC"), 10.0, minimum=0.05),
         task_manager_recovery_interval_sec=_as_float(merged.get("INTERNAL_EVAL_TASK_MANAGER_RECOVERY_INTERVAL_SEC"), 900.0, minimum=0.5),
@@ -410,30 +427,24 @@ def load_config(
         task_manager_retry_recall_wait_sec=_as_int(merged.get("INTERNAL_EVAL_TASK_MANAGER_RETRY_RECALL_WAIT_SEC"), 60, minimum=1),
         task_manager_max_history_turns=_as_int(merged.get("INTERNAL_EVAL_TASK_MANAGER_MAX_HISTORY_TURNS"), 0, minimum=0),
         task_manager_judge_source=judge_source,
-        task_manager_drop_wait_timeout_sec=_as_float(
-            merged.get("INTERNAL_EVAL_TASK_MANAGER_DROP_WAIT_TIMEOUT_SEC"), 3600.0, minimum=1.0
-        ),
-        task_manager_drop_root=(
-            Path(get("INTERNAL_EVAL_TASK_MANAGER_DROP_ROOT")).expanduser()
-            if get("INTERNAL_EVAL_TASK_MANAGER_DROP_ROOT")
-            else None
-        ),
+        task_manager_drop_wait_timeout_sec=_as_float(merged.get("INTERNAL_EVAL_TASK_MANAGER_DROP_WAIT_TIMEOUT_SEC"), 3600.0, minimum=1.0),
+        task_manager_routes=tm_routes,
         max_concurrent_runs=_as_int(merged.get("INTERNAL_EVAL_MAX_CONCURRENT_RUNS"), 1, minimum=1),
-        max_queued_runs=_as_int(merged.get("INTERNAL_EVAL_MAX_QUEUED_RUNS"), 0, minimum=0),
+        max_queued_runs=_as_int(merged.get("INTERNAL_EVAL_MAX_QUEUED_RUNS"), 20, minimum=0),
         auto_resume_on_startup=_as_bool(merged.get("INTERNAL_EVAL_AUTO_RESUME"), True),
+        cleanup_work_on_finish=_as_bool(merged.get("INTERNAL_EVAL_CLEANUP_WORK"), False),
+        eval_poll_interval_sec=_as_float(merged.get("INTERNAL_EVAL_POLL_INTERVAL_SEC"), 1.5, minimum=0.05),
+        webhook_timeout_sec=_as_float(merged.get("INTERNAL_EVAL_WEBHOOK_TIMEOUT_SEC"), 10.0, minimum=1.0),
+        webhook_retries=_as_int(merged.get("INTERNAL_EVAL_WEBHOOK_RETRIES"), 3, minimum=0),
         api_prefix=get("INTERNAL_EVAL_API_PREFIX", "/api/v1/internal-eval").rstrip("/"),
-        api_write_token=api_write_token,
-        api_tokens=api_tokens,
-        auth_mode=auth_mode,
+        auth_tokens=auth_tokens,
+        allow_localhost=allow_localhost,
         page_base_url=get("INTERNAL_EVAL_PAGE_BASE_URL").rstrip("/"),
         host=get("HOST", "0.0.0.0"),
         port=_as_int(merged.get("PORT"), 5003, minimum=1),
         max_inflight=_as_int(merged.get("INTERNAL_EVAL_MAX_INFLIGHT"), 32, minimum=1),
-        max_inflight_per_caller=_as_int(merged.get("INTERNAL_EVAL_MAX_INFLIGHT_PER_CALLER"), 4, minimum=1),
-        rate_limit_per_minute=_as_int(merged.get("INTERNAL_EVAL_RATE_LIMIT_PER_MINUTE"), 60, minimum=0),
+        max_inflight_per_caller=_as_int(merged.get("INTERNAL_EVAL_MAX_INFLIGHT_PER_CALLER"), 8, minimum=1),
+        rate_limit_per_minute=_as_int(merged.get("INTERNAL_EVAL_RATE_LIMIT_PER_MINUTE"), 120, minimum=0),
         rate_limit_window_sec=_as_float(merged.get("INTERNAL_EVAL_RATE_LIMIT_WINDOW_SEC"), 60.0, minimum=1.0),
-        allow_custom_tier=_as_bool(merged.get("INTERNAL_EVAL_ALLOW_CUSTOM_TIER"), False),
-        webhook_timeout_sec=_as_float(merged.get("INTERNAL_EVAL_WEBHOOK_TIMEOUT_SEC"), 10.0, minimum=1.0),
-        webhook_retries=_as_int(merged.get("INTERNAL_EVAL_WEBHOOK_RETRIES"), 3, minimum=0),
-        eval_poll_interval_sec=_as_float(merged.get("INTERNAL_EVAL_POLL_INTERVAL_SEC"), 1.5, minimum=0.05),
+        gzip_min_bytes=_as_int(merged.get("INTERNAL_EVAL_GZIP_MIN_BYTES"), 1024, minimum=0),
     )

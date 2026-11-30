@@ -21,7 +21,7 @@
 └── .pg_backup/       # 近 3 天压缩 pg_basebackup（base/）+ 60s 压缩 WAL（wal/）
 ```
 
-## 2. 数据库对象（`public`：26 表 + 3 物化视图；迁移 `0001..0006`）
+## 2. 数据库对象（`public`：26 表 + 3 物化视图；迁移 `0001..0007`）
 
 - **公共底座（3）**：`pack_files`、`users`、`changes`（单调 `seq` + `db_epoch`，驱动 5003 `/changes`）。
 - **日常主干（4）**：`eval_inputs`（`pending|claimed|retrying|evaluated|failed|skipped` + 意图回填列）、`eval_outputs`（`is_latest` 保留重评历史）、`eval_problems`（L1–L4 + `cluster_status` 租约状态机）、`human_read_overlays`。

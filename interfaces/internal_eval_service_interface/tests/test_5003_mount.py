@@ -1,4 +1,4 @@
-"""Regression test verifying mounting onto eval_data_interface (port 5003)."""
+"""HTTP & unified DATA_CORE_API_TOKENS auth regression tests (ro/rw/admin + localhost exempt)."""
 
 from __future__ import annotations
 
@@ -9,145 +9,158 @@ import threading
 import unittest
 import urllib.error
 import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Any
 
-ROOT = Path(__file__).resolve().parent.parent
-ANALYSIS_ROOT = ROOT.parent / "eval_data_interface"
-sys.path.insert(0, str(ROOT))
-sys.path.insert(0, str(ANALYSIS_ROOT))
+PKG_ROOT = Path(__file__).resolve().parent.parent
+if str(PKG_ROOT) not in sys.path:
+    sys.path.insert(0, str(PKG_ROOT))
 
-from analysis_api import server as analysis_server  # type: ignore
-from internal_eval.api import InternalEvalApp
-from internal_eval.collectors import FileDropCollectorAdapter
-from internal_eval.config import ServiceConfig
-from internal_eval.pipeline import PipelineManager
-from internal_eval.state_store import StateStore
-from tests.test_pipeline_e2e import FakeStreamingEngine
-from tests.test_unit import _write_fake_bench
+from internal_eval.api import create_app
+from internal_eval.collectors import MockCollectorAdapter
+from internal_eval.config import load_config
+from internal_eval.store import InMemoryRunStore
 
 
-class MountOn5003Tests(unittest.TestCase):
-    def test_coexistence_on_5003_server(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            tmp = Path(td)
-            _write_fake_bench(tmp / "3_dynamic_bench", count=3)
-            cfg = ServiceConfig(
-                datasets_root=tmp,
-                ab_test_root=tmp / "1_aime" / "ab_test",
-                bench_root=tmp / "3_dynamic_bench",
-                state_db_path=tmp / "1_aime" / "ab_test" / ".service_state" / "internal_eval.sqlite3",
-                base_taxonomy_dir=ROOT / "vendor" / "cluster_pkg" / "builtin_taxonomy",
-                allow_custom_tier=True,
-                collector_poll_interval_sec=0.05,
-            )
-            store = StateStore(cfg.state_db_path)
-            pipeline = PipelineManager(
-                cfg,
-                store,
-                engine=FakeStreamingEngine(),
-                collector=FileDropCollectorAdapter(cfg),
-                start_worker=False,
-            )
-            mounted = InternalEvalApp(cfg, store, pipeline)
-            prev_mounted = analysis_server.INTERNAL_EVAL_APP
-            analysis_server.mount_internal_eval(mounted)
+def _http_call(base: str, method: str, path: str, *, token: str = "", body: dict[str, Any] | None = None) -> tuple[int, dict[str, Any]]:
+    headers: dict[str, str] = {}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    raw = None
+    if body is not None:
+        raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(base + path, data=raw, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        try:
+            payload = json.loads(exc.read().decode("utf-8"))
+        except Exception:
+            payload = {}
+        finally:
+            exc.close()
+        return exc.code, payload
 
-            srv = analysis_server.Server(("127.0.0.1", 0), analysis_server.Handler)
-            t = threading.Thread(target=srv.serve_forever, daemon=True)
-            t.start()
-            port = srv.server_address[1]
-            try:
-                # 1) Existing 5003 /healthz untouched
-                with urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz", timeout=5) as resp:
-                    self.assertEqual(resp.status, 200)
-                    data = json.loads(resp.read().decode("utf-8"))
-                    self.assertIn("dataset", data)
 
-                # 2) Existing 5003 /api/v1/analysis/docs untouched
-                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/v1/analysis/docs", timeout=5) as resp:
-                    self.assertEqual(resp.status, 200)
-                    data = json.loads(resp.read().decode("utf-8"))
-                    self.assertIn("docs", data["data"])
+class TestUnifiedAuthAndHTTP(unittest.TestCase):
+    def _start_server(self, *, allow_localhost: bool) -> tuple[ThreadingHTTPServer, str, Any]:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cfg = load_config(
+            env={
+                "INTERNAL_EVAL_WORK_ROOT": tmp.name,
+                "INTERNAL_EVAL_COLLECTOR_MODE": "mock",
+                "DATA_CORE_API_TOKENS": "ro:tok_ro,rw:tok_rw,admin:tok_adm",
+                "DATA_CORE_ALLOW_LOCALHOST": "true" if allow_localhost else "false",
+                "INTERNAL_EVAL_PAGE_BASE_URL": "http://10.217.219.2:2476",
+            },
+            env_file=Path("/nonexistent_env_file"),
+        )
+        store = InMemoryRunStore()
+        store.seed_bench(
+            bench_key="b_http_1",
+            model="aime_expert",
+            items=[{"trace_id": "t1", "question": "Q1"}],
+        )
+        app = create_app(cfg, store=store, collector=MockCollectorAdapter(cfg), start_worker=False)
 
-                # 3) Mounted /api/v1/internal-eval/healthz & /docs & POST /runs work cleanly!
-                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/v1/internal-eval/healthz", timeout=5) as resp:
-                    self.assertEqual(resp.status, 200)
-                    data = json.loads(resp.read().decode("utf-8"))
-                    self.assertTrue(data["data"]["ok"])
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: Any) -> None:
+                pass
 
-                req = urllib.request.Request(
-                    f"http://127.0.0.1:{port}/api/v1/internal-eval/runs",
-                    data=json.dumps({"version": "1124", "tier": 3, "before_agent": "old", "after_agent": "new"}).encode("utf-8"),
-                    headers={"Content-Type": "application/json"},
-                    method="POST",
-                )
-                with urllib.request.urlopen(req, timeout=5) as resp:
-                    self.assertEqual(resp.status, 201)
-                    created = json.loads(resp.read().decode("utf-8"))
-                    self.assertEqual(created["data"]["status"], "queued")
-            finally:
-                analysis_server.INTERNAL_EVAL_APP = prev_mounted
-                srv.shutdown()
-                srv.server_close()
+            def do_GET(self) -> None:
+                app.handle_http(self)
 
-    def test_auth_isolated_to_internal_eval_prefix(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            tmp = Path(td)
-            _write_fake_bench(tmp / "3_dynamic_bench", count=3)
-            cfg = ServiceConfig(
-                datasets_root=tmp,
-                ab_test_root=tmp / "1_aime" / "ab_test",
-                bench_root=tmp / "3_dynamic_bench",
-                state_db_path=tmp / "1_aime" / "ab_test" / ".service_state" / "internal_eval.sqlite3",
-                base_taxonomy_dir=ROOT / "vendor" / "cluster_pkg" / "builtin_taxonomy",
-                allow_custom_tier=True,
-                api_tokens=(("alice", "mount-secret-1"),),
-                auth_mode="all",
-            )
-            store = StateStore(cfg.state_db_path)
-            pipeline = PipelineManager(
-                cfg,
-                store,
-                engine=FakeStreamingEngine(),
-                collector=FileDropCollectorAdapter(cfg),
-                start_worker=False,
-            )
-            mounted = InternalEvalApp(cfg, store, pipeline)
-            prev_mounted = analysis_server.INTERNAL_EVAL_APP
-            analysis_server.mount_internal_eval(mounted)
+            def do_POST(self) -> None:
+                app.handle_http(self)
 
-            srv = analysis_server.Server(("127.0.0.1", 0), analysis_server.Handler)
-            threading.Thread(target=srv.serve_forever, daemon=True).start()
-            port = srv.server_address[1]
-            try:
-                # 1) Existing /healthz and /api/v1/analysis/* stay open without any token
-                with urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz", timeout=5) as resp:
-                    self.assertEqual(resp.status, 200)
-                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/v1/analysis/docs", timeout=5) as resp:
-                    self.assertEqual(resp.status, 200)
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        host, port = srv.server_address
+        return srv, f"http://{host}:{port}", app
 
-                # 2) /api/v1/internal-eval/healthz stays open for probes
-                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/v1/internal-eval/healthz", timeout=5) as resp:
-                    self.assertEqual(resp.status, 200)
-                    self.assertTrue(json.loads(resp.read().decode("utf-8"))["data"]["config"]["auth_enabled"])
+    def test_remote_role_enforcement(self) -> None:
+        _, base, _ = self._start_server(allow_localhost=False)
 
-                # 3) /api/v1/internal-eval/versions rejects missing token with 401
-                with self.assertRaises(urllib.error.HTTPError) as ctx:
-                    urllib.request.urlopen(f"http://127.0.0.1:{port}/api/v1/internal-eval/versions", timeout=5)
-                self.assertEqual(ctx.exception.code, 401)
-                ctx.exception.close()
+        # Public endpoints require no token
+        st, h = _http_call(base, "GET", "/api/v1/internal-eval/healthz")
+        self.assertEqual(st, 200)
+        self.assertEqual(h["data"]["config"]["auth_scheme"], "DATA_CORE_API_TOKENS")
 
-                # 4) Bearer token unlocks /api/v1/internal-eval/versions
-                auth_req = urllib.request.Request(
-                    f"http://127.0.0.1:{port}/api/v1/internal-eval/versions",
-                    headers={"Authorization": "Bearer mount-secret-1"},
-                )
-                with urllib.request.urlopen(auth_req, timeout=5) as resp:
-                    self.assertEqual(resp.status, 200)
-            finally:
-                analysis_server.INTERNAL_EVAL_APP = prev_mounted
-                srv.shutdown()
-                srv.server_close()
+        st, docs = _http_call(base, "GET", "/api/v1/internal-eval/docs")
+        self.assertEqual(st, 200)
+        self.assertIn("docs", docs["data"])
+
+        # Missing token -> 401
+        st, _ = _http_call(base, "GET", "/api/v1/internal-eval/runs")
+        self.assertEqual(st, 401)
+
+        # ro token: GET allowed (200), POST forbidden (403)
+        st, runs = _http_call(base, "GET", "/api/v1/internal-eval/runs", token="tok_ro")
+        self.assertEqual(st, 200)
+        self.assertEqual(runs["data"]["total"], 0)
+
+        st, err = _http_call(
+            base, "POST", "/api/v1/internal-eval/runs",
+            token="tok_ro",
+            body={"bench_key": "b_http_1", "agent_id": "a1", "description": "test"},
+        )
+        self.assertEqual(st, 403)
+        self.assertEqual(err["error"]["code"], "FORBIDDEN")
+
+        # rw token: POST allowed (201), GET progress & cancel allowed (200)
+        st, created = _http_call(
+            base, "POST", "/api/v1/internal-eval/runs",
+            token="tok_rw",
+            body={"bench_key": "b_http_1", "agent_id": "a1", "description": "test"},
+        )
+        self.assertEqual(st, 201)
+        run_id = created["data"]["run_id"]
+        self.assertNotIn("round_key", created["data"])
+        self.assertEqual(created["data"]["status"], "queued")
+        self.assertEqual(
+            created["data"]["compare_page_url"],
+            f"http://10.217.219.2:2476/compare/?product=aime&round={run_id}",
+        )
+        self.assertEqual(created["data"]["queue"]["queue_position"], 1)
+
+        st, prog = _http_call(base, "GET", f"/api/v1/internal-eval/runs/{run_id}", token="tok_ro")
+        self.assertEqual(st, 200)
+        self.assertNotIn("round_key", prog["data"])
+        self.assertEqual(prog["data"]["step"]["current_step"], 1)
+
+        st, cmp_resp = _http_call(base, "GET", f"/api/v1/internal-eval/runs/{run_id}/compare", token="tok_ro")
+        self.assertEqual(st, 200)
+        self.assertEqual(cmp_resp["data"]["run_id"], run_id)
+        self.assertNotIn("round_key", cmp_resp["data"])
+
+        # Legacy endpoints completely removed (404)
+        for method, legacy_path in (
+            ("GET", "/api/v1/internal-eval/versions"),
+            ("POST", f"/api/v1/internal-eval/runs/{run_id}/trigger-after"),
+            ("POST", f"/api/v1/internal-eval/runs/{run_id}/ingest"),
+            ("POST", f"/api/v1/internal-eval/runs/{run_id}/collector-events"),
+        ):
+            st, _ = _http_call(base, method, legacy_path, token="tok_adm", body={} if method == "POST" else None)
+            self.assertEqual(st, 404, f"{method} {legacy_path} should be 404")
+
+        st, cancelled = _http_call(base, "POST", f"/api/v1/internal-eval/runs/{run_id}/cancel", token="tok_rw", body={})
+        self.assertEqual(st, 200)
+        self.assertEqual(cancelled["data"]["status"], "cancelled")
+
+    def test_localhost_exempt_from_token(self) -> None:
+        _, base, _ = self._start_server(allow_localhost=True)
+        st, created = _http_call(
+            base, "POST", "/api/v1/internal-eval/runs",
+            body={"bench_key": "b_http_1", "agent_id": "local-a1", "description": "本机免鉴权"},
+        )
+        self.assertEqual(st, 201)
+        self.assertEqual(created["data"]["status"], "queued")
 
 
 if __name__ == "__main__":

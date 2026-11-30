@@ -128,7 +128,7 @@ class DataCoreHTTPApp:
         self.bench_ab = BenchABStore(self.dc)
         self.eval_eval = EvalEvalStore(self.dc)
         self.forecasts = ForecastStore(self.dc)
-        raw_toks = os.environ.get("DATA_CORE_API_TOKENS") or os.environ.get("INTERNAL_EVAL_API_TOKENS") or ""
+        raw_toks = os.environ.get("DATA_CORE_API_TOKENS") or ""
         self.tokens, self.token_roles = _parse_tokens(raw_toks)
         self.allow_localhost = os.environ.get("DATA_CORE_ALLOW_LOCALHOST", "true").lower() in ("1", "true", "yes")
         self.log(

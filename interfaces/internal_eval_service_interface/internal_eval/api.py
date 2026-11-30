@@ -1,8 +1,8 @@
-"""HTTP REST API router and standalone server for internal_eval_service_interface.
+"""HTTP REST API router and standalone server for internal_eval_service_interface (v2.0).
 
-Matches the 5003 response envelope (`{request_id, schema_version, data, meta}`)
-and error format (`{request_id, error: {code, message, details}}`), and can be
-either mounted onto `eval_data_interface` on port 5003 or served standalone.
+- Unified auth via `DATA_CORE_API_TOKENS` (`ro` GET / `rw` POST / `admin` ops; localhost exempt; `/healthz` & `/docs` public).
+- Direct PG `ab_*` single source of truth via `RunStore` (`PgRunStore` in prod).
+- Native 1..N candidate contract (`candidate_key` replaces `side`; no `/versions`, `/trigger-after`, `/ingest`, `/collector-events`).
 """
 
 from __future__ import annotations
@@ -17,15 +17,14 @@ import traceback
 from collections import deque
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from . import errors
 from .compare import build_compare_payload
-from .config import ALLOWED_SIDES, ServiceConfig, load_config
-from .pipeline import PipelineManager, RunConcurrencyLimitError
-from .state_store import StateStore
+from .config import ROLE_LEVELS, ServiceConfig, load_config
+from .pipeline import PipelineManager, RunQueueFullError
+from .store import RUNNING_STATUSES, PgRunStore, RunStore
 from .timeutil import utc_rfc3339
 
 
@@ -68,7 +67,14 @@ def _str_param(query: dict[str, list[str]], name: str) -> str | None:
     return val or None
 
 
-def _send_json(handler: BaseHTTPRequestHandler, status: int, payload: Any, *, gzip_min_bytes: int = 1024, headers: dict[str, str] | None = None) -> None:
+def _send_json(
+    handler: BaseHTTPRequestHandler,
+    status: int,
+    payload: Any,
+    *,
+    gzip_min_bytes: int = 1024,
+    headers: dict[str, str] | None = None,
+) -> None:
     body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8", "replace")
     accepts = handler.headers.get("Accept-Encoding", "") if handler.headers else ""
     compressed = len(body) >= gzip_min_bytes and "gzip" in accepts.lower()
@@ -91,7 +97,7 @@ def _send_json(handler: BaseHTTPRequestHandler, status: int, payload: Any, *, gz
 
 
 class _CallerConcurrencyGuard:
-    """Per-caller in-flight HTTP concurrency and sliding-window request rate limiter."""
+    """Per-caller in-flight HTTP concurrency and sliding-window rate limiter."""
 
     def __init__(self, max_inflight_per_caller: int, rate_limit_per_minute: int, window_sec: float = 60.0):
         self.max_inflight_per_caller = max(1, int(max_inflight_per_caller))
@@ -111,8 +117,6 @@ class _CallerConcurrencyGuard:
                     f"当前调用方并发请求数已达上限（{self.max_inflight_per_caller}），请稍后重试",
                     retry_after=1,
                     limit_type="caller_inflight",
-                    caller=caller_key,
-                    max_inflight_per_caller=self.max_inflight_per_caller,
                 )
             if self.rate_limit_per_minute > 0:
                 q = self._windows.setdefault(caller_key, deque())
@@ -124,8 +128,6 @@ class _CallerConcurrencyGuard:
                         f"请求过于频繁（上限 {self.rate_limit_per_minute} 次/{int(self.window_sec)} 秒），请在 {retry_after} 秒后重试",
                         retry_after=retry_after,
                         limit_type="caller_rate_limit",
-                        caller=caller_key,
-                        limit_per_minute=self.rate_limit_per_minute,
                     )
                 q.append(now)
             self._inflight[caller_key] = current + 1
@@ -137,20 +139,12 @@ class _CallerConcurrencyGuard:
                 self._inflight.pop(caller_key, None)
             else:
                 self._inflight[caller_key] = cur - 1
-            q = self._windows.get(caller_key)
-            if q is not None and not q and caller_key not in self._inflight:
-                self._windows.pop(caller_key, None)
 
 
 class InternalEvalApp:
     """Self-contained HTTP application for `/api/v1/internal-eval/*`."""
 
-    def __init__(
-        self,
-        cfg: ServiceConfig,
-        store: StateStore,
-        pipeline: PipelineManager,
-    ):
+    def __init__(self, cfg: ServiceConfig, store: RunStore, pipeline: PipelineManager):
         self.cfg = cfg
         self.store = store
         self.pipeline = pipeline
@@ -188,8 +182,8 @@ class InternalEvalApp:
             query = parse_qs(parsed.query, keep_blank_values=False)
             method = handler.command.upper()
 
-            caller_key, is_healthz = self._authenticate(handler, method, raw_path)
-            if not is_healthz:
+            caller_key, is_public = self._authenticate(handler, method, raw_path)
+            if not is_public:
                 self._caller_guard.acquire(caller_key)
                 caller_acquired = True
 
@@ -209,7 +203,7 @@ class InternalEvalApp:
         except errors.ApiError as exc:
             resp_headers: dict[str, str] = {}
             if exc.status == 401:
-                resp_headers["WWW-Authenticate"] = 'Bearer realm="internal-eval"'
+                resp_headers["WWW-Authenticate"] = 'Bearer realm="data-core"'
             elif exc.status == 429:
                 retry_after = exc.details.get("retry_after")
                 if retry_after is not None:
@@ -217,10 +211,7 @@ class InternalEvalApp:
             _send_json(
                 handler,
                 exc.status,
-                {
-                    "request_id": request_id,
-                    "error": {"code": exc.code, "message": exc.message, "details": exc.details},
-                },
+                {"request_id": request_id, "error": {"code": exc.code, "message": exc.message, "details": exc.details}},
                 gzip_min_bytes=self.cfg.gzip_min_bytes,
                 headers=resp_headers or None,
             )
@@ -229,10 +220,7 @@ class InternalEvalApp:
             _send_json(
                 handler,
                 503,
-                {
-                    "request_id": request_id,
-                    "error": {"code": "UNAVAILABLE", "message": "服务内部错误", "details": {"error": str(exc)}},
-                },
+                {"request_id": request_id, "error": {"code": "UNAVAILABLE", "message": "服务内部错误", "details": {"error": str(exc)}}},
                 gzip_min_bytes=self.cfg.gzip_min_bytes,
             )
         finally:
@@ -241,34 +229,57 @@ class InternalEvalApp:
             self.inflight.release()
 
     def _authenticate(self, handler: BaseHTTPRequestHandler, method: str, raw_path: str) -> tuple[str, bool]:
+        """Unified auth aligned with `pg_data_core` (`DATA_CORE_API_TOKENS`: ro / rw / admin, localhost exempt)."""
         prefix = self.cfg.api_prefix.rstrip("/")
-        is_healthz = raw_path in ("/healthz", prefix + "/healthz")
-        tokens = self.cfg.resolved_api_tokens()
+        is_public = (
+            raw_path in ("/healthz", prefix + "/healthz", prefix + "/docs")
+            or raw_path.startswith(prefix + "/docs/")
+        )
+        client_addr = getattr(handler, "client_address", None)
+        client_ip = client_addr[0] if isinstance(client_addr, tuple) and client_addr else "unknown"
+
+        if is_public:
+            return f"public:{client_ip}", True
+
+        tokens = self.cfg.auth_tokens
+        if not tokens:
+            return f"open:{client_ip}", False
+
+        if self.cfg.allow_localhost and client_ip in ("127.0.0.1", "::1"):
+            return f"localhost:{client_ip}", False
 
         auth = (handler.headers.get("Authorization") or "").strip() if handler.headers else ""
-        api_key = (handler.headers.get("X-API-Key") or "").strip() if handler.headers else ""
         presented = ""
         if auth.lower().startswith("bearer "):
             presented = auth[7:].strip()
-        elif api_key:
-            presented = api_key
+        else:
+            for hdr in ("X-Api-Token", "X-API-Key"):
+                val = (handler.headers.get(hdr) or "").strip() if handler.headers else ""
+                if val:
+                    presented = val
+                    break
 
-        matched_name: str | None = None
-        if presented and tokens:
-            for name, expected in tokens:
-                if secrets.compare_digest(presented, expected) and matched_name is None:
-                    matched_name = name
+        matched_role: str | None = None
+        if presented:
+            for role, expected in tokens:
+                if secrets.compare_digest(presented, expected):
+                    matched_role = role
+                    break
 
-        auth_mode = (self.cfg.auth_mode or "all").strip().lower()
-        require_auth = bool(tokens) and (not is_healthz) and (auth_mode != "write_only" or method == "POST")
-        if require_auth and matched_name is None:
-            raise errors.unauthorized("缺少或无效的访问令牌（请通过 Authorization: Bearer <token> 或 X-API-Key 传入）")
+        if matched_role is None:
+            raise errors.unauthorized(
+                "缺少或无效的 DATA_CORE_API_TOKENS 令牌（请通过 Authorization: Bearer <token> 或 X-API-Key 传入）"
+            )
 
-        if matched_name is not None:
-            return f"token:{matched_name}", is_healthz
-        client_addr = getattr(handler, "client_address", None)
-        client_ip = client_addr[0] if isinstance(client_addr, tuple) and client_addr else "unknown"
-        return f"ip:{client_ip}", is_healthz
+        required_role = "rw" if method in ("POST", "PUT", "PATCH", "DELETE") else "ro"
+        if ROLE_LEVELS.get(matched_role, 0) < ROLE_LEVELS[required_role]:
+            raise errors.forbidden(
+                f"当前令牌角色为 {matched_role!r}，该接口需要至少 {required_role!r} 权限",
+                role=matched_role,
+                required_role=required_role,
+            )
+
+        return f"role:{matched_role}:{presented[:6]}", False
 
     @staticmethod
     def _read_json_body(handler: BaseHTTPRequestHandler) -> dict[str, Any]:
@@ -306,29 +317,16 @@ class InternalEvalApp:
         tail = raw_path[len(prefix) :] or "/"
         parts = [unquote(seg) for seg in tail.strip("/").split("/") if seg]
 
-        # GET /docs or GET /docs/{name}
         if parts and parts[0] == "docs":
             if method != "GET":
                 raise errors.invalid("文档接口仅支持 GET")
             name = "/".join(parts[1:]) if len(parts) > 1 else None
             return 200, self._docs(name), {"doc": name}
 
-        # GET /versions or GET /versions/{version}
-        if parts and parts[0] == "versions":
-            if method != "GET":
-                raise errors.invalid("版本查询接口仅支持 GET")
-            if len(parts) == 1:
-                return 200, self._list_versions(), {}
-            if len(parts) == 2:
-                return 200, self._get_version(parts[1], query), {"version": parts[1]}
-            raise errors.not_found("未知版本路径", path=raw_path)
-
-        # /runs ...
         if parts and parts[0] == "runs":
             if len(parts) == 1:
                 if method == "POST":
-                    body = self._read_json_body(handler)
-                    return self._create_run(body)
+                    return self._create_run(self._read_json_body(handler))
                 if method == "GET":
                     return 200, self._list_runs(query), {}
                 raise errors.invalid("不支持的 HTTP 方法")
@@ -344,17 +342,7 @@ class InternalEvalApp:
                 if sub == "cancel" and method == "POST":
                     return 200, self._cancel_run(run_id), {"run_id": run_id}
                 if sub == "retry-failed" and method == "POST":
-                    body = self._read_json_body(handler)
-                    return 200, self._retry_failed(run_id, body), {"run_id": run_id}
-                if sub == "trigger-after" and method == "POST":
-                    body = self._read_json_body(handler)
-                    return 200, self._trigger_after(run_id, body), {"run_id": run_id}
-                if sub == "ingest" and method == "POST":
-                    body = self._read_json_body(handler)
-                    return 200, self._ingest(run_id, body), {"run_id": run_id}
-                if sub == "collector-events" and method == "POST":
-                    body = self._read_json_body(handler)
-                    return 200, self._collector_event(run_id, body), {"run_id": run_id}
+                    return 200, self._retry_failed(run_id, self._read_json_body(handler)), {"run_id": run_id}
                 if sub == "failures" and method == "GET":
                     return 200, self._failures(run_id, query), {"run_id": run_id}
                 if sub == "events" and method == "GET":
@@ -372,7 +360,7 @@ class InternalEvalApp:
     # ---- Endpoint Handlers -------------------------------------------------
 
     def _health(self) -> dict[str, Any]:
-        active = self.store.list_runs_by_statuses(("preparing_questions", "dispatching", "running", "finalizing"))
+        active = self.store.list_runs_by_statuses(tuple(RUNNING_STATUSES))
         queued = self.store.list_runs_by_statuses(("queued",))
         all_runs, total_runs = self.store.list_runs(limit=1, offset=0)
         return {
@@ -390,12 +378,13 @@ class InternalEvalApp:
             run, created = self.pipeline.submit_run(body)
         except FileExistsError as exc:
             raise errors.conflict(str(exc)) from exc
-        except RunConcurrencyLimitError as exc:
+        except RunQueueFullError as exc:
             raise errors.rate_limited(
                 str(exc),
                 retry_after=exc.retry_after,
-                limit_type="run_concurrency",
+                limit_type="run_queue_full",
                 active_run_ids=exc.active_run_ids,
+                queued_run_ids=exc.queued_run_ids,
                 max_concurrent_runs=exc.max_concurrent_runs,
                 max_queued_runs=exc.max_queued_runs,
             ) from exc
@@ -408,21 +397,15 @@ class InternalEvalApp:
         limit = _int_param(query, "limit", 50, minimum=1, maximum=200)
         offset = _int_param(query, "offset", 0, minimum=0, maximum=100000)
         runs, total = self.store.list_runs(
-            version=_str_param(query, "version"),
             model=_str_param(query, "model"),
+            bench_key=_str_param(query, "bench_key"),
             status=_str_param(query, "status"),
-            agent=_str_param(query, "agent"),
+            agent_id=_str_param(query, "agent_id"),
             limit=limit,
             offset=offset,
         )
         items = [self._decorate_run(self.store.get_run_progress(r["run_id"]) or r) for r in runs]
-        return {
-            "total": total,
-            "limit": limit,
-            "offset": offset,
-            "has_more": offset + len(items) < total,
-            "items": items,
-        }
+        return {"total": total, "limit": limit, "offset": offset, "has_more": offset + len(items) < total, "items": items}
 
     def _get_run(self, run_id: str) -> dict[str, Any]:
         prog = self.store.get_run_progress(run_id)
@@ -438,94 +421,31 @@ class InternalEvalApp:
 
     def _retry_failed(self, run_id: str, body: dict[str, Any]) -> dict[str, Any]:
         stages = body.get("stages")
-        sides = body.get("sides")
+        candidate_keys = body.get("candidate_keys")
         if stages is not None and not isinstance(stages, list):
             raise errors.invalid("stages 必须是字符串列表", "stages")
-        if sides is not None and not isinstance(sides, list):
-            raise errors.invalid("sides 必须是字符串列表", "sides")
+        if candidate_keys is not None and not isinstance(candidate_keys, list):
+            raise errors.invalid("candidate_keys 必须是字符串列表", "candidate_keys")
         try:
-            res = self.pipeline.retry_failed(run_id, stages=stages, sides=sides)
+            res = self.pipeline.retry_failed(run_id, stages=stages, candidate_keys=candidate_keys)
         except KeyError as exc:
             raise errors.not_found(f"任务不存在：{run_id}", run_id=run_id) from exc
-        except RunConcurrencyLimitError as exc:
-            raise errors.rate_limited(
-                str(exc),
-                retry_after=exc.retry_after,
-                limit_type="run_concurrency",
-                active_run_ids=exc.active_run_ids,
-                max_concurrent_runs=exc.max_concurrent_runs,
-                max_queued_runs=exc.max_queued_runs,
-            ) from exc
+        except RunQueueFullError as exc:
+            raise errors.rate_limited(str(exc), retry_after=exc.retry_after, limit_type="run_queue_full") from exc
         except RuntimeError as exc:
             raise errors.conflict(str(exc), run_id=run_id) from exc
-        return {
-            "run_id": run_id,
-            **res,
-            "run": self._decorate_run(self.store.get_run_progress(run_id) or {}),
-        }
-
-    def _trigger_after(self, run_id: str, body: dict[str, Any]) -> dict[str, Any]:
-        try:
-            run = self.pipeline.trigger_after(run_id, body)
-        except KeyError as exc:
-            raise errors.not_found(f"任务不存在：{run_id}", run_id=run_id) from exc
-        except RunConcurrencyLimitError as exc:
-            raise errors.rate_limited(
-                str(exc),
-                retry_after=exc.retry_after,
-                limit_type="run_concurrency",
-                active_run_ids=exc.active_run_ids,
-                max_concurrent_runs=exc.max_concurrent_runs,
-                max_queued_runs=exc.max_queued_runs,
-            ) from exc
-        except RuntimeError as exc:
-            raise errors.conflict(str(exc), run_id=run_id) from exc
-        except ValueError as exc:
-            raise errors.invalid(str(exc)) from exc
-        return self._decorate_run(self.store.get_run_progress(run_id) or run)
-
-    def _ingest(self, run_id: str, body: dict[str, Any]) -> dict[str, Any]:
-        side = str(body.get("side") or "").strip().lower()
-        if side not in ALLOWED_SIDES:
-            raise errors.unknown_value("side", side, ALLOWED_SIDES)
-        traces = body.get("traces")
-        if traces is None and isinstance(body.get("trace"), dict):
-            traces = [body["trace"]]
-        if not isinstance(traces, list) or not traces:
-            raise errors.invalid("traces 必须是非空数组（或传单个 trace 对象）", "traces")
-        try:
-            return self.pipeline.ingest_traces(run_id, side, traces)
-        except KeyError as exc:
-            raise errors.not_found(str(exc), run_id=run_id) from exc
-        except ValueError as exc:
-            raise errors.invalid(str(exc)) from exc
-
-    def _collector_event(self, run_id: str, body: dict[str, Any]) -> dict[str, Any]:
-        side = str(body.get("side") or "").strip().lower()
-        if side not in ALLOWED_SIDES:
-            raise errors.unknown_value("side", side, ALLOWED_SIDES)
-        event_type = str(body.get("event_type") or body.get("status") or "").strip()
-        if not event_type:
-            raise errors.invalid("缺少必填参数 event_type", "event_type")
-        try:
-            return self.pipeline.handle_collector_event(run_id, side, event_type, body)
-        except KeyError as exc:
-            raise errors.not_found(str(exc), run_id=run_id) from exc
-        except ValueError as exc:
-            raise errors.invalid(str(exc)) from exc
+        return {"run_id": run_id, **res, "run": self._decorate_run(self.store.get_run_progress(run_id) or {})}
 
     def _failures(self, run_id: str, query: dict[str, list[str]]) -> dict[str, Any]:
         if not self.store.get_run(run_id):
             raise errors.not_found(f"任务不存在：{run_id}", run_id=run_id)
-        limit = _int_param(query, "limit", 100, minimum=1, maximum=1000)
-        offset = _int_param(query, "offset", 0, minimum=0, maximum=100000)
         return self.store.list_failures(
             run_id,
             stage=_str_param(query, "stage"),
-            side=_str_param(query, "side"),
+            candidate_key=_str_param(query, "candidate_key"),
             unresolved_only=_bool_param(query, "unresolved_only", True),
-            limit=limit,
-            offset=offset,
+            limit=_int_param(query, "limit", 100, minimum=1, maximum=1000),
+            offset=_int_param(query, "offset", 0, minimum=0, maximum=100000),
         )
 
     def _events(self, run_id: str, query: dict[str, list[str]]) -> dict[str, Any]:
@@ -533,35 +453,36 @@ class InternalEvalApp:
             raise errors.not_found(f"任务不存在：{run_id}", run_id=run_id)
         limit = _int_param(query, "limit", 100, minimum=1, maximum=500)
         offset = _int_param(query, "offset", 0, minimum=0, maximum=100000)
-        items, total = self.store.list_events(run_id, limit=limit, offset=offset)
-        return {
-            "total": total,
-            "limit": limit,
-            "offset": offset,
-            "has_more": offset + len(items) < total,
-            "items": items,
-        }
+        items, total = self.store.list_events(
+            run_id,
+            level=_str_param(query, "level"),
+            stage=_str_param(query, "stage"),
+            candidate_key=_str_param(query, "candidate_key"),
+            limit=limit,
+            offset=offset,
+        )
+        return {"total": total, "limit": limit, "offset": offset, "has_more": offset + len(items) < total, "items": items}
 
     def _results(self, run_id: str, query: dict[str, list[str]]) -> dict[str, Any]:
         run = self.store.get_run(run_id)
         if not run:
             raise errors.not_found(f"任务不存在：{run_id}", run_id=run_id)
-        limit = _int_param(query, "limit", 50, minimum=1, maximum=500)
-        offset = _int_param(query, "offset", 0, minimum=0, maximum=100000)
-        side = _str_param(query, "side")
-        if side and side not in ALLOWED_SIDES:
-            raise errors.unknown_value("side", side, ALLOWED_SIDES)
+        ckey = _str_param(query, "candidate_key")
+        if ckey:
+            valid_keys = [c["candidate_key"] for c in self.store.get_candidates(run_id)]
+            if ckey not in valid_keys:
+                raise errors.unknown_value("candidate_key", ckey, valid_keys)
         data = self.store.query_results(
             run_id,
-            side=side,
+            candidate_key=ckey,
             severity=_str_param(query, "severity"),
             problem_code=_str_param(query, "problem_code"),
             case_key=_str_param(query, "case_key"),
             source_origin=_str_param(query, "source_origin"),
             only_ready=_bool_param(query, "only_ready", True),
             paired_only=_bool_param(query, "paired_only", False),
-            limit=limit,
-            offset=offset,
+            limit=_int_param(query, "limit", 50, minimum=1, maximum=500),
+            offset=_int_param(query, "offset", 0, minimum=0, maximum=100000),
         )
         data["latest_seq"] = self.store.get_latest_seq(run_id)
         data["run_status"] = run["status"]
@@ -571,9 +492,17 @@ class InternalEvalApp:
         run = self.store.get_run(run_id)
         if not run:
             raise errors.not_found(f"任务不存在：{run_id}", run_id=run_id)
-        since_seq = _int_param(query, "since", 0, minimum=0, maximum=10**9)
-        limit = _int_param(query, "limit", 200, minimum=1, maximum=1000)
-        data = self.store.query_result_changes(run_id, since_seq=since_seq, limit=limit)
+        ckey = _str_param(query, "candidate_key")
+        if ckey:
+            valid_keys = [c["candidate_key"] for c in self.store.get_candidates(run_id)]
+            if ckey not in valid_keys:
+                raise errors.unknown_value("candidate_key", ckey, valid_keys)
+        data = self.store.query_result_changes(
+            run_id,
+            since_seq=_int_param(query, "since", 0, minimum=0, maximum=10**9),
+            candidate_key=ckey,
+            limit=_int_param(query, "limit", 200, minimum=1, maximum=1000),
+        )
         data["run_status"] = run["status"]
         return data
 
@@ -581,77 +510,28 @@ class InternalEvalApp:
         run = self.store.get_run(run_id)
         if not run:
             raise errors.not_found(f"任务不存在：{run_id}", run_id=run_id)
+        candidates = self.store.get_candidates(run_id)
         targets = self.store.get_targets(run_id)
-        before_cases = {c["case_key"]: c for c in self.store.get_side_cases(run_id, side="before")}
-        after_cases = {c["case_key"]: c for c in self.store.get_side_cases(run_id, side="after")}
-        paired_only = _bool_param(query, "paired_only", False)
-        top_leaves = _int_param(query, "top_leaves", 30, minimum=1, maximum=500)
-        source_origin = _str_param(query, "source_origin")
-        payload = build_compare_payload(
-            run=run,
-            targets=targets,
-            before_cases=before_cases,
-            after_cases=after_cases,
-            paired_only_for_distribution=paired_only,
-            top_leaves=top_leaves,
-            source_origin=source_origin,
-        )
+        all_cases = self.store.get_candidate_cases(run_id)
+        cases_by_cand: dict[str, dict[str, dict[str, Any]]] = {c["candidate_key"]: {} for c in candidates}
+        for c in all_cases:
+            cases_by_cand.setdefault(c["candidate_key"], {})[c["case_key"]] = c
+        try:
+            payload = build_compare_payload(
+                run=run,
+                candidates=candidates,
+                targets=targets,
+                cases_by_candidate=cases_by_cand,
+                baseline_key=_str_param(query, "baseline"),
+                target_key=_str_param(query, "target"),
+                paired_only=_bool_param(query, "paired_only", False),
+                top_leaves=_int_param(query, "top_leaves", 30, minimum=1, maximum=500),
+                source_origin=_str_param(query, "source_origin"),
+            )
+        except ValueError as exc:
+            raise errors.invalid(str(exc)) from exc
         payload["latest_seq"] = self.store.get_latest_seq(run_id)
         return payload
-
-    def _list_versions(self) -> dict[str, Any]:
-        runs, _ = self.store.list_runs(limit=500, offset=0)
-        grouped: dict[str, list[dict[str, Any]]] = {}
-        for r in runs:
-            grouped.setdefault(r["version"], []).append(r)
-        items = []
-        for ver, vruns in grouped.items():
-            latest = self.store.get_run_progress(vruns[0]["run_id"]) or vruns[0]
-            items.append(
-                {
-                    "version": ver,
-                    "run_count": len(vruns),
-                    "latest_run_id": latest["run_id"],
-                    "latest_status": latest["status"],
-                    "latest_round_dir": latest["round_dir_name"],
-                    "latest_created_at": latest["created_at"],
-                    "latest_progress": latest.get("progress", {}),
-                    "run_ids": [r["run_id"] for r in vruns],
-                }
-            )
-        return {"total": len(items), "versions": items}
-
-    def _get_version(self, version: str, query: dict[str, list[str]]) -> dict[str, Any]:
-        runs, total = self.store.list_runs(version=version, limit=100, offset=0)
-        if not runs:
-            raise errors.not_found(f"未找到版本号 {version!r} 的内部评测记录", version=version)
-        selected_run_id = _str_param(query, "run_id") or runs[0]["run_id"]
-        if not any(r["run_id"] == selected_run_id for r in runs):
-            raise errors.not_found(f"版本 {version!r} 下不存在任务 {selected_run_id}", version=version, run_id=selected_run_id)
-
-        selected = self._get_run(selected_run_id)
-        compare_data = self._compare(selected_run_id, query)
-        return {
-            "version": version,
-            "total_runs": total,
-            "selected_run_id": selected_run_id,
-            "selected_run": selected,
-            "compare": compare_data,
-            "runs": [
-                {
-                    "run_id": r["run_id"],
-                    "round_dir_name": r["round_dir_name"],
-                    "model": r["model"],
-                    "tier": r["tier"],
-                    "status": r["status"],
-                    "before_agent": r["before_agent_label"],
-                    "after_agent": r["after_agent_label"],
-                    "created_at": r["created_at"],
-                    "finished_at": r["finished_at"],
-                }
-                for r in runs
-            ],
-        }
 
     def _docs(self, name: str | None) -> dict[str, Any]:
         docs_dir = self.cfg.docs_dir.resolve()
@@ -667,7 +547,6 @@ class InternalEvalApp:
                 "content": content,
                 "updated_at": utc_rfc3339(datetime.fromtimestamp(path.stat().st_mtime, timezone.utc)),
             }
-
         docs = []
         if docs_dir.is_dir():
             for path in sorted(docs_dir.glob("*.md")):
@@ -687,8 +566,8 @@ class InternalEvalApp:
         if not run:
             return run
         out = dict(run)
-        if self.cfg.page_base_url and out.get("round_dir_name"):
-            out["compare_page_url"] = f"{self.cfg.page_base_url}/compare/?product=aime&round={quote(out['round_dir_name'])}"
+        if self.cfg.page_base_url and out.get("run_id"):
+            out["compare_page_url"] = f"{self.cfg.page_base_url}/compare/?product=aime&round={quote(str(out['run_id']))}"
         else:
             out["compare_page_url"] = None
         return out
@@ -702,20 +581,21 @@ class _StandaloneServer(ThreadingHTTPServer):
 def create_app(
     cfg: ServiceConfig | None = None,
     *,
+    store: RunStore | None = None,
     engine=None,
     collector=None,
     start_worker: bool = True,
 ) -> InternalEvalApp:
     resolved_cfg = cfg or load_config()
-    store = StateStore(resolved_cfg.state_db_path)
+    resolved_store = store if store is not None else PgRunStore(resolved_cfg)
     pipeline = PipelineManager(
         resolved_cfg,
-        store,
+        resolved_store,
         engine=engine,
         collector=collector,
         start_worker=start_worker,
     )
-    return InternalEvalApp(resolved_cfg, store, pipeline)
+    return InternalEvalApp(resolved_cfg, resolved_store, pipeline)
 
 
 def serve_standalone(app: InternalEvalApp, *, host: str | None = None, port: int | None = None, log=print) -> None:
@@ -723,7 +603,7 @@ def serve_standalone(app: InternalEvalApp, *, host: str | None = None, port: int
     bind_port = port or app.cfg.port
 
     class StandaloneHandler(BaseHTTPRequestHandler):
-        server_version = "internal-eval-service/1.0"
+        server_version = "internal-eval-service/2.0"
         protocol_version = "HTTP/1.1"
 
         def log_message(self, fmt: str, *args: Any) -> None:  # noqa: A003
@@ -743,4 +623,5 @@ def serve_standalone(app: InternalEvalApp, *, host: str | None = None, port: int
         log("[internal-eval] 退出")
     finally:
         app.pipeline.stop()
+        app.store.close()
         srv.server_close()
