@@ -562,30 +562,29 @@
 }
 /* 多轮前置对话上下文：前几轮只保留干净的 QA 对，默认收起包在一起，使两侧当前被评测轮对齐。 */
 .hist-box { padding-left: 28px; }
-.hist-card {
-  border-radius: var(--r-well); background: var(--well);
+.hist-card { transition: background var(--snap), border-color var(--snap); }
+.hist-box.is-open > .hist-card {
+  border-radius: var(--r-well); background: color-mix(in oklab, var(--well) 70%, transparent);
   border: 1px solid color-mix(in oklab, var(--ink) 7%, transparent);
-  overflow: hidden; transition: background var(--snap), border-color var(--snap);
+  overflow: hidden;
 }
 .hist-head {
-  display: flex; align-items: center; gap: 8px; width: 100%; min-height: 34px; padding: 6px 12px;
-  text-align: left; font-size: var(--fs-small); color: var(--ink-2);
+  display: flex; align-items: center; gap: 7px; width: 100%; min-height: 28px; padding: 4px 6px;
+  border-radius: 8px; text-align: left; font-size: var(--fs-meta); color: var(--muted);
   transition: background var(--snap), color var(--snap);
 }
+.hist-box.is-open > .hist-card > .hist-head { padding: 6px 10px; border-radius: 0; }
 .hist-head:hover { background: var(--hover); color: var(--ink); }
 .hist-title { font-weight: var(--w-medium); color: var(--ink-2); white-space: nowrap; }
-.hist-badge {
-  display: inline-flex; align-items: center; height: 18px; padding: 0 7px; border-radius: var(--r-chip);
-  background: var(--well-2); color: var(--muted); font-size: var(--fs-micro); font-weight: var(--w-medium); white-space: nowrap;
-}
+.hist-badge { color: var(--muted); font-size: var(--fs-meta); white-space: nowrap; }
 .hist-head .evs { display: inline-flex; gap: 4px; align-items: center; }
 .hist-head .evs i { width: 10px; height: 10px; border-radius: 2px; background: var(--c); }
-.hist-act { margin-left: auto; font-size: var(--fs-meta); color: var(--muted); white-space: nowrap; }
+.hist-act { margin-left: auto; font-size: var(--fs-meta); color: var(--faint); white-space: nowrap; }
 .hist-head:hover .hist-act { color: var(--accent); }
 .hist-box:not(.is-open) .hist-body { display: none; }
 .hist-body {
   padding: 10px 12px 12px; border-top: 1px solid color-mix(in oklab, var(--ink) 7%, transparent);
-  background: color-mix(in oklab, var(--card) 55%, var(--well));
+  background: color-mix(in oklab, var(--card) 65%, var(--well));
 }
 .hist-list { display: grid; gap: 12px; }
 .hist-turn { display: grid; gap: 6px; padding-top: 10px; }
@@ -671,15 +670,18 @@
 
 /* 用户问句附带的系统注入上下文：抽离蓝色用户气泡，独立默认收起在问句与中间链路之间。 */
 .user-ctx { padding-left: 28px; scroll-margin-top: 90px; transition: opacity 180ms ease; }
-.uctx-card {
-  border-radius: var(--r-well); background: var(--well); overflow: hidden;
-  transition: background var(--snap), box-shadow var(--snap);
+.uctx-card { transition: background var(--snap), border-color var(--snap); }
+.user-ctx.is-open > .uctx-card {
+  border-radius: var(--r-well); background: color-mix(in oklab, var(--well) 70%, transparent);
+  border: 1px solid color-mix(in oklab, var(--ink) 7%, transparent);
+  overflow: hidden;
 }
 .uctx-head {
-  display: flex; align-items: center; gap: 8px; width: 100%; min-height: 34px; padding: 6px 12px;
-  text-align: left; font-size: var(--fs-small); color: var(--ink-2);
+  display: flex; align-items: center; gap: 7px; width: 100%; min-height: 28px; padding: 4px 6px;
+  border-radius: 8px; text-align: left; font-size: var(--fs-meta); color: var(--muted);
   transition: background var(--snap), color var(--snap);
 }
+.user-ctx.is-open > .uctx-card > .uctx-head { padding: 6px 10px; border-radius: 0; }
 .uctx-head:hover { background: var(--hover); color: var(--ink); }
 .uctx-title { font-weight: var(--w-medium); color: var(--ink-2); white-space: nowrap; }
 .uctx-badge.is-att {
@@ -689,7 +691,7 @@
 .uctx-meta { font-size: var(--fs-meta); color: var(--muted); white-space: nowrap; }
 .uctx-head .evs, .uctx-sec-head .evs, .uctx-sub-head .evs { display: inline-flex; gap: 4px; align-items: center; }
 .uctx-head .evs i, .uctx-sec-head .evs i, .uctx-sub-head .evs i { width: 10px; height: 10px; border-radius: 2px; background: var(--c); }
-.uctx-act { margin-left: auto; font-size: var(--fs-meta); color: var(--muted); white-space: nowrap; }
+.uctx-act { margin-left: auto; font-size: var(--fs-meta); color: var(--faint); white-space: nowrap; }
 .uctx-head:hover .uctx-act, .uctx-sub-head:hover .uctx-act { color: var(--accent); }
 .uctx-body { display: grid; gap: 10px; padding: 2px 12px 12px; border-top: 1px solid var(--well-2); }
 .uctx-sec { display: grid; gap: 6px; padding-top: 8px; min-width: 0; }
@@ -715,31 +717,26 @@
 
 /* ---------------------------------------------------------------- compact folds (unified) */
 /* 版本对比与多轮上下文共用统一折叠条与圆角徽章箭头：状态一致、视觉轻盈。 */
-.fold-card {
-  width: 100%; border-radius: var(--r-well); background: var(--well);
+.fold-card { width: 100%; transition: background var(--snap), border-color var(--snap); }
+.traj-fold:not(.is-collapsed) > .fold-card {
+  border-radius: var(--r-well); background: color-mix(in oklab, var(--well) 65%, transparent);
   border: 1px solid color-mix(in oklab, var(--ink) 7%, transparent);
-  overflow: hidden; transition: background var(--snap), border-color var(--snap);
-}
-.fold-card.is-empty {
-  background: color-mix(in oklab, var(--well) 65%, transparent);
-  border-color: color-mix(in oklab, var(--ink) 5%, transparent);
+  overflow: hidden;
 }
 .fold-bar {
-  display: flex; align-items: center; gap: 8px; width: 100%; min-height: 34px; padding: 6px 12px;
-  border: 0; background: none; text-align: left; font: inherit; font-size: var(--fs-small); color: var(--ink-2);
+  display: flex; align-items: center; gap: 7px; width: 100%; min-height: 28px; padding: 4px 6px;
+  border: 0; border-radius: 8px; background: none; text-align: left; font: inherit; font-size: var(--fs-meta); color: var(--muted);
   cursor: pointer; transition: background var(--snap), color var(--snap);
 }
+.traj-fold:not(.is-collapsed) > .fold-card > .fold-bar { padding: 6px 10px; border-radius: 0; }
 .fold-bar:hover:not(.is-static) { background: var(--hover); color: var(--ink); }
 .fold-bar.is-static { cursor: default; color: var(--muted); }
 .fold-bar-title { font-weight: var(--w-medium); color: var(--ink-2); white-space: nowrap; }
 .fold-bar.is-static .fold-bar-title { color: var(--muted); }
-.fold-bar-badge {
-  display: inline-flex; align-items: center; height: 18px; padding: 0 7px; border-radius: var(--r-chip);
-  background: var(--well-2); color: var(--muted); font-size: var(--fs-micro); font-weight: var(--w-medium); white-space: nowrap;
-}
+.fold-bar-badge { color: var(--muted); font-size: var(--fs-meta); white-space: nowrap; }
 .fold-bar .evs { display: inline-flex; gap: 4px; align-items: center; }
 .fold-bar .evs i { width: 10px; height: 10px; border-radius: 2px; background: var(--c); }
-.fold-bar-act { margin-left: auto; font-size: var(--fs-meta); color: var(--muted); white-space: nowrap; }
+.fold-bar-act { margin-left: auto; font-size: var(--fs-meta); color: var(--faint); white-space: nowrap; }
 .fold-bar:hover:not(.is-static) .fold-bar-act { color: var(--accent); }
 .fold-head {
   display: inline-flex; align-items: center; gap: 6px; width: fit-content;
@@ -749,9 +746,9 @@
 }
 .fold-head:hover { color: var(--ink); }
 .fold-caret {
-  position: relative; flex: none; width: 18px; height: 18px; border-radius: 5px;
+  position: relative; flex: none; width: 16px; height: 16px; border-radius: 5px;
   display: inline-flex; align-items: center; justify-content: center;
-  color: var(--muted); background: color-mix(in oklab, var(--ink) 5%, transparent);
+  color: var(--muted); background: transparent;
   transition: background var(--snap), color var(--snap);
 }
 .fold-caret::before {
@@ -761,7 +758,7 @@
   transition: transform var(--snap);
 }
 .fold-caret.is-disabled::before {
-  width: 6px; height: 1.5px; border: 0; background: currentColor; transform: none; opacity: 0.45;
+  width: 7px; height: 1.5px; border: 0; background: currentColor; transform: none; opacity: 0.4;
 }
 .fold-bar:hover:not(.is-static) .fold-caret,
 .uctx-head:hover .fold-caret,
@@ -785,6 +782,7 @@
 .traj-fold-head { margin: 0; }
 .traj-fold.is-collapsed .traj-fold-body { display: none; }
 .traj-fold-body {
+  display: grid; gap: 10px;
   padding: 10px 12px 12px; border-top: 1px solid color-mix(in oklab, var(--ink) 7%, transparent);
   background: var(--card);
 }

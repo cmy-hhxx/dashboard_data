@@ -1020,9 +1020,9 @@ function renderIn() {
       </div>
       ${hasChat(D) || rounds.length > 1 ? `<div class="trace-tabs" id="${prefix}ttabs">${traceTabsInner(rounds, D)}</div>` : ""}`}
       ${versionTabs()}
-      <div id="${prefix}ovBox" class="ov-box"></div>
+      ${compareFolds ? "" : `<div id="${prefix}ovBox" class="ov-box"></div>`}
       <div id="${prefix}sumBox">${summaryInner(D)}</div>
-      <div id="${prefix}ov" class="ov-grid"></div>
+      ${compareFolds ? "" : `<div id="${prefix}ov" class="ov-grid"></div>`}
     </div>`;
   $$(`#${prefix}vtabs .pill`, root).forEach((b) => b.addEventListener("click", () => ctx.navigate({ case: b.dataset.k, p: null })));
   if (D.input.missing) {
@@ -1045,8 +1045,10 @@ function renderMissingState() {
   stl.classList.toggle("is-multi-turn", historyTurns.length > 0);
   stl.innerHTML = `${hist}<div class="empty">无评测输入</div>${bandToggleHTML()}`;
   markProse(stl);
-  $(`#${prefix}ov`, root).innerHTML = "";
-  $(`#${prefix}ovBox`, root).innerHTML = "";
+  const ovEl = $(`#${prefix}ov`, root);
+  if (ovEl) ovEl.innerHTML = "";
+  const ovBoxEl = $(`#${prefix}ovBox`, root);
+  if (ovBoxEl) ovBoxEl.innerHTML = "";
   enter();
   scheduleThreadsCompensate();
 }
@@ -2272,7 +2274,7 @@ function renderOut() {
               <span class="fold-caret is-disabled" aria-hidden="true"></span>
               <span class="fold-bar-title fold-k">轨迹</span>
               <span class="fold-bar-badge">暂无 compact 输出</span>
-              <span class="fold-bar-act">—</span>
+              <span class="fold-bar-act">暂无</span>
             </div>
           </div>
         </div>`
@@ -2283,13 +2285,21 @@ function renderOut() {
             <button type="button" class="fold-bar traj-fold-head" data-traj-fold aria-expanded="${S.folds.traj}">
               <span class="fold-caret" aria-hidden="true"></span>
               <span class="fold-bar-title fold-k">轨迹</span>
-              <span class="fold-bar-badge">链路概览</span>
+              <span class="fold-bar-badge">概览与链路</span>
               <span class="fold-bar-act">${S.folds.traj ? "收起" : "展开"}</span>
             </button>
-            <div class="traj-fold-body">${flow}</div>
+            <div class="traj-fold-body">
+              <div id="${prefix}ovBox" class="ov-box"></div>
+              <div id="${prefix}ov" class="ov-grid"></div>
+              ${flow}
+            </div>
           </div>
         </div>`
       : `<div class="out">${flow}</div>`;
+  if (compareFolds && hasCompact) {
+    renderOverviewItems();
+    renderOverview();
+  }
   $(`#${prefix}sattr`, root).innerHTML = `<div class="out">${attrHTML(D)}</div>`;
   const anatomy = $(`#${prefix}sanatomy`, root);
   anatomy?.classList.toggle("is-traj-collapsed", compareFolds && hasCompact && !S.folds.traj);
@@ -2530,6 +2540,14 @@ function onOutClick(e) {
     const i = t.dataset.tip.indexOf("|");
     return `<div class="t-head">${esc(t.dataset.tip.slice(0, i))}</div><div style="max-width:300px;white-space:normal;line-height:1.6">${esc(t.dataset.tip.slice(i + 1))}</div>`;
   });
+  if (compareFolds) {
+    wireCmapPan($(`#${prefix}sout`, root));
+    bindTips($(`#${prefix}sout`, root), (t) => {
+      if ((!t.closest(".cmap") && !t.closest(".sp")) || !t.dataset.tip) return null;
+      const i = t.dataset.tip.indexOf("|");
+      return `<div class="t-head">${esc(t.dataset.tip.slice(0, i))}</div><div style="max-width:300px;white-space:normal;line-height:1.6">${esc(t.dataset.tip.slice(i + 1))}</div>`;
+    });
+  }
   wireThreads();
 
   return {

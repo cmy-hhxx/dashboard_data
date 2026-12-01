@@ -730,6 +730,7 @@ function applyLayout() {
   if (!bench || !list) return;
   bench.classList.toggle("is-list-off", C.listOff);
   list.classList.toggle("is-collapsed", C.listOff);
+  alignCompareHeads($("#cmppanes", C.root));
 }
 
 const VERIFY_ICON = `<svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true"><path d="M3.5 8.5 6.5 11.5 12.5 4.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
@@ -1106,6 +1107,21 @@ function afterSession(round, pair, ref) {
   };
 }
 
+function alignCompareHeads(panes) {
+  if (!panes) return;
+  const row = panes.querySelector(".compare-side-row");
+  if (!row) return;
+  const heads = [...row.querySelectorAll(":scope > .compare-side:not(.is-gap) .sample-head")];
+  heads.forEach((h) => { h.style.minHeight = ""; });
+  if (row.classList.contains("is-single") || heads.length < 2) return;
+  requestAnimationFrame(() => {
+    if (!row.isConnected) return;
+    heads.forEach((h) => { h.style.minHeight = ""; });
+    const maxH = Math.max(...heads.map((h) => h.getBoundingClientRect().height));
+    if (maxH > 0) heads.forEach((h) => { h.style.minHeight = `${Math.ceil(maxH)}px`; });
+  });
+}
+
 async function paintSides(round, pair) {
   const panes = $("#cmppanes", C.root);
   const sidesKey = `${C.sides.b ? 1 : 0}${C.sides.a ? 1 : 0}${C.sides.g ? 1 : 0}`;
@@ -1185,6 +1201,7 @@ async function paintSides(round, pair) {
   wireSyncScroll();
   await Promise.all(jobs);
   if (token !== C.token) return;
+  alignCompareHeads(panes);
 }
 
 let abEscDoc = null;
