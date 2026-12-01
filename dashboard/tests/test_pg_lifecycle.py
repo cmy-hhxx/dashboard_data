@@ -384,5 +384,59 @@ class PGBuildAndBenchLifecycleTests(unittest.TestCase):
             self.assertEqual([r["tid"] for r in aime_samples], ["t1"])
 
 
+class PGABHistoryExtractionTests(unittest.TestCase):
+    def test_extract_history_turns_and_schema_rebuild(self):
+        msgs = [
+            {"role": "user", "content": "[2026-11-30T08:33:47-05:00] Turn 1 Q\n\n--- ---\n# Context (internal)\nKYC"},
+            {"role": "assistant", "content": "intermediate draft"},
+            {"role": "assistant", "content": "Turn 1 Final Answer"},
+            {"role": "user", "content": "[2026-11-30T08:40:25-05:00] Current Q"},
+        ]
+        turns = pg_backend._extract_history_turns(msgs, current_question="[2026-11-30T08:40:25-05:00] Current Q")
+        self.assertEqual(turns, [{
+            "q": "Turn 1 Q",
+            "a": "Turn 1 Final Answer",
+            "ts": "2026-11-30T08:33:47-05:00",
+        }])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ab_dir = root / "ab_samples"
+            (ab_dir / "round1").mkdir(parents=True)
+            stale_path = ab_dir / "round1" / "before-1.json"
+            stale_path.write_text(json.dumps({"question": "Current Q"}), encoding="utf-8")
+            ts_old = datetime(2026, 11, 20, 0, 0, 0, tzinfo=timezone.utc)
+
+            def router(sql, params):
+                if "FROM public.ab_rounds r" in sql:
+                    return [{
+                        "product": "aime", "model": "aime_expert", "released_at": date(2026, 11, 27),
+                        "candidate_id": 1, "candidate_key": "before", "source_mode": "slice",
+                        "source_trace_id": "t1", "target_extra": {"history_messages": msgs[:-1]},
+                        "case_id": 10, "side_trace_id": "t1", "updated_at": ts_old,
+                        "linked_input_id": None, "linked_output_id": None,
+                        "in_path": "in.zst", "input_offset": 0, "input_len": 10,
+                        "attr_path": "attr.zst", "attr_offset": 0, "attr_len": 10,
+                        "comp_path": None, "compact_offset": None, "compact_len": None,
+                        "hr_path": None, "hr_offset": None, "hr_len": None,
+                    }]
+                return []
+
+            def fake_pread(path, offset, length):
+                if str(path).endswith("attr.zst"):
+                    return {"session_meta": {"trace_id": "t1", "session_id": "s1"}, "turns": []}
+                return {"traces": [{"trace_id": "t1", "messages": [{"role": "user", "content": "Current Q"}]}]}
+
+            cfg = mock.MagicMock(data_root=root)
+            with mock.patch.object(pg_backend, "_load_pg_config", return_value=cfg), \
+                 mock.patch.object(pg_backend, "_ensure_pg", return_value=(None, lambda cfg, app_name="": _FakeConn(router, []), None, fake_pread)):
+                builder = pg_backend.PGABDetailBuilder(ab_dir)
+                out_path = builder.ensure("round1", "before-1")
+                self.assertEqual(out_path, stale_path)
+                payload = json.loads(out_path.read_text(encoding="utf-8"))
+                self.assertEqual(payload["_v"], pg_backend._AB_DETAIL_SCHEMA_VERSION)
+                self.assertEqual(payload["history"], turns)
+
+
 if __name__ == "__main__":
     unittest.main()

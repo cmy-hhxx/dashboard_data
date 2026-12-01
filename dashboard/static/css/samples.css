@@ -548,17 +548,61 @@
 .timeline.is-multi-turn .msg.k-user .msg-body { width: 100%; max-width: none; justify-self: stretch; }
 .turn-sep {
   display: flex; align-items: center; gap: 8px;
-  padding-left: 28px; margin: 14px 0 4px;
+  padding-left: 28px; margin: 12px 0 6px;
 }
-.turn-sep.is-first { margin-top: 2px; }
+.turn-sep.is-first { margin-top: 8px; }
 .turn-sep-tag {
-  flex: none; padding: 1px 7px; border-radius: var(--r-chip);
+  flex: none; padding: 1px 8px; border-radius: var(--r-chip);
   background: var(--well-2); color: var(--ink-2);
   font-size: var(--fs-micro); font-weight: var(--w-medium); line-height: 1.5; white-space: nowrap;
 }
 .turn-sep-line {
   flex: 1 1 auto; height: 1px;
   background: color-mix(in oklab, var(--ink) 8%, transparent);
+}
+/* 多轮前置对话上下文：前几轮只保留干净的 QA 对，默认收起包在一起，使两侧当前被评测轮对齐。 */
+.hist-box { padding-left: 28px; }
+.hist-card {
+  border-radius: var(--r-well); background: var(--well);
+  border: 1px solid color-mix(in oklab, var(--ink) 7%, transparent);
+  overflow: hidden; transition: background var(--snap), border-color var(--snap);
+}
+.hist-head {
+  display: flex; align-items: center; gap: 8px; width: 100%; min-height: 34px; padding: 7px 12px;
+  text-align: left; font-size: var(--fs-small); color: var(--ink-2);
+  transition: background var(--snap), color var(--snap);
+}
+.hist-head:hover { background: var(--hover); color: var(--ink); }
+.hist-head[aria-expanded="true"] .fold-caret { transform: rotate(90deg); }
+.hist-title { font-weight: var(--w-medium); color: var(--ink-2); white-space: nowrap; }
+.hist-badge {
+  display: inline-flex; align-items: center; height: 18px; padding: 0 7px; border-radius: var(--r-chip);
+  background: var(--well-2); color: var(--muted); font-size: var(--fs-micro); font-weight: var(--w-medium); white-space: nowrap;
+}
+.hist-head .evs { display: inline-flex; gap: 4px; align-items: center; }
+.hist-head .evs i { width: 10px; height: 10px; border-radius: 2px; background: var(--c); }
+.hist-act { margin-left: auto; font-size: var(--fs-meta); color: var(--muted); white-space: nowrap; }
+.hist-head:hover .hist-act { color: var(--accent); }
+.hist-box:not(.is-open) .hist-body { display: none; }
+.hist-body {
+  padding: 10px 12px 12px; border-top: 1px solid color-mix(in oklab, var(--ink) 7%, transparent);
+  background: color-mix(in oklab, var(--card) 55%, var(--well));
+}
+.hist-list { display: grid; gap: 12px; }
+.hist-turn { display: grid; gap: 6px; padding-top: 10px; }
+.hist-turn:first-child { padding-top: 0; }
+.hist-turn + .hist-turn { border-top: 1px dashed color-mix(in oklab, var(--ink) 12%, transparent); }
+.hist-turn-meta { display: flex; align-items: center; gap: 8px; }
+.hist-turn-tag {
+  display: inline-flex; align-items: center; height: 18px; padding: 0 7px; border-radius: var(--r-chip);
+  background: var(--well-2); color: var(--ink-2); font-size: var(--fs-micro); font-weight: var(--w-medium);
+}
+.hist-q, .hist-a { grid-template-columns: minmax(0, 1fr); padding-left: 0; }
+.hist-q .msg-body, .hist-a .msg-body { width: 100%; max-width: none; justify-self: stretch; border-radius: 10px; }
+.hist-q .msg-body { padding: 8px 12px; }
+.hist-a .msg-body {
+  padding: 9px 12px; background: var(--card);
+  border: 1px solid color-mix(in oklab, var(--ink) 7%, transparent); box-shadow: none;
 }
 /* Round / sample switch: the three columns settle in together. */
 .anatomy.is-enter > .traj, .anatomy.is-enter > .timeline { animation: rise 320ms cubic-bezier(0.16, 1, 0.3, 1) both; }
@@ -586,11 +630,9 @@
 .msg-top .mname { color: var(--ink-2); }
 .msg-ts {
   grid-column: 3; justify-self: start;
-  display: inline-flex; align-items: center; height: 18px; padding: 0 6px;
-  border-radius: var(--r-chip); background: var(--card); color: var(--accent);
-  font-size: var(--fs-micro); font-weight: var(--w-medium); line-height: 1; white-space: nowrap;
+  display: inline-flex; align-items: center; height: 18px; padding: 0;
+  color: var(--accent); font-size: var(--fs-micro); font-weight: var(--w-medium); line-height: 1; white-space: nowrap;
 }
-:root[data-mode="dark"] .msg-ts { background: var(--lift); }
 .msg-top .dur { grid-column: 5; justify-self: end; white-space: nowrap; }
 .msg-top .toggle { grid-column: 6; min-width: 4.4em; padding: 0 6px; text-align: right; color: var(--muted); font-size: var(--fs-meta); white-space: nowrap; }
 .msg-top .toggle:hover { color: var(--accent); }

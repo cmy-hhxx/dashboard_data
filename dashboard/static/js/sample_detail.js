@@ -422,6 +422,96 @@ export function roundQuestionOf(D, traceIndex = 0, sessionView = false) {
   return String(D?.question || "").replace(USER_STAMP_RE, "").trim();
 }
 
+const isHistoryContentBlock = (b) => {
+  if (!b || isContextBlock(b)) return false;
+  if (b.l === "think" || b.l === "thinking" || (b.l && b.l.startsWith("call:"))) return false;
+  if (b.f === "call") return false;
+  const text = (b.x || []).filter((x) => typeof x === "string").join("").trim();
+  const bare = text.replace(/^```(?:json)?\s*/i, "").replace(/```$/, "").trim();
+  return !!(bare && !["[]", "{}", "null"].includes(bare));
+};
+
+export function extractTurnHistory(D, t = 0, messages = []) {
+  const msgs = Array.isArray(messages) ? messages : [];
+  const uIdxs = [];
+  msgs.forEach((m, i) => { if (m?.k === "user") uIdxs.push(i); });
+  if (uIdxs.length > 1) {
+    const lastUserIdx = uIdxs[uIdxs.length - 1];
+    const historyTurns = [];
+    for (let k = 0; k < uIdxs.length - 1; k += 1) {
+      const start = uIdxs[k];
+      const end = uIdxs[k + 1];
+      const um = msgs[start];
+      const q = (um?.blocks || [])
+        .filter((b) => !isContextBlock(b))
+        .map((b) => (b.x || []).filter((x) => typeof x === "string").join(""))
+        .join("\n")
+        .replace(USER_STAMP_RE, "")
+        .trim();
+      const ts = userMessageTime(D, t, um);
+      let aIdx = null;
+      let aMsg = null;
+      for (let i = end - 1; i > start; i -= 1) {
+        const cand = msgs[i];
+        if (!cand || cand.k !== "answer") continue;
+        if ((cand.blocks || []).some(isHistoryContentBlock)) {
+          aIdx = i;
+          aMsg = cand;
+          break;
+        }
+      }
+      if (aMsg == null) {
+        for (let i = end - 1; i > start; i -= 1) {
+          const cand = msgs[i];
+          if (!cand || cand.k !== "llm") continue;
+          if ((cand.blocks || []).some(isHistoryContentBlock)) {
+            aIdx = i;
+            aMsg = cand;
+            break;
+          }
+        }
+      }
+      const a = aMsg
+        ? (aMsg.blocks || [])
+          .filter(isHistoryContentBlock)
+          .map((b) => (b.x || []).filter((x) => typeof x === "string").join("").trim())
+          .filter(Boolean)
+          .join("\n\n")
+        : "";
+      historyTurns.push({
+        turnNo: k + 1,
+        q,
+        ts,
+        a,
+        qIdx: start,
+        aIdx,
+        aMsg,
+        startIdx: start,
+        endIdx: end,
+      });
+    }
+    return { historyTurns, activeStartIdx: lastUserIdx, source: "trace" };
+  }
+  const ext = Array.isArray(D?.history) ? D.history : [];
+  if (ext.length) {
+    const historyTurns = ext
+      .map((h, k) => ({
+        turnNo: k + 1,
+        q: String(h?.q || "").replace(USER_STAMP_RE, "").trim(),
+        ts: h?.ts ? formatMessageTime(h.ts, D?.product) : null,
+        a: String(h?.a || "").trim(),
+        qIdx: null,
+        aIdx: null,
+        aMsg: null,
+        startIdx: -1,
+        endIdx: -1,
+      }))
+      .filter((h) => h.q || h.a);
+    return { historyTurns, activeStartIdx: 0, source: "external" };
+  }
+  return { historyTurns: [], activeStartIdx: 0, source: "none" };
+}
+
 export function sortSessionRows(rows) {
   return (rows || []).slice().sort((a, b) =>
     String(a.d || "").localeCompare(String(b.d || "")) ||
@@ -495,7 +585,7 @@ export function createSampleDetail(host, ctxArg, opts = {}) {
   const S = {
     product: opts.product, prod: opts.prod, all: opts.sessions || [],
     cache: new Map(), loadSeq: 0, roundSeq: 0, D: null, sessionKey: null, session: null,
-    round: 0, trace: 0, turn: 0, cturn: 0, sessionView: false, tabPage: 0, open: new Set(), openCtx: new Set(), openCtxSub: new Set(), blockPages: new Map(),
+    round: 0, trace: 0, turn: 0, cturn: 0, sessionView: false, tabPage: 0, open: new Set(), openCtx: new Set(), openCtxSub: new Set(), openHistory: false, blockPages: new Map(),
     folds: { traj: true, chain: false, ...(opts.folds || {}) }, closedAnswers: new Set(),
     active: null, bandOpen: false, traceMiss: null,
   };
@@ -614,6 +704,7 @@ async function loadSession(session, focusSlug, focusTrace, sev) {
     S.open = new Set();
     S.openCtx = new Set();
     S.openCtxSub = new Set();
+    S.openHistory = false;
     S.blockPages = new Map();
     S.active = null;
     renderIn();
@@ -674,6 +765,7 @@ async function loadSession(session, focusSlug, focusTrace, sev) {
   S.open = new Set();
   S.openCtx = new Set();
   S.openCtxSub = new Set();
+  S.openHistory = false;
   S.blockPages = new Map();
   S.active = null;
   renderIn();
@@ -751,6 +843,7 @@ function selectRound(i, { scroll = true } = {}) {
       S.open = new Set();
       S.openCtx = new Set();
       S.openCtxSub = new Set();
+      S.openHistory = false;
       S.blockPages = new Map();
       S.active = null;
       syncTraceParam();
@@ -936,7 +1029,12 @@ const bandToggleHTML = () => `<button type="button" class="band-more band-toggle
 /* 没有评测输入（这一组只评测过、输入没落盘）时中间列的空态。
    换轮 / 从 session 总评切回来都要回到它，不能把上一屏的内容留在那儿。 */
 function renderMissingState() {
-  $(`#${prefix}stl`, root).innerHTML = `<div class="empty">无评测输入</div>${bandToggleHTML()}`;
+  const { historyTurns } = extractTurnHistory(S.D, 0, []);
+  const hist = historyTurns.length ? historyBoxHTML(0, historyTurns) : "";
+  const stl = $(`#${prefix}stl`, root);
+  stl.classList.toggle("is-multi-turn", historyTurns.length > 0);
+  stl.innerHTML = `${hist}<div class="empty">无评测输入</div>${bandToggleHTML()}`;
+  markProse(stl);
   $(`#${prefix}ov`, root).innerHTML = "";
   $(`#${prefix}ovBox`, root).innerHTML = "";
   enter();
@@ -1026,8 +1124,8 @@ function renderTrace() {
   renderOverview();
   const stl = $(`#${prefix}stl`, root);
   const msgs = tr.messages || [];
-  const multiTurn = msgs.filter((m) => m.k === "user").length > 1;
-  stl.classList.toggle("is-multi-turn", multiTurn);
+  const { historyTurns } = extractTurnHistory(D, S.trace, msgs);
+  stl.classList.toggle("is-multi-turn", historyTurns.length > 0);
   stl.innerHTML = timelineHTML(S.trace, msgs, {
     chainFold: compareFolds, chainCollapsed: !S.folds.chain,
   }) || `<div class="empty">该轮没有消息</div>`;
@@ -1052,17 +1150,116 @@ function enter() {
    链路在自己的盒子里滚，用户问句和最终回答始终留在盒子的上下。 */
 const CHAIN_KINDS = new Set(["user", "answer"]);
 
-const turnSepHTML = (turnIdx) => `<div class="turn-sep${turnIdx === 0 ? " is-first" : ""}" role="separator" aria-label="第 ${turnIdx + 1} 轮">
-  <span class="turn-sep-tag num">第 ${turnIdx + 1} 轮</span>
+const turnSepHTML = (turnIdx, label = "") => `<div class="turn-sep${turnIdx === 0 ? " is-first" : ""}" role="separator" aria-label="${esc(label || `第 ${turnIdx + 1} 轮`)}">
+  <span class="turn-sep-tag num">${esc(label || `第 ${turnIdx + 1} 轮`)}</span>
   <span class="turn-sep-line" aria-hidden="true"></span>
 </div>`;
+
+function historyTurnQHTML(t, turn) {
+  const D = S.D;
+  const m = turn.qIdx != null ? D?.input?.traces?.[t]?.messages?.[turn.qIdx] : null;
+  const ts = turn.ts;
+  const tsHTML = ts ? `<span class="msg-ts num" title="${esc(ts.title)}">${esc(ts.label)}</span>` : "";
+  const idAttr = turn.qIdx != null ? ` id="${prefix}m-${t}-${turn.qIdx}" data-key="${t}:${turn.qIdx}"` : "";
+  const evIds = m ? (m.ev || []).filter((e) => !isCtxEvidence(D?.evidence?.[e])) : [];
+  const sevs = evSevs(evIds);
+  let body = "";
+  if (m && turn.qIdx != null) {
+    const blocks = (m.blocks || [])
+      .map((b, bi) => ({ b, bi }))
+      .filter(({ b }) => !isContextBlock(b) && isHistoryContentBlock(b));
+    body = blocks.map(({ b, bi }) => `<div class="blk" data-blk="${t}:${turn.qIdx}:${bi}">${pieceHTML(t, turn.qIdx, bi, b, "user")}</div>`).join("");
+  }
+  if (!body && turn.q) {
+    body = `<div class="blk">${renderContent(turn.q, "text")}</div>`;
+  }
+  return `<div class="hist-q msg k-user"${idAttr}>
+    <div class="msg-body">
+      <div class="msg-top">
+        <span class="who">用户</span>
+        ${turn.qIdx != null ? `<span class="num idx faint">#${turn.qIdx}</span>` : "<span></span>"}
+        ${tsHTML || "<span></span>"}
+        <span></span><span></span>
+        <span class="evs">${sevs.map((s) => `<i style="--c:${sevColor(s)}" title="${s} 证据"></i>`).join("")}</span>
+      </div>
+      ${body || `<div class="blk faint">（空提问）</div>`}
+    </div>
+  </div>`;
+}
+
+function historyTurnAHTML(t, turn) {
+  const m = turn.aMsg;
+  const idAttr = turn.aIdx != null ? ` id="${prefix}m-${t}-${turn.aIdx}" data-key="${t}:${turn.aIdx}"` : "";
+  const sevs = m ? evSevs(m.ev || []) : [];
+  let body = "";
+  if (m && turn.aIdx != null) {
+    const blocks = (m.blocks || []).map((b, bi) => ({ b, bi })).filter(({ b }) => isHistoryContentBlock(b));
+    body = blocks.map(({ b, bi }) => `<div class="blk" data-blk="${t}:${turn.aIdx}:${bi}">${pieceHTML(t, turn.aIdx, bi, b, "answer")}</div>`).join("");
+  }
+  if (!body && turn.a) {
+    body = `<div class="blk">${renderContent(turn.a, "md")}</div>`;
+  }
+  return `<div class="hist-a msg k-answer"${idAttr}>
+    <div class="msg-body">
+      <div class="msg-top">
+        <span class="who">回答</span>
+        ${turn.aIdx != null ? `<span class="num idx faint">#${turn.aIdx}</span>` : "<span></span>"}
+        <span></span><span></span><span></span>
+        <span class="evs">${sevs.map((s) => `<i style="--c:${sevColor(s)}" title="${s} 证据"></i>`).join("")}</span>
+      </div>
+      ${body || `<div class="blk faint">（该轮无助手回答）</div>`}
+    </div>
+  </div>`;
+}
+
+function historyBoxHTML(t, historyTurns) {
+  if (!historyTurns || !historyTurns.length) return "";
+  const open = !!S.openHistory;
+  const evIds = [];
+  const minTurnStart = historyTurns[0].startIdx;
+  const maxTurnEnd = historyTurns[historyTurns.length - 1].endIdx;
+  if (minTurnStart >= 0 && maxTurnEnd > minTurnStart) {
+    (S.D?.evidence || []).forEach((ev, eid) => {
+      if (ev && ev.t === t && ev.m != null && ev.m >= minTurnStart && ev.m < maxTurnEnd) {
+        evIds.push(eid);
+      }
+    });
+  }
+  const sevs = evSevs(evIds);
+  const itemsHTML = historyTurns.map((turn) => `
+    <div class="hist-turn" data-hist-turn="${turn.turnNo}">
+      <div class="hist-turn-meta">
+        <span class="hist-turn-tag num">第 ${turn.turnNo} 轮</span>
+      </div>
+      ${historyTurnQHTML(t, turn)}
+      ${historyTurnAHTML(t, turn)}
+    </div>`).join("");
+  return `<div class="hist-box${open ? " is-open" : ""}" id="${prefix}hist-${t}">
+    <div class="hist-card">
+      <button type="button" class="hist-head" data-hist-toggle aria-expanded="${open}">
+        <span class="fold-caret" aria-hidden="true"></span>
+        <span class="hist-title">前 ${historyTurns.length} 轮对话上下文</span>
+        <span class="hist-badge num">${historyTurns.length} 轮 QA</span>
+        <span class="evs">${sevs.map((s) => `<i style="--c:${sevColor(s)}" title="${s} 证据"></i>`).join("")}</span>
+        <span class="hist-act">${open ? "收起" : "展开"}</span>
+      </button>
+      <div class="hist-body"><div class="hist-list">${itemsHTML}</div></div>
+    </div>
+  </div>`;
+}
 
 function timelineHTML(t, messages, ui = {}) {
   const out = [];
   let run = [];
   let pending = [];   // 出现在第一条对话消息之前的 system 之类：挂起来，等问句出来后并入它下面的链路
-  const multiTurn = messages.filter((m) => m.k === "user").length > 1;
-  let turnIdx = 0;
+  const { historyTurns, activeStartIdx } = S.sessionView
+    ? { historyTurns: [], activeStartIdx: 0 }
+    : extractTurnHistory(S.D, t, messages);
+  if (historyTurns.length) {
+    out.push(historyBoxHTML(t, historyTurns));
+    out.push(turnSepHTML(0, `当前第 ${historyTurns.length + 1} 轮`));
+  }
+  let sawActiveChain = false;
   const flush = () => {
     if (!run.length) return;
     const head = ui.chainFold
@@ -1082,14 +1279,12 @@ function timelineHTML(t, messages, ui = {}) {
     </div>`);
     run = [];
   };
-  messages.forEach((m, i) => {
+  for (let i = activeStartIdx; i < messages.length; i += 1) {
+    const m = messages[i];
     if (CHAIN_KINDS.has(m.k)) {
       flush();
-      if (multiTurn && m.k === "user") {
-        out.push(turnSepHTML(turnIdx));
-        turnIdx += 1;
-      }
       out.push(msgHTML(t, i, m));
+      sawActiveChain = true;
       if (m.k === "user" && !S.sessionView) {
         const uctx = userCtxHTML(t, i, m);
         if (uctx) out.push(uctx);
@@ -1099,12 +1294,12 @@ function timelineHTML(t, messages, ui = {}) {
         run = pending;
         pending = [];
       }
-    } else if (!out.length) {
+    } else if (!sawActiveChain) {
       pending.push(i);
     } else {
       run.push(i);
     }
-  });
+  }
   if (pending.length) run = pending.concat(run);
   flush();
   return out.join("");
@@ -1163,7 +1358,7 @@ function msgHTML(t, i, m) {
   const userTs = m.k === "user" ? userMessageTime(D, t, m) : null;
   const tsHTML = userTs ? `<span class="msg-ts num" title="${esc(userTs.title)}">${esc(userTs.label)}</span>` : "";
   const who = KIND[m.k] || m.k;
-  const firstUser = t === 0 ? S.D.input.traces[0].messages.findIndex((x) => x.k === "user") : -1;
+  const firstUser = t === 0 ? (S.D?.input?.traces?.[0]?.messages?.findIndex((x) => x.k === "user") ?? -1) : -1;
   const trans = t === 0 && i === firstUser && S.D.question_zh && S.D.question_zh !== S.D.question ? S.D.question_zh : "";
   const body = blockHTML(t, i, m, hasCtx);
   const hasBody = body || trans;
@@ -1446,8 +1641,17 @@ function rerenderMsg(t, i) {
   if (!msg) return;
   const el = $(`#${prefix}m-${t}-${i}`, root);
   if (el) {
-    el.outerHTML = msgHTML(t, i, msg);
-    markProse($(`#${prefix}m-${t}-${i}`, root));
+    const inHist = el.closest(".hist-box");
+    if (inHist) {
+      const { historyTurns } = extractTurnHistory(S.D, t, S.D?.input?.traces?.[t]?.messages || []);
+      if (historyTurns.length) {
+        inHist.outerHTML = historyBoxHTML(t, historyTurns);
+        markProse($(`#${prefix}hist-${t}`, root));
+      }
+    } else {
+      el.outerHTML = msgHTML(t, i, msg);
+      markProse($(`#${prefix}m-${t}-${i}`, root));
+    }
   }
   const uctx = $(`#${prefix}uctx-${t}-${i}`, root);
   if (uctx) {
@@ -1495,6 +1699,17 @@ function keepBand() {
 }
 
 function onInputClick(e) {
+  const histToggle = e.target.closest("[data-hist-toggle]");
+  if (histToggle) {
+    S.openHistory = !S.openHistory;
+    const box = histToggle.closest(".hist-box");
+    box?.classList.toggle("is-open", S.openHistory);
+    histToggle.setAttribute("aria-expanded", String(S.openHistory));
+    const act = $(".hist-act", histToggle);
+    if (act) act.textContent = S.openHistory ? "收起" : "展开";
+    scheduleThreadsCompensate();
+    return;
+  }
   const chainFold = e.target.closest("[data-chain-fold]");
   if (chainFold) {
     S.folds.chain = !S.folds.chain;
@@ -1662,7 +1877,24 @@ function jump(eid) {
   }
   focusEvidencePage(ev);
   rerenderMsg(ev.t, ev.m);
-  const el = $(ctxEv ? `#${prefix}uctx-${ev.t}-${ev.m}` : `#${prefix}m-${ev.t}-${ev.m}`, root);
+  const { historyTurns } = extractTurnHistory(S.D, ev.t, S.D.input?.traces?.[ev.t]?.messages || []);
+  const histHit = historyTurns.find((turn) => turn.startIdx >= 0 && ev.m >= turn.startIdx && ev.m < turn.endIdx);
+  if (histHit && !S.openHistory) {
+    S.openHistory = true;
+    const box = $(`#${prefix}hist-${ev.t}`, root);
+    if (box) {
+      box.classList.add("is-open");
+      const btn = $("[data-hist-toggle]", box);
+      if (btn) btn.setAttribute("aria-expanded", "true");
+      const act = $(".hist-act", box);
+      if (act) act.textContent = "收起";
+    }
+  }
+  let el = $(ctxEv ? `#${prefix}uctx-${ev.t}-${ev.m}` : `#${prefix}m-${ev.t}-${ev.m}`, root);
+  if (!el && histHit) {
+    el = $(`#${prefix}hist-${ev.t} [data-hist-turn="${histHit.turnNo}"] .hist-a`, root)
+      || $(`#${prefix}hist-${ev.t} [data-hist-turn="${histHit.turnNo}"]`, root);
+  }
   if (!el) { threadFocus?.(hoverPid); return; }   // 数据里点到一条这一轮没渲染出来的消息
   // 证据落在被「收起」的渐隐里时，先展开整条带：否则跳过去看到的是被遮住的步骤。
   if (underClip(el)) S.bandOpen = true;
@@ -1736,8 +1968,8 @@ function wireThreads() {
       if (isCtxEvidence(ev)) uctxs.add(`${ev.t}:${ev.m}`);
       else msgs.add(`${ev.t}:${ev.m}`);
     };
-    if (prob) prob.ev.forEach((e) => addTarget(S.D.evidence[e]));
-    const evs = new Set(prob ? prob.ev.map(String) : []);
+    if (prob) (prob.ev || []).forEach((e) => addTarget(S.D.evidence?.[e]));
+    const evs = new Set((prob?.ev || []).map(String));
     // 跳转过来的那条证据一直保持高亮：跳转后的滚动会触发 pointerleave / scroll，把悬停焦点清掉，
     // 不能因此把用户刚点开的那句话一起弄丢。
     const pin = S.active != null ? S.D && S.D.evidence[S.active] : null;
@@ -2009,35 +2241,44 @@ function drawThreads(realign = true) {
 function renderOut() {
   const D = S.D;
   if (!D) return;
+  const hasCompact = Boolean(D.compact?.turns?.length);
   const flow = compactHTML(D);
-  $(`#${prefix}sout`, root).innerHTML = compareFolds
-    ? `<div class="out traj-fold${S.folds.traj ? "" : " is-collapsed"}">
-        <button type="button" class="fold-head traj-fold-head" data-traj-fold aria-expanded="${S.folds.traj}">
-          <span class="fold-caret" aria-hidden="true"></span><span class="fold-k">轨迹</span>
-        </button>
-        <div class="traj-fold-body">${flow}</div>
-      </div>`
-    : `<div class="out">${flow}</div>`;
+  $(`#${prefix}sout`, root).innerHTML = !hasCompact
+    ? (compareFolds
+      ? `<div class="out traj-empty-note"><span class="faint">轨迹 · 暂无 compact 输出</span></div>`
+      : `<div class="out">${flow}</div>`)
+    : compareFolds
+      ? `<div class="out traj-fold${S.folds.traj ? "" : " is-collapsed"}">
+          <button type="button" class="fold-head traj-fold-head" data-traj-fold aria-expanded="${S.folds.traj}">
+            <span class="fold-caret" aria-hidden="true"></span><span class="fold-k">轨迹</span>
+          </button>
+          <div class="traj-fold-body">${flow}</div>
+        </div>`
+      : `<div class="out">${flow}</div>`;
   $(`#${prefix}sattr`, root).innerHTML = `<div class="out">${attrHTML(D)}</div>`;
-  $(`#${prefix}sanatomy`, root)?.classList.toggle("is-traj-collapsed", compareFolds && !S.folds.traj);
+  const anatomy = $(`#${prefix}sanatomy`, root);
+  anatomy?.classList.toggle("is-traj-collapsed", compareFolds && hasCompact && !S.folds.traj);
+  anatomy?.classList.toggle("is-no-traj", !compareFolds && !hasCompact);
   requestAnimationFrame(markCmapScroll);
   scheduleThreadsCompensate();
 }
 
-const evAt = (ev, multi) => (ev.m == null ? "未定位" : `${multi ? `${ev.t + 1}·` : ""}#${ev.m}`);
+const evAt = (ev, multi) => (ev?.m == null ? "未定位" : `${multi ? `${ev.t + 1}·` : ""}#${ev.m}`);
 
 function attrHTML(D) {
-  const A = D.attribution;
-  const multi = D.input.traces.length > 1;
+  const A = D.attribution || { turns: [], problems: [] };
+  const multi = (D.input?.traces?.length || 0) > 1;
   const tax = ctx.data.taxonomy;
 
   const card = (p, i) => {
     const pat = p.cl && patternOf(tax, p.cl.path);
     const evOne = (e) => {
-      const ev = D.evidence[e];
+      const ev = (D.evidence || [])[e];
+      if (!ev) return "";
       return `<button type="button" class="evbtn" data-e="${e}"${ev.m == null ? " disabled" : ""}><span class="at">${evAt(ev, multi)}</span><span class="qt">${esc(ev.q)}</span></button>`;
     };
-    const evs = p.ev.map(evOne).join("");
+    const evList = p.ev || [];
+    const evs = evList.map(evOne).join("");
     const more = [p.ph && ["现象", p.ph], p.why && ["原因", p.why], p.sevr && ["定级理由", p.sevr], p.calc && p.calc.length && ["核算", p.calc.join("\n")]].filter(Boolean);
     const comp = p.fam && p.comp && p.fam !== p.comp ? `${p.fam} › ${p.comp}` : (p.comp || p.fam || "");
     return `<article class="pcard" id="${prefix}pc-${p.id}" data-sev="${esc(p.sev || "")}" style="--c:${sevColor(p.sev)};--i:${i}">
@@ -2047,16 +2288,17 @@ function attrHTML(D) {
       ${more.length ? `<details class="pcard-more"><summary>${more.map(([k]) => k).join(" · ")}</summary><dl>${
         more.map(([k, v]) => `<dt>${k}</dt><dd${k === "核算" ? ' class="mono"' : ""}>${esc(v)}</dd>`).join("")
       }</dl></details>` : ""}
-      ${p.ev.length ? `<details class="pcard-more pcard-evidence"><summary>证据 ${p.ev.length}</summary><div class="evlist">${evs}</div></details>` : ""}</article>`;
+      ${evList.length ? `<details class="pcard-more pcard-evidence"><summary>证据 ${evList.length}</summary><div class="evlist">${evs}</div></details>` : ""}</article>`;
   };
-  const order = (ids) => ids.map((i) => A.problems[i]).sort((a, b) => SEV.indexOf(a.sev) - SEV.indexOf(b.sev));
+  const order = (ids) => (ids || []).map((i) => (A.problems || [])[i]).filter(Boolean).sort((a, b) => SEV.indexOf(a.sev) - SEV.indexOf(b.sev));
   const group = (ids, round = null) => {
     const cards = order(ids);
     if (!cards.length) return "";
     return `<section class="tgroup"${round != null ? ` id="${prefix}round-${round}" data-round="${round}"` : ""}>${cards.map(card).join("")}</section>`;
   };
+  const turns = A.turns || [];
   const turn = D.rounds?.[S.round]?.turn ?? S.turn ?? S.round;
-  const current = A.turns[Math.max(0, Math.min(turn, A.turns.length - 1))];
+  const current = turns.length ? turns[Math.max(0, Math.min(turn, turns.length - 1))] : null;
   let body = S.sessionView ? group(A.session_problems || []) : (current ? group(current.problems, S.round) : "");
   return body || `<div class="empty">${S.sessionView ? "未发现跨 trace 问题" : "本轮未发现问题"}</div>`;
 }
@@ -2090,10 +2332,11 @@ function compactParts(D, t, multi) {
   CX.forEach(([key, name, cls], ci) => {
     let prev = cls === "plan" ? -1 : null;
     (t[key] || []).forEach((x, i) => {
-      const ms = x.ev.map((e) => D.evidence[e]).filter((ev) => ev && ev.m != null).map((ev) => ev.m);
+      const evIds = x?.ev || [];
+      const ms = evIds.map((e) => (D.evidence || [])[e]).filter((ev) => ev && ev.m != null).map((ev) => ev.m);
       const pos = ms.length ? Math.min(...ms) : prev ?? (cls === "data" || cls === "art" ? Infinity : -1);
       prev = pos;
-      nodes.push({ x, name, cls, ci, i, pos, ev: x.ev.filter((e) => D.evidence[e] && D.evidence[e].m != null) });
+      nodes.push({ x, name, cls, ci, i, pos, ev: evIds.filter((e) => (D.evidence || [])[e] && (D.evidence || [])[e].m != null) });
     });
   });
   const answer = (t.components || []).find((c) => /答案|answer|合成|final/i.test(c.name || ""));

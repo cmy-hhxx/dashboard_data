@@ -2484,6 +2484,61 @@ class PGDetailBuilder:
 
 # --------------------------------------------------------------------------- PG AB Detail Builder
 
+_AB_DETAIL_SCHEMA_VERSION = 2
+
+
+def _extract_history_turns(history_messages: Any, current_question: str = "") -> list[dict[str, str]]:
+    """Extract clean QA pairs from ``ab_targets.extra['history_messages']``."""
+    if not isinstance(history_messages, list) or not history_messages:
+        return []
+    turns: list[dict[str, str]] = []
+    cur: dict[str, str] | None = None
+    for msg in history_messages:
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get("role") or msg.get("k") or "").strip().lower()
+        raw = build._extract_user_text(msg.get("content"))
+        if role == "user":
+            if cur and (cur.get("q") or cur.get("a")):
+                turns.append(cur)
+            ts = ""
+            q_body = raw
+            m_stamp = build.LF_USER_STAMP_RE.match(raw) if raw else None
+            if m_stamp:
+                ts = m_stamp.group(1)
+                q_body = m_stamp.group(2)
+            else:
+                ts = str(msg.get("ts") or msg.get("timestamp") or "").strip()
+            q = build._strip_injected_user_suffix(q_body)
+            cur = {"q": q, "a": ""}
+            if ts:
+                cur["ts"] = ts
+        elif role == "assistant":
+            ans = raw.strip()
+            if cur is not None and ans:
+                cur["a"] = ans
+    if cur and (cur.get("q") or cur.get("a")):
+        turns.append(cur)
+
+    cur_q = str(current_question or "").strip()
+    if cur_q:
+        m_cur = build.LF_USER_STAMP_RE.match(cur_q)
+        if m_cur:
+            cur_q = m_cur.group(2)
+        cur_q = build._strip_injected_user_suffix(cur_q)
+    if turns and not turns[-1].get("a") and cur_q and turns[-1].get("q") == cur_q:
+        turns.pop()
+    return [t for t in turns if t.get("q") or t.get("a")]
+
+
+def _has_ab_detail_schema(path: Path) -> bool:
+    try:
+        data = json.loads(path.read_bytes())
+        return isinstance(data, dict) and data.get("_v") == _AB_DETAIL_SCHEMA_VERSION
+    except (OSError, ValueError):
+        return False
+
+
 class PGABDetailBuilder:
     """Lazy O(1) Zstd AB detail & GPT reference answer builder backed by PG 16."""
 
@@ -2542,7 +2597,7 @@ class PGABDetailBuilder:
                     f"""
                     SELECT r.product, r.model, r.released_at,
                            c.candidate_id, c.candidate_key, c.source_mode,
-                           t.source_trace_id,
+                           t.source_trace_id, t.extra AS target_extra,
                            cc.case_id, cc.trace_id AS side_trace_id, cc.updated_at,
                            cc.linked_input_id, cc.linked_output_id,
                            ipf.rel_path AS in_path, cc.input_offset, cc.input_len,
@@ -2609,7 +2664,7 @@ class PGABDetailBuilder:
 
             need_ns = _dt_to_ns(row["updated_at"])
             try:
-                if path.stat().st_mtime_ns >= need_ns - FS_CLOCK_SLACK_NS:
+                if path.stat().st_mtime_ns >= need_ns - FS_CLOCK_SLACK_NS and _has_ab_detail_schema(path):
                     build.ensure_detail_gz(path)
                     return path
             except OSError:
@@ -2642,6 +2697,11 @@ class PGABDetailBuilder:
 
             target_trace = str(row["source_trace_id"] or "")
             side_trace = str(row["side_trace_id"] or "")
+            detail["_v"] = _AB_DETAIL_SCHEMA_VERSION
+            target_extra = row["target_extra"] if isinstance(row["target_extra"], dict) else {}
+            history_turns = _extract_history_turns(target_extra.get("history_messages"), detail.get("question") or "")
+            if history_turns:
+                detail["history"] = history_turns
             detail["ab"] = {"round": round_id, "side": side, "eq": eq, "trace": target_trace}
             if side_trace and side_trace != target_trace:
                 detail["ab"]["side_trace"] = side_trace

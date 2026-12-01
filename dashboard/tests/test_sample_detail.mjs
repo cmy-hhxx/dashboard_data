@@ -15,7 +15,7 @@ const {
   sortSessionRows, canLazyLoadSession, pickLazyRound, buildLazyRoundDetail,
   blockPageLimit, splitBlockPages, pageIndexForOffset, pageWindow,
   isContextBlock, splitUserBlocks, contextMeta,
-  extractUserStamp, formatMessageTime, userMessageTime,
+  extractUserStamp, formatMessageTime, userMessageTime, extractTurnHistory,
 } = await import("../static/js/sample_detail.js");
 const { sessionRows } = await import("../static/js/compare.js");
 
@@ -284,4 +284,44 @@ test("userMessageTime extracts inline stamp or falls back to trace/meta request_
   assert.equal(userMessageTime(D2, 0, plainMsg)?.label, "2026-11-30 08:31:05");
   assert.equal(formatMessageTime("2026-11-30T13:31:05Z", "wencai")?.label, "2026-11-30 21:31:05");
   assert.equal(formatMessageTime("2026-11-30", "aime")?.label, "2026-11-30");
+});
+
+test("extractTurnHistory packs prior QA turns cleanly from multi-turn trace or D.history", () => {
+  const multiD = { product: "aime", input: { traces: [{ meta: {}, messages: [] }] } };
+  const msgs = [
+    { k: "user", blocks: [{ l: null, x: ["[2026-11-30T08:33:47-05:00] First question"] }, { l: "context:internal", x: ["hidden"] }] },
+    { k: "llm", blocks: [{ l: "think", x: ["thinking..."] }, { l: "call:search", x: ["{}"] }] },
+    { k: "llm", blocks: [{ l: null, x: ["First intermediate draft"] }] },
+    { k: "answer", blocks: [{ l: null, x: ["First final answer"] }] },
+    { k: "user", blocks: [{ l: null, x: ["[2026-11-30T08:36:20-05:00] Second question"] }] },
+    { k: "llm", blocks: [{ l: "think", x: ["plan"] }] },
+    { k: "llm", blocks: [{ l: null, x: ["Second fallback llm answer"] }] },
+    { k: "user", blocks: [{ l: null, x: ["[2026-11-30T08:40:25-05:00] Current question"] }] },
+    { k: "answer", blocks: [{ l: null, x: ["Current answer"] }] },
+  ];
+  const r1 = extractTurnHistory(multiD, 0, msgs);
+  assert.equal(r1.source, "trace");
+  assert.equal(r1.activeStartIdx, 7);
+  assert.equal(r1.historyTurns.length, 2);
+  assert.equal(r1.historyTurns[0].q, "First question");
+  assert.equal(r1.historyTurns[0].a, "First final answer");
+  assert.equal(r1.historyTurns[0].ts?.label, "2026-11-30 08:33:47");
+  assert.equal(r1.historyTurns[1].q, "Second question");
+  assert.equal(r1.historyTurns[1].a, "Second fallback llm answer");
+
+  const extD = {
+    product: "aime",
+    history: [
+      { q: "[2026-11-30T08:33:47-05:00] First question", a: "Old first answer", ts: "2026-11-30T08:33:47-05:00" },
+      { q: "Second question", a: "Old second answer" },
+    ],
+  };
+  const singleMsgs = [{ k: "user", blocks: [{ l: null, x: ["Current question"] }] }];
+  const r2 = extractTurnHistory(extD, 0, singleMsgs);
+  assert.equal(r2.source, "external");
+  assert.equal(r2.activeStartIdx, 0);
+  assert.equal(r2.historyTurns.length, 2);
+  assert.equal(r2.historyTurns[0].q, "First question");
+  assert.equal(r2.historyTurns[0].ts?.label, "2026-11-30 08:33:47");
+  assert.equal(r2.historyTurns[1].a, "Old second answer");
 });
