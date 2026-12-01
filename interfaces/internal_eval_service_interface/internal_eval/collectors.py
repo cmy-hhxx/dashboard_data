@@ -130,32 +130,37 @@ class TaskManagerCollectorAdapter(TraceCollectorAdapter):
             if fallback_question:
                 meta.setdefault("question", fallback_question)
                 meta.setdefault("question_text", fallback_question)
-            # For multi-turn replayed targets, ab_build's `user_question_of()` may pick Turn 1's query
-            # while `final_answer` belongs to the target (final) turn. Align `messages[0]` to target question.
+            # Legacy fallback: older ab_build output only emitted Turn 1 as the sole `user_question`
+            # while `final_answer` belonged to Turn N. Only align when there is strictly 1 user_question
+            # at index 0; newer ab_build emits all N `user_question`s chronologically and must stay intact.
             fq = (fallback_question or "").strip()
             if is_multi_turn and fq:
-                def _align_first_uq(msg_list: Any) -> list[Any] | None:
+                def _align_single_uq(msg_list: Any) -> list[Any] | None:
                     if not isinstance(msg_list, list) or not msg_list:
                         return None
-                    first = msg_list[0]
-                    if not isinstance(first, dict):
+                    uq_indices = [
+                        idx
+                        for idx, m in enumerate(msg_list)
+                        if isinstance(m, dict) and (m.get("type") == "user_question" or m.get("role") == "user")
+                    ]
+                    if len(uq_indices) != 1 or uq_indices[0] != 0:
                         return None
-                    if first.get("type") == "user_question" or first.get("role") == "user":
-                        orig = str(first.get("content") or "").strip()
-                        if orig and fq not in orig:
-                            updated = [dict(first, content=fq), *msg_list[1:]]
-                            meta.setdefault("original_dropped_user_question", orig[:300])
-                            return updated
+                    first = msg_list[0]
+                    orig = str(first.get("content") or "").strip()
+                    if orig and fq not in orig:
+                        updated = [dict(first, content=fq), *msg_list[1:]]
+                        meta.setdefault("original_dropped_user_question", orig[:300])
+                        return updated
                     return None
 
                 if isinstance(out.get("traces"), list) and out["traces"] and isinstance(out["traces"][0], dict):
                     tr0 = dict(out["traces"][0])
-                    aligned = _align_first_uq(tr0.get("messages"))
+                    aligned = _align_single_uq(tr0.get("messages"))
                     if aligned is not None:
                         tr0["messages"] = aligned
                         out["traces"] = [tr0, *out["traces"][1:]]
                 elif isinstance(out.get("messages"), list):
-                    aligned = _align_first_uq(out.get("messages"))
+                    aligned = _align_single_uq(out.get("messages"))
                     if aligned is not None:
                         out["messages"] = aligned
             out["meta"] = meta

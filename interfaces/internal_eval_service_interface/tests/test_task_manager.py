@@ -451,6 +451,38 @@ class TestTaskManagerRoutingAndDropDir(unittest.TestCase):
         )
         self.assertIn("Turn 1 daily brief", norm["meta"]["original_dropped_user_question"])
 
+    def test_multiturn_dropped_trace_preserves_full_turn_sequence(self) -> None:
+        raw_rec = {
+            "meta": {"has_final_answer": True, "litefuse_complete": True, "n_turns": 3},
+            "traces": [
+                {
+                    "meta": {"trace_id": "tr_turn3_full"},
+                    "messages": [
+                        {"role": "user", "type": "user_question", "content": "[2026-11-30T08:11:10-05:00] Turn 1 daily brief"},
+                        {"type": "llm_turn", "name": "llm-call-0"},
+                        {"role": "user", "type": "user_question", "content": "[2026-11-30T08:14:27-05:00] Turn 2 why missing"},
+                        {"type": "llm_turn", "name": "llm-call-0"},
+                        {"role": "user", "type": "user_question", "content": "[2026-11-30T08:14:46-05:00] Don't redo it. Just lock in this correct manner."},
+                        {"role": "assistant", "type": "final_answer", "content": "Locked in for Turn 3."},
+                    ],
+                }
+            ],
+        }
+        norm = TaskManagerCollectorAdapter._normalize_dropped_trace(
+            raw_rec,
+            run={"run_id": "r1", "version_tag": "20261130"},
+            candidate={"candidate_key": "candidate_model_2", "description": "新版"},
+            step_key="online-expert",
+            task_id="tm1",
+            fallback_case_key="eq_00011",
+            fallback_question="Don't redo it. Just lock in this correct manner.",
+            is_multi_turn=True,
+        )
+        msgs = norm["traces"][0]["messages"]
+        self.assertEqual(msgs[0]["content"], "[2026-11-30T08:11:10-05:00] Turn 1 daily brief")
+        self.assertEqual(msgs[4]["content"], "[2026-11-30T08:14:46-05:00] Don't redo it. Just lock in this correct manner.")
+        self.assertNotIn("original_dropped_user_question", norm["meta"])
+
 
 if __name__ == "__main__":
     unittest.main()
