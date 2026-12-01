@@ -503,6 +503,13 @@ class PipelineManager:
         self._wake.set()
         return {"run_id": run_id, "added_candidates": added}
 
+    def update_runtime_config(self, patch: dict[str, Any]) -> dict[str, Any]:
+        """Hot-update runtime concurrency / queue / eval_type settings without restart."""
+        with self._submit_lock:
+            updated = self.cfg.update_runtime_config(patch)
+        self._wake.set()
+        return updated
+
     # ---- Scheduler Loop ----------------------------------------------------
 
     def _scheduler_loop(self) -> None:

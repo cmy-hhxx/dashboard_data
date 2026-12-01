@@ -278,7 +278,8 @@ class InternalEvalApp:
                 "缺少或无效的 DATA_CORE_API_TOKENS 令牌（请通过 Authorization: Bearer <token> 或 X-API-Key 传入）"
             )
 
-        required_role = "rw" if method in ("POST", "PUT", "PATCH", "DELETE") else "ro"
+        is_admin_write = (raw_path == prefix + "/config") and method in ("POST", "PUT", "PATCH", "DELETE")
+        required_role = "admin" if is_admin_write else ("rw" if method in ("POST", "PUT", "PATCH", "DELETE") else "ro")
         if ROLE_LEVELS.get(matched_role, 0) < ROLE_LEVELS[required_role]:
             raise errors.forbidden(
                 f"当前令牌角色为 {matched_role!r}，该接口需要至少 {required_role!r} 权限",
@@ -335,6 +336,13 @@ class InternalEvalApp:
                 raise errors.invalid("filter-options 仅支持 GET")
             return 200, self._filter_options(query), {}
 
+        if parts and parts[0] == "config" and len(parts) == 1:
+            if method == "GET":
+                return 200, self._get_runtime_config(), {}
+            if method in ("POST", "PATCH", "PUT"):
+                return 200, self._update_runtime_config(self._read_json_body(handler)), {}
+            raise errors.invalid("config 仅支持 GET / POST / PATCH")
+
         if parts and parts[0] == "runs":
             if len(parts) == 1:
                 if method == "POST":
@@ -385,6 +393,28 @@ class InternalEvalApp:
             "total_runs": total_runs,
             "latest_run_id": all_runs[0]["run_id"] if all_runs else None,
             "config": self.cfg.public_summary(),
+        }
+
+    def _get_runtime_config(self) -> dict[str, Any]:
+        active = self.store.list_runs_by_statuses(tuple(RUNNING_STATUSES))
+        queued = self.store.list_runs_by_statuses(("queued",))
+        return {
+            **self.cfg.runtime_config_snapshot(),
+            "active_runs": len(active),
+            "queued_runs": len(queued),
+        }
+
+    def _update_runtime_config(self, body: dict[str, Any]) -> dict[str, Any]:
+        try:
+            updated = self.pipeline.update_runtime_config(body)
+        except ValueError as exc:
+            raise errors.invalid(str(exc)) from exc
+        active = self.store.list_runs_by_statuses(tuple(RUNNING_STATUSES))
+        queued = self.store.list_runs_by_statuses(("queued",))
+        return {
+            **updated,
+            "active_runs": len(active),
+            "queued_runs": len(queued),
         }
 
     def _filter_options(self, query: dict[str, list[str]]) -> dict[str, Any]:

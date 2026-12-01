@@ -314,6 +314,7 @@ class ServiceConfig:
     # Queue & orchestrator settings
     max_concurrent_runs: int = 3
     max_queued_runs: int = 20
+    runtime_config_path: Path = field(default_factory=lambda: Path("/opt/internal_eval_service/work/runtime_config.json"))
     auto_resume_on_startup: bool = True
     cleanup_work_on_finish: bool = False
     eval_poll_interval_sec: float = 1.5
@@ -356,6 +357,74 @@ class ServiceConfig:
         base.setdefault("template_task_id", self.task_manager_template_task_id)
         base.setdefault("concurrency_limit", self.task_manager_concurrency)
         return base
+
+    def runtime_config_snapshot(self) -> dict[str, Any]:
+        """Current hot-configurable runtime parameters."""
+        return {
+            "max_concurrent_runs": int(self.max_concurrent_runs),
+            "max_queued_runs": int(self.max_queued_runs),
+            "allowed_eval_types": list(self.allowed_eval_types),
+            "config_file": str(self.runtime_config_path),
+        }
+
+    def update_runtime_config(self, patch: dict[str, Any]) -> dict[str, Any]:
+        """Validate, apply in-memory, and atomically persist hot-configurable runtime settings."""
+        if not isinstance(patch, dict) or not patch:
+            raise ValueError("请求体必须是非空 JSON 对象（支持 max_concurrent_runs、max_queued_runs、allowed_eval_types）")
+        allowed_keys = {"max_concurrent_runs", "max_queued_runs", "allowed_eval_types"}
+        unknown = sorted(set(patch.keys()) - allowed_keys)
+        if unknown:
+            raise ValueError(f"包含不支持的动态配置项：{unknown}（仅支持 {sorted(allowed_keys)}）")
+
+        new_max_conc = int(self.max_concurrent_runs)
+        new_max_queued = int(self.max_queued_runs)
+        new_eval_types = tuple(self.allowed_eval_types)
+
+        if "max_concurrent_runs" in patch:
+            raw = patch["max_concurrent_runs"]
+            if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1 or raw > 20:
+                raise ValueError("max_concurrent_runs 必须是 1..20 之间的整数")
+            new_max_conc = raw
+
+        if "max_queued_runs" in patch:
+            raw = patch["max_queued_runs"]
+            if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0 or raw > 200:
+                raise ValueError("max_queued_runs 必须是 0..200 之间的整数")
+            new_max_queued = raw
+
+        if "allowed_eval_types" in patch:
+            raw = patch["allowed_eval_types"]
+            if isinstance(raw, str):
+                parsed = parse_allowed_eval_types(raw)
+            elif isinstance(raw, list) and raw:
+                cleaned: list[str] = []
+                for idx, item in enumerate(raw):
+                    if not isinstance(item, str) or not item.strip() or not MODEL_NAME_RE.match(item.strip()):
+                        raise ValueError(f"allowed_eval_types[{idx}]={item!r} 不合法（需匹配 ^[A-Za-z0-9_.-]+$）")
+                    val = item.strip().lower()
+                    if val not in cleaned:
+                        cleaned.append(val)
+                parsed = tuple(cleaned)
+            else:
+                raise ValueError("allowed_eval_types 必须是非空字符串数组或逗号分隔字符串")
+            if not parsed:
+                raise ValueError("allowed_eval_types 不能为空")
+            new_eval_types = parsed
+
+        persisted = {
+            "max_concurrent_runs": new_max_conc,
+            "max_queued_runs": new_max_queued,
+            "allowed_eval_types": list(new_eval_types),
+        }
+        self.runtime_config_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = self.runtime_config_path.with_suffix(".json.tmp")
+        tmp_path.write_text(json.dumps(persisted, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp_path, self.runtime_config_path)
+
+        object.__setattr__(self, "max_concurrent_runs", new_max_conc)
+        object.__setattr__(self, "max_queued_runs", new_max_queued)
+        object.__setattr__(self, "allowed_eval_types", new_eval_types)
+        return self.runtime_config_snapshot()
 
     def public_summary(self) -> dict[str, Any]:
         """Safe runtime summary with zero secret leakage."""
@@ -482,6 +551,27 @@ def load_config(
     auth_tokens = parse_data_core_tokens(get("DATA_CORE_API_TOKENS"))
     allow_localhost = _as_bool(merged.get("DATA_CORE_ALLOW_LOCALHOST"), True)
 
+    runtime_cfg_raw = get("INTERNAL_EVAL_RUNTIME_CONFIG_FILE")
+    runtime_config_path = (
+        Path(runtime_cfg_raw).expanduser() if runtime_cfg_raw else (work_root / "runtime_config.json")
+    )
+    max_concurrent_runs = _as_int(merged.get("INTERNAL_EVAL_MAX_CONCURRENT_RUNS"), 3, minimum=1)
+    max_queued_runs = _as_int(merged.get("INTERNAL_EVAL_MAX_QUEUED_RUNS"), 20, minimum=0)
+    allowed_eval_types = parse_allowed_eval_types(get("INTERNAL_EVAL_ALLOWED_EVAL_TYPES"))
+
+    if runtime_config_path.is_file():
+        try:
+            rt_saved = json.loads(runtime_config_path.read_text(encoding="utf-8"))
+            if isinstance(rt_saved, dict):
+                if isinstance(rt_saved.get("max_concurrent_runs"), int) and not isinstance(rt_saved.get("max_concurrent_runs"), bool):
+                    max_concurrent_runs = max(1, min(20, int(rt_saved["max_concurrent_runs"])))
+                if isinstance(rt_saved.get("max_queued_runs"), int) and not isinstance(rt_saved.get("max_queued_runs"), bool):
+                    max_queued_runs = max(0, min(200, int(rt_saved["max_queued_runs"])))
+                if isinstance(rt_saved.get("allowed_eval_types"), list) and rt_saved["allowed_eval_types"]:
+                    allowed_eval_types = parse_allowed_eval_types(",".join(str(x) for x in rt_saved["allowed_eval_types"]))
+        except (OSError, ValueError):
+            pass
+
     return ServiceConfig(
         data_root=data_root,
         work_root=work_root,
@@ -527,15 +617,16 @@ def load_config(
         task_manager_judge_source=judge_source,
         task_manager_drop_wait_timeout_sec=_as_float(merged.get("INTERNAL_EVAL_TASK_MANAGER_DROP_WAIT_TIMEOUT_SEC"), 3600.0, minimum=1.0),
         task_manager_routes=tm_routes,
-        max_concurrent_runs=_as_int(merged.get("INTERNAL_EVAL_MAX_CONCURRENT_RUNS"), 3, minimum=1),
-        max_queued_runs=_as_int(merged.get("INTERNAL_EVAL_MAX_QUEUED_RUNS"), 20, minimum=0),
+        max_concurrent_runs=max_concurrent_runs,
+        max_queued_runs=max_queued_runs,
+        runtime_config_path=runtime_config_path,
         auto_resume_on_startup=_as_bool(merged.get("INTERNAL_EVAL_AUTO_RESUME"), True),
         cleanup_work_on_finish=_as_bool(merged.get("INTERNAL_EVAL_CLEANUP_WORK"), False),
         eval_poll_interval_sec=_as_float(merged.get("INTERNAL_EVAL_POLL_INTERVAL_SEC"), 1.5, minimum=0.05),
         webhook_timeout_sec=_as_float(merged.get("INTERNAL_EVAL_WEBHOOK_TIMEOUT_SEC"), 10.0, minimum=1.0),
         webhook_retries=_as_int(merged.get("INTERNAL_EVAL_WEBHOOK_RETRIES"), 3, minimum=0),
         api_prefix=get("INTERNAL_EVAL_API_PREFIX", "/api/v1/internal-eval").rstrip("/"),
-        allowed_eval_types=parse_allowed_eval_types(get("INTERNAL_EVAL_ALLOWED_EVAL_TYPES")),
+        allowed_eval_types=allowed_eval_types,
         auth_tokens=auth_tokens,
         allow_localhost=allow_localhost,
         page_base_url=get("INTERNAL_EVAL_PAGE_BASE_URL").rstrip("/"),

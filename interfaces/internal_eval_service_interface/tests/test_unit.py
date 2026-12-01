@@ -120,6 +120,38 @@ class TestConfigAndAuthTokens(unittest.TestCase):
             ],
         )
 
+    def test_runtime_config_hot_update_and_persistence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {"INTERNAL_EVAL_WORK_ROOT": tmp, "INTERNAL_EVAL_MAX_CONCURRENT_RUNS": "1"}
+            cfg = load_config(env=env, env_file=Path("/nonexistent_env_file"))
+            self.assertEqual(cfg.max_concurrent_runs, 1)
+
+            updated = cfg.update_runtime_config(
+                {"max_concurrent_runs": 4, "max_queued_runs": 30, "allowed_eval_types": ["rsi", "internal_eval", "shadow"]}
+            )
+            self.assertEqual(updated["max_concurrent_runs"], 4)
+            self.assertEqual(updated["max_queued_runs"], 30)
+            self.assertEqual(updated["allowed_eval_types"], ["rsi", "internal_eval", "shadow"])
+
+            # Reloading config preserves persisted runtime_config.json overrides
+            reloaded = load_config(env=env, env_file=Path("/nonexistent_env_file"))
+            self.assertEqual(reloaded.max_concurrent_runs, 4)
+            self.assertEqual(reloaded.max_queued_runs, 30)
+            self.assertEqual(reloaded.allowed_eval_types, ("rsi", "internal_eval", "shadow"))
+
+            # Validation guards
+            for bad in (
+                {},
+                {"unknown_key": 1},
+                {"max_concurrent_runs": 0},
+                {"max_concurrent_runs": 25},
+                {"max_concurrent_runs": True},
+                {"max_queued_runs": -1},
+                {"allowed_eval_types": []},
+            ):
+                with self.assertRaises(ValueError):
+                    cfg.update_runtime_config(bad)
+
 
 class TestMinimalContractValidation(unittest.TestCase):
     def setUp(self) -> None:

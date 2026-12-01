@@ -195,6 +195,24 @@ class TestUnifiedAuthAndHTTP(unittest.TestCase):
         self.assertEqual(app_resp["data"]["added_candidates"][0]["candidate_key"], "candidate_2")
         self.assertEqual(app_resp["data"]["run"]["status"], "queued")
 
+        # GET /config (ro ok), POST /config (ro/rw -> 403, admin -> 200 hot-update)
+        st, cfg_before = _http_call(base, "GET", "/api/v1/internal-eval/config", token="tok_ro")
+        self.assertEqual(st, 200)
+        self.assertEqual(cfg_before["data"]["max_concurrent_runs"], 3)
+
+        st, _ = _http_call(base, "POST", "/api/v1/internal-eval/config", token="tok_ro", body={"max_concurrent_runs": 5})
+        self.assertEqual(st, 403)
+        st, _ = _http_call(base, "POST", "/api/v1/internal-eval/config", token="tok_rw", body={"max_concurrent_runs": 5})
+        self.assertEqual(st, 403)
+        st, cfg_after = _http_call(
+            base, "POST", "/api/v1/internal-eval/config",
+            token="tok_adm",
+            body={"max_concurrent_runs": 5, "allowed_eval_types": ["rsi", "internal_eval", "ab_shadow"]},
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(cfg_after["data"]["max_concurrent_runs"], 5)
+        self.assertEqual(cfg_after["data"]["allowed_eval_types"], ["rsi", "internal_eval", "ab_shadow"])
+
         # While queued (active), appending again -> 409
         st, _ = _http_call(
             base,
