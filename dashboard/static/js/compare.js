@@ -578,8 +578,14 @@ function skeleton(host, round, hasAB = false) {
   const railBackBtn = hasAB
     ? `<button type="button" class="compare-rail-ab" data-act="to-ab" title="返回版本对比分析" aria-label="返回版本对比分析">${CHEV_LEFT}<span>分析</span></button>`
     : "";
-  const diffFilterHTML = DIFF_FILTERS.map((f) => `<button type="button" class="compare-qfilter ${f.tone}" data-act="diff-filter" data-filter="${f.key}" aria-pressed="${C.diffFilter === f.key}" title="${esc(f.title)}"><span class="compare-qfilter-k"><i></i><span>${f.label}</span></span><b class="num" data-fcount="${f.key}">0</b></button>`).join("");
-  const turnFilterHTML = TURN_FILTERS.map((f) => `<button type="button" class="compare-qfilter is-turn" data-act="turn-filter" data-turn="${f.key}" aria-pressed="${C.turnFilter === f.key}" title="${esc(f.title)}"><span class="compare-qfilter-k"><span>${f.label}</span></span><b class="num" data-tcount="${f.key}">0</b></button>`).join("");
+  const primaryDiffs = DIFF_FILTERS.slice(0, 2);
+  const extraDiffs = DIFF_FILTERS.slice(2);
+  const primaryHTML = primaryDiffs.map((f) => `<button type="button" class="compare-qfilter ${f.tone}" data-act="diff-filter" data-filter="${f.key}" aria-pressed="${C.diffFilter === f.key}"><span class="compare-qfilter-k"><i></i><span>${f.label}</span></span><b class="num" data-fcount="${f.key}">0</b></button>`).join("");
+  const extraDiffHTML = extraDiffs.map((f) => `<button type="button" class="compare-qfilter ${f.tone}" data-act="diff-filter" data-filter="${f.key}" aria-pressed="${C.diffFilter === f.key}"><span class="compare-qfilter-k"><i></i><span>${f.label}</span></span><b class="num" data-fcount="${f.key}">0</b></button>`).join("");
+  const turnFilterHTML = TURN_FILTERS.map((f) => `<button type="button" class="compare-qfilter is-turn" data-act="turn-filter" data-turn="${f.key}" aria-pressed="${C.turnFilter === f.key}"><span class="compare-qfilter-k"><span>${f.label}</span></span><b class="num" data-tcount="${f.key}">0</b></button>`).join("");
+  const verifyHTMLBtn = verifiedCount(round)
+    ? `<button type="button" class="compare-qfilter is-verify" data-act="verify-only" aria-pressed="${C.verifyOnly}"><span class="compare-qfilter-k">${VERIFY_ICON}<span>有核验</span></span><b class="num">${verifiedCount(round)}</b></button>`
+    : "";
   host.innerHTML = `<div class="compare-standalone-head">
       <b class="compare-top-name">${esc(roundName(round))}</b>
       ${mode ? `<span class="compare-mode">${esc(mode)} 模式</span>` : ""}
@@ -594,8 +600,8 @@ function skeleton(host, round, hasAB = false) {
           ${backBtn}
           <b class="compare-top-name" title="${esc(roundName(round))}">${esc(roundName(round))}</b>
           <span class="compare-round-meta">
-            ${mode ? `<span class="compare-mode-tag" title="${esc(`${mode} 模式`)}">${esc(mode)}</span>` : ""}
-            <span class="compare-top-count num" title="${esc(`${fmt(totalCount)} 道题目`)}">${fmt(totalCount)} 题</span>
+            ${mode ? `<span class="compare-mode-tag">${esc(mode)}</span>` : ""}
+            <span class="compare-top-count num">${fmt(totalCount)} 题</span>
           </span>
         </div>
         <div class="compare-models" role="group" aria-label="选择要展示的版本列" hidden></div>
@@ -604,11 +610,16 @@ function skeleton(host, round, hasAB = false) {
           <button type="button" class="compare-icon-btn compare-sync" data-act="sync" aria-pressed="${C.syncScroll}" title="同步滚动" aria-label="同步滚动">${SYNC_ICON}</button>
           <button type="button" class="compare-icon-btn collapse-btn" data-act="toggle-list" title="折叠同题列表" aria-label="折叠同题列表">${CHEV_LEFT}</button>
         </div>
-        <div class="compare-filters" role="group" aria-label="按变化筛选">${diffFilterHTML}${turnFilterHTML}</div>
+        <div class="compare-filters-bar" role="group" aria-label="按变化筛选">
+          ${primaryHTML}
+          <button type="button" class="compare-more-btn" data-act="more-filters" aria-expanded="false"><span>筛选</span><b class="num" id="cmpmorecnt" hidden></b><span class="cmp-chev" aria-hidden="true"></span></button>
+        </div>
+        <div class="compare-filters-more" id="cmpmorefilters" hidden>
+          <div class="compare-filters">${extraDiffHTML}${turnFilterHTML}${verifyHTMLBtn}</div>
+        </div>
         <div class="list-meta">
           <span id="cmpcount" class="num"></span>
           <span class="meta-end">
-            ${verifiedCount(round) ? `<button type="button" class="compare-filter" data-act="verify-only" aria-pressed="${C.verifyOnly}" title="只看有事实核验的题目">${VERIFY_ICON}<span>有核验</span><b class="num">${verifiedCount(round)}</b></button>` : ""}
             <button type="button" class="reset" id="cmpreset" data-act="reset-filters" hidden>重置</button>
           </span>
         </div>
@@ -710,6 +721,11 @@ function wireSkeleton(host) {
     const act = e.target.closest("[data-act]");
     if (act?.dataset.act === "testsets") {
       if (C.ctx) C.ctx.navigate({ round: null, pair: null });
+      return;
+    }
+    if (act?.dataset.act === "more-filters") {
+      C.moreFiltersOpen = !C.moreFiltersOpen;
+      syncListHeadMeta(host);
       return;
     }
     if (act?.dataset.act === "sync") {
@@ -879,6 +895,22 @@ function syncListHeadMeta(root) {
   });
   const verifyBtn = $("[data-act='verify-only']", root);
   if (verifyBtn) verifyBtn.setAttribute("aria-pressed", String(C.verifyOnly));
+  const extraCount = (C.diffFilter === "p0-add" || C.diffFilter === "p0-clear" ? 1 : 0)
+    + (C.turnFilter ? 1 : 0)
+    + (C.verifyOnly ? 1 : 0);
+  const moreOpen = !!(C.moreFiltersOpen || extraCount > 0);
+  const morePanel = $("#cmpmorefilters", root);
+  if (morePanel) morePanel.hidden = !moreOpen;
+  const moreBtn = $("[data-act='more-filters']", root);
+  if (moreBtn) {
+    moreBtn.setAttribute("aria-expanded", String(moreOpen));
+    moreBtn.classList.toggle("has-active", extraCount > 0);
+  }
+  const moreCnt = $("#cmpmorecnt", root);
+  if (moreCnt) {
+    moreCnt.hidden = extraCount === 0;
+    moreCnt.textContent = extraCount > 0 ? String(extraCount) : "";
+  }
   const resetBtn = $("#cmpreset", root);
   if (resetBtn) resetBtn.hidden = !(C.query || C.diffFilter || C.turnFilter || C.verifyOnly);
 }
@@ -1189,69 +1221,10 @@ function afterSession(round, pair, ref) {
   };
 }
 
-let bandSyncFrame = 0;
-function alignCompareHeads(panes) {
-  if (!panes) return;
-  const row = panes.querySelector(".compare-side-row");
-  if (!row) return;
-  const sides = [...row.querySelectorAll(":scope > .compare-side:not(.is-gap):not(.compare-gpt)")];
-  const selectors = [
-    ".sample-head",
-    ".traj > .out",
-    ".timeline > .hist-box",
-    ".timeline > .msg.k-user",
-    ".timeline > .chain-box",
-    ".timeline",
-  ];
-  const clearAll = () => {
-    sides.forEach((s) => {
-      selectors.forEach((sel) => {
-        const el = s.querySelector(sel);
-        if (el) el.style.minHeight = "";
-      });
-    });
-  };
-  clearAll();
-  if (row.classList.contains("is-single") || sides.length < 2) return;
-  if (bandSyncFrame) cancelAnimationFrame(bandSyncFrame);
-  bandSyncFrame = requestAnimationFrame(() => {
-    bandSyncFrame = 0;
-    if (!row.isConnected || row.classList.contains("is-single")) return;
-    clearAll();
-    selectors.forEach((sel) => {
-      const els = sides.map((s) => s.querySelector(sel));
-      if (els.some((el) => !el)) return;
-      const maxH = Math.max(...els.map((el) => el.getBoundingClientRect().height));
-      if (maxH > 0) {
-        const target = `${Math.ceil(maxH)}px`;
-        els.forEach((el) => { el.style.minHeight = target; });
-      }
-    });
-  });
-}
+/* 保持两侧内容自然流式排版，不再通过强行拉伸 min-height 制造大段空白。 */
+function alignCompareHeads() {}
 
-function wireBandSync(panes) {
-  if (!panes || panes.dataset.bandSyncBound === "1") return;
-  panes.dataset.bandSyncBound = "1";
-  const resync = () => alignCompareHeads(panes);
-  panes.addEventListener("click", (e) => {
-    if (e.target.closest("[data-traj-fold], [data-hist-toggle], [data-hist-all], [data-hist-turn-toggle], [data-chain-fold], [data-fold], [data-uctx-toggle], .pcard-more")) {
-      setTimeout(resync, 0);
-    }
-  });
-  panes.addEventListener("toggle", () => setTimeout(resync, 0), true);
-  if (typeof ResizeObserver === "function") {
-    let lastW = 0;
-    const ro = new ResizeObserver((entries) => {
-      const w = Math.round(entries[0]?.contentRect?.width || 0);
-      if (w && w !== lastW) {
-        lastW = w;
-        resync();
-      }
-    });
-    ro.observe(panes);
-  }
-}
+function wireBandSync() {}
 
 async function paintSides(round, pair) {
   const panes = $("#cmppanes", C.root);
@@ -1390,6 +1363,7 @@ async function mountBackDetail(backHost, ctx, payload, round, url, hasAB) {
     C.verifyOnly = false;
     C.diffFilter = "";
     C.turnFilter = "";
+    C.moreFiltersOpen = false;
     skeleton(backHost, round, hasAB);
     C.skelKey = skelKey;
     C.listKey = "";

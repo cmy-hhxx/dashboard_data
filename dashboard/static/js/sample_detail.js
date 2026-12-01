@@ -595,7 +595,7 @@ export function createSampleDetail(host, ctxArg, opts = {}) {
   const S = {
     product: opts.product, prod: opts.prod, all: opts.sessions || [],
     cache: new Map(), loadSeq: 0, roundSeq: 0, D: null, sessionKey: null, session: null,
-    round: 0, trace: 0, turn: 0, cturn: 0, sessionView: false, tabPage: 0, open: new Set(), openCtx: new Set(), openCtxSub: new Set(), openHistory: false, openHistTurns: new Set(), blockPages: new Map(),
+    round: 0, trace: 0, turn: 0, cturn: 0, sessionView: false, tabPage: 0, open: new Set(), openCtx: new Set(), openCtxSub: new Set(), openHistory: false, openHistTurns: new Set(), histClosedQ: new Set(), histClosedA: new Set(), blockPages: new Map(),
     folds: { traj: true, chain: false, ...(opts.folds || {}) }, closedAnswers: new Set(),
     active: null, bandOpen: false, traceMiss: null,
   };
@@ -716,6 +716,8 @@ async function loadSession(session, focusSlug, focusTrace, sev) {
     S.openCtxSub = new Set();
     S.openHistory = false;
     S.openHistTurns = new Set();
+    S.histClosedQ = new Set();
+    S.histClosedA = new Set();
     S.blockPages = new Map();
     S.active = null;
     renderIn();
@@ -778,6 +780,8 @@ async function loadSession(session, focusSlug, focusTrace, sev) {
   S.openCtxSub = new Set();
   S.openHistory = false;
   S.openHistTurns = new Set();
+  S.histClosedQ = new Set();
+  S.histClosedA = new Set();
   S.blockPages = new Map();
   S.active = null;
   renderIn();
@@ -857,6 +861,8 @@ function selectRound(i, { scroll = true } = {}) {
       S.openCtxSub = new Set();
       S.openHistory = false;
       S.openHistTurns = new Set();
+      S.histClosedQ = new Set();
+      S.histClosedA = new Set();
       S.blockPages = new Map();
       S.active = null;
       syncTraceParam();
@@ -1174,10 +1180,13 @@ function historyTurnQHTML(t, turn) {
   const D = S.D;
   const m = turn.qIdx != null ? D?.input?.traces?.[t]?.messages?.[turn.qIdx] : null;
   const ts = turn.ts;
-  const tsHTML = ts ? `<span class="msg-ts num" title="${esc(ts.title)}">${esc(ts.label)}</span>` : "";
+  const tsHTML = ts ? `<span class="msg-ts num">${esc(ts.label)}</span>` : "";
   const idAttr = turn.qIdx != null ? ` id="${prefix}m-${t}-${turn.qIdx}" data-key="${t}:${turn.qIdx}"` : "";
   const evIds = m ? (m.ev || []).filter((e) => !isCtxEvidence(D?.evidence?.[e])) : [];
   const sevs = evSevs(evIds);
+  const partKey = `${t}:${turn.turnNo}`;
+  const folded = S.histClosedQ.has(partKey);
+  const preview = String(turn.q || "").replace(/\s+/g, " ").trim();
   let body = "";
   if (m && turn.qIdx != null) {
     const blocks = (m.blocks || [])
@@ -1188,15 +1197,15 @@ function historyTurnQHTML(t, turn) {
   if (!body && turn.q) {
     body = `<div class="blk">${renderContent(turn.q, "text")}</div>`;
   }
-  return `<div class="hist-q msg k-user"${idAttr}>
+  return `<div class="hist-q msg k-user${folded ? " is-folded" : ""}"${idAttr}>
     <div class="msg-body">
       <div class="msg-top">
         <span class="who">用户</span>
-        ${turn.qIdx != null ? `<span class="num idx faint">#${turn.qIdx}</span>` : "<span></span>"}
-        ${tsHTML || "<span></span>"}
-        <span></span><span></span>
-        <span class="evs">${sevs.map((s) => `<i style="--c:${sevColor(s)}" title="${s} 证据"></i>`).join("")}</span>
+        ${tsHTML}
+        <button type="button" class="toggle" data-hist-part="q:${partKey}">${folded ? "展开" : "收起"}</button>
+        ${sevs.length ? `<span class="evs">${sevs.map((s) => `<i style="--c:${sevColor(s)}"></i>`).join("")}</span>` : ""}
       </div>
+      ${folded ? `<div class="hist-part-preview">${esc(preview || "（空提问）")}</div>` : ""}
       ${body || `<div class="blk faint">（空提问）</div>`}
     </div>
   </div>`;
@@ -1206,6 +1215,9 @@ function historyTurnAHTML(t, turn) {
   const m = turn.aMsg;
   const idAttr = turn.aIdx != null ? ` id="${prefix}m-${t}-${turn.aIdx}" data-key="${t}:${turn.aIdx}"` : "";
   const sevs = m ? evSevs(m.ev || []) : [];
+  const partKey = `${t}:${turn.turnNo}`;
+  const folded = S.histClosedA.has(partKey);
+  const preview = String(turn.a || "").replace(/[#*`>\-\s]+/g, " ").trim();
   let body = "";
   if (m && turn.aIdx != null) {
     const blocks = (m.blocks || []).map((b, bi) => ({ b, bi })).filter(({ b }) => isHistoryContentBlock(b));
@@ -1214,14 +1226,16 @@ function historyTurnAHTML(t, turn) {
   if (!body && turn.a) {
     body = `<div class="blk">${renderContent(turn.a, "md")}</div>`;
   }
-  return `<div class="hist-a msg k-answer"${idAttr}>
+  return `<div class="hist-a msg k-answer${folded ? " is-folded" : ""}"${idAttr}>
     <div class="msg-body">
       <div class="msg-top">
         <span class="who">回答</span>
         ${turn.aIdx != null ? `<span class="num idx faint">#${turn.aIdx}</span>` : "<span></span>"}
-        <span></span><span></span><span></span>
-        <span class="evs">${sevs.map((s) => `<i style="--c:${sevColor(s)}" title="${s} 证据"></i>`).join("")}</span>
+        <span></span><span></span>
+        <button type="button" class="toggle" data-hist-part="a:${partKey}">${folded ? "展开" : "收起"}</button>
+        <span class="evs">${sevs.map((s) => `<i style="--c:${sevColor(s)}"></i>`).join("")}</span>
       </div>
+      ${folded ? `<div class="hist-part-preview">${esc(preview || "（该轮无助手回答）")}</div>` : ""}
       ${body || `<div class="blk faint">（该轮无助手回答）</div>`}
     </div>
   </div>`;
@@ -1243,6 +1257,8 @@ function historyBoxHTML(t, historyTurns) {
   }
   const sevs = evSevs(evIds);
   const allTurnsOpen = historyTurns.every((turn) => S.openHistTurns.has(`${t}:${turn.turnNo}`));
+  const allQClosed = historyTurns.length > 0 && historyTurns.every((turn) => S.histClosedQ.has(`${t}:${turn.turnNo}`));
+  const allAClosed = historyTurns.length > 0 && historyTurns.every((turn) => S.histClosedA.has(`${t}:${turn.turnNo}`));
   const itemsHTML = historyTurns.map((turn) => {
     const key = `${t}:${turn.turnNo}`;
     const turnOpen = S.openHistTurns.has(key);
@@ -1254,14 +1270,14 @@ function historyBoxHTML(t, historyTurns) {
       : [];
     const turnSevs = evSevs(turnEvIds);
     const preview = String(turn.q || "").replace(/\s+/g, " ").trim();
-    const tsHTML = turn.ts ? `<span class="hist-turn-ts num" title="${esc(turn.ts.title)}">${esc(turn.ts.label)}</span>` : "";
+    const tsHTML = turn.ts ? `<span class="hist-turn-ts num">${esc(turn.ts.label)}</span>` : "";
     return `<div class="hist-turn${turnOpen ? " is-open" : ""}" data-hist-turn="${turn.turnNo}">
       <button type="button" class="hist-turn-head" data-hist-turn-toggle="${key}" aria-expanded="${turnOpen}">
         <span class="fold-caret" aria-hidden="true"></span>
         <span class="hist-turn-tag num">第 ${turn.turnNo} 轮</span>
         ${tsHTML}
-        <span class="hist-turn-preview" title="${esc(preview)}">${esc(preview || "（空提问）")}</span>
-        <span class="evs">${turnSevs.map((s) => `<i style="--c:${sevColor(s)}" title="${s} 证据"></i>`).join("")}</span>
+        <span class="hist-turn-preview">${esc(preview || "（空提问）")}</span>
+        <span class="evs">${turnSevs.map((s) => `<i style="--c:${sevColor(s)}"></i>`).join("")}</span>
         <span class="hist-turn-act">${turnOpen ? "收起" : "展开"}</span>
       </button>
       <div class="hist-turn-qa">
@@ -1277,10 +1293,14 @@ function historyBoxHTML(t, historyTurns) {
           <span class="fold-caret" aria-hidden="true"></span>
           <span class="fold-bar-title hist-title">前 ${historyTurns.length} 轮对话上下文</span>
           <span class="fold-bar-badge hist-badge num">${historyTurns.length} 轮 QA</span>
-          <span class="evs">${sevs.map((s) => `<i style="--c:${sevColor(s)}" title="${s} 证据"></i>`).join("")}</span>
+          <span class="evs">${sevs.map((s) => `<i style="--c:${sevColor(s)}"></i>`).join("")}</span>
           <span class="fold-bar-act hist-act">${open ? "收起" : "展开"}</span>
         </button>
-        <button type="button" class="hist-all-btn" data-hist-all="${t}"${open ? "" : " hidden"}>${allTurnsOpen ? "全部折叠" : "全部展开"}</button>
+        <div class="hist-actions"${open ? "" : " hidden"}>
+          <button type="button" class="hist-all-btn" data-hist-all-q="${t}">${allQClosed ? "展开Q" : "折叠Q"}</button>
+          <button type="button" class="hist-all-btn" data-hist-all-a="${t}">${allAClosed ? "展开A" : "折叠A"}</button>
+          <button type="button" class="hist-all-btn" data-hist-all="${t}">${allTurnsOpen ? "全部折叠" : "全部展开"}</button>
+        </div>
       </div>
       <div class="hist-body"><div class="hist-list">${itemsHTML}</div></div>
     </div>
@@ -1403,22 +1423,23 @@ function msgHTML(t, i, m) {
   const folded = answerFold ? S.closedAnswers.has(key) : (!FOLD_OPEN.has(m.k) && !S.open.has(key));
   const time = m.dur != null ? `<span class="num dur">${m.dur >= 1000 ? fmt(m.dur / 1000, 1) + " s" : m.dur + " ms"}</span>` : "";
   const userTs = m.k === "user" ? userMessageTime(D, t, m) : null;
-  const tsHTML = userTs ? `<span class="msg-ts num" title="${esc(userTs.title)}">${esc(userTs.label)}</span>` : "";
+  const tsHTML = userTs ? `<span class="msg-ts num">${esc(userTs.label)}</span>` : "";
   const who = KIND[m.k] || m.k;
   const firstUser = t === 0 ? (S.D?.input?.traces?.[0]?.messages?.findIndex((x) => x.k === "user") ?? -1) : -1;
   const trans = t === 0 && i === firstUser && S.D.question_zh && S.D.question_zh !== S.D.question ? S.D.question_zh : "";
   const body = blockHTML(t, i, m, hasCtx);
   const hasBody = body || trans;
-  return `<div class="msg k-${m.k}${chat ? " is-chat" : ""}${folded ? " is-folded" : ""}" id="${prefix}m-${t}-${i}" data-key="${key}">
-    ${chat ? "" : '<span class="msg-dot" aria-hidden="true"></span>'}
-    <div class="msg-body"><div class="msg-top">
-      <span class="who">${who}</span>
+  const topInner = m.k === "user"
+    ? `<span class="who">${who}</span>${tsHTML}<span class="evs">${sevs.map((s) => `<i style="--c:${sevColor(s)}" title="${s} 证据"></i>`).join("")}</span>`
+    : `<span class="who">${who}</span>
       <span class="num idx faint">#${i}</span>
       ${tsHTML || (m.name ? `<span class="mname">${esc(m.name)}</span>` : m.model ? `<span class="faint">${esc(m.model)}</span>` : '<span></span>')}
       ${time}
       ${!foldable || !hasBody ? '<span></span>' : `<button type="button" class="toggle" data-fold="${key}"${answerFold ? ' data-fold-kind="answer"' : ""}>${folded ? "展开" : "收起"}</button>`}
-      <span class="evs">${sevs.map((s) => `<i style="--c:${sevColor(s)}" title="${s} 证据"></i>`).join("")}</span>
-    </div>
+      <span class="evs">${sevs.map((s) => `<i style="--c:${sevColor(s)}" title="${s} 证据"></i>`).join("")}</span>`;
+  return `<div class="msg k-${m.k}${chat ? " is-chat" : ""}${folded ? " is-folded" : ""}" id="${prefix}m-${t}-${i}" data-key="${key}">
+    ${chat ? "" : '<span class="msg-dot" aria-hidden="true"></span>'}
+    <div class="msg-body"><div class="msg-top">${topInner}</div>
       ${body}${trans ? `<div class="msg-zh">${esc(trans)}</div>` : ""}</div></div>`;
 }
 
@@ -1746,6 +1767,67 @@ function keepBand() {
 }
 
 function onInputClick(e) {
+  const histAllQ = e.target.closest("[data-hist-all-q]");
+  if (histAllQ) {
+    const t = Number(histAllQ.dataset.histAllQ);
+    const msgs = S.D?.input?.traces?.[t]?.messages || [];
+    const { historyTurns } = extractTurnHistory(S.D, t, msgs);
+    const allQClosed = historyTurns.length > 0 && historyTurns.every((turn) => S.histClosedQ.has(`${t}:${turn.turnNo}`));
+    historyTurns.forEach((turn) => {
+      const k = `${t}:${turn.turnNo}`;
+      S.openHistTurns.add(k);
+      if (allQClosed) S.histClosedQ.delete(k);
+      else S.histClosedQ.add(k);
+    });
+    S.openHistory = true;
+    const box = $(`#${prefix}hist-${t}`, root);
+    if (box) {
+      box.outerHTML = historyBoxHTML(t, historyTurns);
+      markProse($(`#${prefix}hist-${t}`, root));
+    }
+    scheduleThreadsCompensate();
+    return;
+  }
+  const histAllA = e.target.closest("[data-hist-all-a]");
+  if (histAllA) {
+    const t = Number(histAllA.dataset.histAllA);
+    const msgs = S.D?.input?.traces?.[t]?.messages || [];
+    const { historyTurns } = extractTurnHistory(S.D, t, msgs);
+    const allAClosed = historyTurns.length > 0 && historyTurns.every((turn) => S.histClosedA.has(`${t}:${turn.turnNo}`));
+    historyTurns.forEach((turn) => {
+      const k = `${t}:${turn.turnNo}`;
+      S.openHistTurns.add(k);
+      if (allAClosed) S.histClosedA.delete(k);
+      else S.histClosedA.add(k);
+    });
+    S.openHistory = true;
+    const box = $(`#${prefix}hist-${t}`, root);
+    if (box) {
+      box.outerHTML = historyBoxHTML(t, historyTurns);
+      markProse($(`#${prefix}hist-${t}`, root));
+    }
+    scheduleThreadsCompensate();
+    return;
+  }
+  const histPart = e.target.closest("[data-hist-part]");
+  if (histPart) {
+    const raw = histPart.dataset.histPart || "";
+    const [kind, ts, turnStr] = raw.split(":");
+    const t = Number(ts);
+    const key = `${ts}:${turnStr}`;
+    const targetSet = kind === "q" ? S.histClosedQ : S.histClosedA;
+    if (targetSet.has(key)) targetSet.delete(key);
+    else targetSet.add(key);
+    const msgs = S.D?.input?.traces?.[t]?.messages || [];
+    const { historyTurns } = extractTurnHistory(S.D, t, msgs);
+    const box = $(`#${prefix}hist-${t}`, root);
+    if (box) {
+      box.outerHTML = historyBoxHTML(t, historyTurns);
+      markProse($(`#${prefix}hist-${t}`, root));
+    }
+    scheduleThreadsCompensate();
+    return;
+  }
   const histAll = e.target.closest("[data-hist-all]");
   if (histAll) {
     const t = Number(histAll.dataset.histAll);
@@ -1768,20 +1850,15 @@ function onInputClick(e) {
   const histTurnBtn = e.target.closest("[data-hist-turn-toggle]");
   if (histTurnBtn) {
     const key = histTurnBtn.dataset.histTurnToggle;
+    const t = Number(key.split(":")[0]);
     if (S.openHistTurns.has(key)) S.openHistTurns.delete(key);
     else S.openHistTurns.add(key);
-    const turnEl = histTurnBtn.closest(".hist-turn");
-    const nowOpen = S.openHistTurns.has(key);
-    turnEl?.classList.toggle("is-open", nowOpen);
-    histTurnBtn.setAttribute("aria-expanded", String(nowOpen));
-    const act = $(".hist-turn-act", histTurnBtn);
-    if (act) act.textContent = nowOpen ? "收起" : "展开";
-    const box = histTurnBtn.closest(".hist-box");
-    const allBtn = box ? $("[data-hist-all]", box) : null;
-    if (allBtn && box) {
-      const turns = $$(".hist-turn", box);
-      const everyOpen = turns.length > 0 && turns.every((el) => el.classList.contains("is-open"));
-      allBtn.textContent = everyOpen ? "全部折叠" : "全部展开";
+    const msgs = S.D?.input?.traces?.[t]?.messages || [];
+    const { historyTurns } = extractTurnHistory(S.D, t, msgs);
+    const box = $(`#${prefix}hist-${t}`, root);
+    if (box) {
+      box.outerHTML = historyBoxHTML(t, historyTurns);
+      markProse($(`#${prefix}hist-${t}`, root));
     }
     scheduleThreadsCompensate();
     return;
@@ -1808,8 +1885,8 @@ function onInputClick(e) {
       histToggle.setAttribute("aria-expanded", "false");
       const act = $(".hist-act", histToggle);
       if (act) act.textContent = "展开";
-      const allBtn = box ? $("[data-hist-all]", box) : null;
-      if (allBtn) allBtn.hidden = true;
+      const acts = box ? $(".hist-actions", box) : null;
+      if (acts) acts.hidden = true;
     }
     scheduleThreadsCompensate();
     return;
@@ -1986,8 +2063,11 @@ function jump(eid) {
   const { historyTurns } = extractTurnHistory(S.D, ev.t, S.D.input?.traces?.[ev.t]?.messages || []);
   const histHit = historyTurns.find((turn) => turn.startIdx >= 0 && ev.m >= turn.startIdx && ev.m < turn.endIdx);
   if (histHit) {
+    const turnKey = `${ev.t}:${histHit.turnNo}`;
     S.openHistory = true;
-    S.openHistTurns.add(`${ev.t}:${histHit.turnNo}`);
+    S.openHistTurns.add(turnKey);
+    S.histClosedQ.delete(turnKey);
+    S.histClosedA.delete(turnKey);
     const box = $(`#${prefix}hist-${ev.t}`, root);
     if (box) {
       box.outerHTML = historyBoxHTML(ev.t, historyTurns);
