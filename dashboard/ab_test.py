@@ -51,7 +51,7 @@ GPT_DIR = "gpt_answer"
 GPT_QUESTIONS_REL = f"{GPT_DIR}/questions.jsonl"
 GPT_RAW_REL = f"{GPT_DIR}/raw"
 
-AB_PAYLOAD_VERSION = 11
+AB_PAYLOAD_VERSION = 12
 ROUND_RE = re.compile(r"^version_(\d{8})_(.+)$")
 CASE_EQ_RE = re.compile(r"(?:^|_)eq_(\d+)$")
 
@@ -310,12 +310,14 @@ def _is_after_evaluated(status: str) -> bool:
 
 
 def _scan_side_attribution(round_dir: Path, side: str):
-    """Return `(eqs_set, trace_to_retest_trace)` present in ``agent_<side>_opt/eval_output/attribution.jsonl``."""
+    """Return `(eqs_set, trace_to_retest_trace, p0_counts, multi_turn_keys)` from ``attribution.jsonl``."""
     attr_path = round_dir / SIDE_DIR[side] / ATTR_REL
     eqs = set()
     traces = {}
+    p0_counts = {}
+    multi_keys = set()
     if not attr_path.is_file():
-        return eqs, traces
+        return eqs, traces, p0_counts, multi_keys
     try:
         with open(attr_path, encoding="utf-8", errors="replace") as fh:
             for line in fh:
@@ -327,9 +329,23 @@ def _scan_side_attribution(round_dir: Path, side: str):
                     continue
                 smeta = row.get("session_meta") or {}
                 turns = row.get("turns") or []
+                is_multi = len(turns) > 1
                 first_trace = str(((turns[0].get("meta") or {}).get("trace_id")) if turns and isinstance(turns[0], dict) else "")
                 if not first_trace:
                     first_trace = str(smeta.get("trace_id") or "")
+                p0_n = 0
+                for turn in turns:
+                    if not isinstance(turn, dict):
+                        continue
+                    for prob in turn.get("problem") or []:
+                        if isinstance(prob, dict) and str(prob.get("severity") or "").strip().upper() == "P0":
+                            p0_n += 1
+                    tid = str((turn.get("meta") or {}).get("trace_id") or "")
+                    if tid:
+                        traces.setdefault(tid, tid)
+                for prob in row.get("session_problem") or []:
+                    if isinstance(prob, dict) and str(prob.get("severity") or "").strip().upper() == "P0":
+                        p0_n += 1
                 for cand in (smeta.get("case_key"), smeta.get("case_id")):
                     m = CASE_EQ_RE.search(str(cand or ""))
                     if m:
@@ -337,18 +353,36 @@ def _scan_side_attribution(round_dir: Path, side: str):
                         eqs.add(eq_num)
                         if first_trace:
                             traces[eq_num] = first_trace
+                        if p0_n:
+                            p0_counts[eq_num] = max(p0_counts.get(eq_num, 0), p0_n)
+                        if is_multi:
+                            multi_keys.add(eq_num)
                         break
-                for turn in turns:
-                    if not isinstance(turn, dict):
-                        continue
-                    tid = str((turn.get("meta") or {}).get("trace_id") or "")
-                    if tid:
-                        traces.setdefault(tid, tid)
                 if smeta.get("trace_id"):
-                    traces.setdefault(str(smeta["trace_id"]), first_trace or str(smeta["trace_id"]))
+                    stid = str(smeta["trace_id"])
+                    traces.setdefault(stid, first_trace or stid)
+                    if p0_n:
+                        p0_counts[stid] = max(p0_counts.get(stid, 0), p0_n)
+                    if is_multi:
+                        multi_keys.add(stid)
+                if first_trace:
+                    if p0_n:
+                        p0_counts[first_trace] = max(p0_counts.get(first_trace, 0), p0_n)
+                    if is_multi:
+                        multi_keys.add(first_trace)
     except OSError:
         pass
-    return eqs, traces
+    return eqs, traces, p0_counts, multi_keys
+
+
+def _norm_turn_kind(turn_val, session_round=None):
+    raw = str(turn_val or "").strip().lower()
+    if raw in ("single", "multi"):
+        return raw
+    sr = _as_int(session_round)
+    if sr is not None:
+        return "multi" if sr > 1 else "single"
+    return ""
 
 
 def _read_bench_rows(round_dir: Path):
@@ -378,12 +412,15 @@ def _read_bench_rows(round_dir: Path):
                     "task": str(row.get("task") or "").strip(),
                     "sub": str(row.get("subtask") or "").strip(),
                     "eval_category": str(row.get("eval_category") or "").strip(),
+                    "turn": _norm_turn_kind(row.get("turn_type") or row.get("turn"), row.get("session_round")),
                     "before_status": "missing",
                     "before_b_reason": "",
                     "before_trace_id": "",
+                    "before_severity": "",
                     "before_paths": [],
                     "after_status": "missing",
                     "after_trace_id": "",
+                    "after_severity": "",
                     "after_paths": [],
                 })
     except OSError:
@@ -395,12 +432,21 @@ def _read_pairs_index(round_dir: Path):
     path = round_dir / PAIRS_INDEX_REL
     if not path.is_file():
         return _read_bench_rows(round_dir)
+    bench_turns = {}
+    for brow in _read_bench_rows(round_dir):
+        if brow["turn"]:
+            bench_turns[brow["eq"]] = brow["turn"]
+            if brow["trace"]:
+                bench_turns[brow["trace"]] = brow["turn"]
     rows = []
     for idx, row in enumerate(read_rows(path), 1):
         eq = _as_int(row.get("eq_index")) or idx
         trace = str(row.get("trace_id") or "").strip()
         if not trace and not row.get("case_key"):
             continue
+        turn_kind = _norm_turn_kind(row.get("turn_type") or row.get("turn"), row.get("session_round"))
+        if not turn_kind:
+            turn_kind = bench_turns.get(eq) or bench_turns.get(trace) or ""
         rows.append({
             "eq": eq,
             "case_key": str(row.get("case_key") or f"eq_{eq:05d}"),
@@ -411,12 +457,15 @@ def _read_pairs_index(round_dir: Path):
             "task": str(row.get("task") or "").strip(),
             "sub": str(row.get("subtask") or "").strip(),
             "eval_category": str(row.get("eval_category") or "").strip(),
+            "turn": turn_kind,
             "before_status": str(row.get("before_status") or "").strip(),
             "before_b_reason": str(row.get("before_b_reason") or "").strip(),
             "before_trace_id": str(row.get("before_trace_id") or "").strip(),
+            "before_severity": str(row.get("before_severity") or "").strip(),
             "before_paths": _split_paths(row.get("before_cls_paths")),
             "after_status": str(row.get("after_status") or "").strip(),
             "after_trace_id": str(row.get("after_trace_id") or "").strip(),
+            "after_severity": str(row.get("after_severity") or "").strip(),
             "after_paths": _split_paths(row.get("after_cls_paths")),
         })
     return rows
@@ -751,8 +800,8 @@ def build_round(round_dir: Path, order: int, version: str, samples=None,
     by_trace_scene, by_session_scene = _sample_scene_index(samples)
     model = (meta.get("models") or [""])[0]
 
-    before_eqs, before_attr_traces = _scan_side_attribution(round_dir, "before")
-    after_eqs, after_attr_traces = _scan_side_attribution(round_dir, "after")
+    before_eqs, before_attr_traces, before_p0, before_multi = _scan_side_attribution(round_dir, "before")
+    after_eqs, after_attr_traces, after_p0, after_multi = _scan_side_attribution(round_dir, "after")
 
     def has_detail(side: str, row: dict) -> bool:
         eq = row["eq"]
@@ -799,6 +848,12 @@ def build_round(round_dir: Path, order: int, version: str, samples=None,
         b_detail = f"before-{eq}" if (b_eval and has_detail("before", row)) else None
         a_detail = f"after-{eq}" if (a_eval and has_detail("after", row)) else None
 
+        b_sev = row["before_severity"]
+        a_sev = row["after_severity"]
+        b_p0 = before_p0.get(eq) or before_p0.get(row["before_trace_id"]) or before_p0.get(trace) or (1 if b_sev.upper() == "P0" else 0)
+        a_tid = after_attr_traces.get(eq) or row["after_trace_id"] or trace
+        a_p0 = after_p0.get(eq) or after_p0.get(a_tid) or after_p0.get(trace) or (1 if a_sev.upper() == "P0" else 0)
+
         before_obj = {
             "trace": trace,
             "model": model,
@@ -806,15 +861,26 @@ def build_round(round_dir: Path, order: int, version: str, samples=None,
             "n": len(row["before_paths"]),
             "paths": row["before_paths"],
             "status": row["before_status"],
+            "sev": b_sev,
+            "p0": b_p0,
         } if b_eval else None
         after_obj = {
-            "trace": after_attr_traces.get(eq) or row["after_trace_id"] or trace,
+            "trace": a_tid,
             "model": model,
             "detail": a_detail,
             "n": len(row["after_paths"]),
             "paths": row["after_paths"],
             "status": row["after_status"],
+            "sev": a_sev,
+            "p0": a_p0,
         } if (a_eval or row["after_status"] in ("failed", "pending")) else None
+
+        turn_kind = row.get("turn") or ""
+        if not turn_kind and (
+            eq in before_multi or eq in after_multi
+            or trace in before_multi or trace in after_multi or a_tid in after_multi
+        ):
+            turn_kind = "multi"
 
         pairs.append({
             "id": trace,
@@ -822,6 +888,7 @@ def build_round(round_dir: Path, order: int, version: str, samples=None,
             "q": _clip(row["question"], 160),
             "scene": task,
             "sub": sub,
+            "turn": turn_kind,
             "before": before_obj,
             "after": after_obj,
         })

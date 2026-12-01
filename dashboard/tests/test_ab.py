@@ -114,7 +114,8 @@ def canonical_round_dir(root: Path, name="version_20261106_aime_expert", after=T
 
     (base / "bench" / "bench.jsonl").write_text(
         "".join(json.dumps({"eq_index": r["eq_index"], "case_key": r["case_key"],
-                            "trace_id": r["trace_id"], "question": r["question"]}) + "\n" for r in rows),
+                            "trace_id": r["trace_id"], "question": r["question"],
+                            "turn": "multi" if r["eq_index"] == 2 else "single"}) + "\n" for r in rows),
         encoding="utf-8",
     )
     (base / "agent_before_opt" / "eval_output" / "attribution.jsonl").write_text(
@@ -290,6 +291,9 @@ class CanonicalLayoutTests(unittest.TestCase):
             self.assertEqual([pair["eq"] for pair in pairs], [1, 2])
             self.assertEqual(pairs[0]["before"]["detail"], "before-1")
             self.assertEqual(pairs[0]["after"]["detail"], "after-1")
+            self.assertEqual((pairs[0]["before"]["sev"], pairs[0]["before"]["p0"]), ("P1", 0))
+            self.assertEqual((pairs[0]["after"]["sev"], pairs[0]["after"]["p0"]), ("P2", 0))
+            self.assertEqual((pairs[0]["turn"], pairs[1]["turn"]), ("single", "multi"))
             before_refs = {ref["trace"]: ref for ref in rnd["sample_refs"]["before"]}
             self.assertEqual(before_refs["t1"]["detail"], "before-1")
             after_refs = {ref["pair"]: ref for ref in rnd["sample_refs"]["after"]}

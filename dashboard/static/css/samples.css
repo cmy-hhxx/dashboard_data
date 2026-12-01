@@ -544,6 +544,22 @@
 /* Readable measure on very wide screens; on normal widths the column is narrower than this. */
 .msg.k-user .msg-body { max-width: 96ch; justify-self: end; }
 .msg.k-answer .msg-body { max-width: 104ch; justify-self: start; }
+/* 多轮对话：问句独立分隔并全宽对齐，避免不同长度气泡左右参差不齐。 */
+.timeline.is-multi-turn .msg.k-user .msg-body { width: 100%; max-width: none; justify-self: stretch; }
+.turn-sep {
+  display: flex; align-items: center; gap: 8px;
+  padding-left: 28px; margin: 14px 0 4px;
+}
+.turn-sep.is-first { margin-top: 2px; }
+.turn-sep-tag {
+  flex: none; padding: 1px 7px; border-radius: var(--r-chip);
+  background: var(--well-2); color: var(--ink-2);
+  font-size: var(--fs-micro); font-weight: var(--w-medium); line-height: 1.5; white-space: nowrap;
+}
+.turn-sep-line {
+  flex: 1 1 auto; height: 1px;
+  background: color-mix(in oklab, var(--ink) 8%, transparent);
+}
 /* Round / sample switch: the three columns settle in together. */
 .anatomy.is-enter > .traj, .anatomy.is-enter > .timeline { animation: rise 320ms cubic-bezier(0.16, 1, 0.3, 1) both; }
 .anatomy.is-enter > .timeline { animation-delay: 40ms; }
@@ -568,6 +584,13 @@
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .msg-top .mname { color: var(--ink-2); }
+.msg-ts {
+  grid-column: 3; justify-self: start;
+  display: inline-flex; align-items: center; height: 18px; padding: 0 6px;
+  border-radius: var(--r-chip); background: var(--card); color: var(--accent);
+  font-size: var(--fs-micro); font-weight: var(--w-medium); line-height: 1; white-space: nowrap;
+}
+:root[data-mode="dark"] .msg-ts { background: var(--lift); }
 .msg-top .dur { grid-column: 5; justify-self: end; white-space: nowrap; }
 .msg-top .toggle { grid-column: 6; min-width: 4.4em; padding: 0 6px; text-align: right; color: var(--muted); font-size: var(--fs-meta); white-space: nowrap; }
 .msg-top .toggle:hover { color: var(--accent); }

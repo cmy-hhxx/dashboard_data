@@ -350,21 +350,76 @@ export function mergeSessionDetails(parts, session, product) {
    这时不渲染 Session 点评入口；旧数据 / 后处理聚合数据照旧展示。 */
 export const hasSessionComment = (D) => !!(D && D.attribution && D.attribution.summary);
 
+const USER_STAMP_RE = /^(?:\[client_id=[^\]]+\][ \t]+)?\[(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))\][ \t]+/;
+const NAIVE_DT_RE = /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?$/;
+const DATE_ONLY_RE = /^\d{4}-\d{2}-\d{2}$/;
+const TIME_FMT = {};
+
+function timeFormatter(product) {
+  const tz = product === "wencai" ? "Asia/Shanghai" : "America/New_York";
+  if (!TIME_FMT[tz]) {
+    TIME_FMT[tz] = new Intl.DateTimeFormat("sv-SE", {
+      timeZone: tz,
+      year: "numeric", month: "2-digit", day: "2-digit",
+      hour: "2-digit", minute: "2-digit", second: "2-digit",
+      hour12: false,
+    });
+  }
+  return { fmt: TIME_FMT[tz], zoneLabel: product === "wencai" ? "北京时间" : "美东时间" };
+}
+
+export function extractUserStamp(m) {
+  for (const b of m?.blocks || []) {
+    if (isContextBlock(b)) continue;
+    const text = (b.x || []).filter((x) => typeof x === "string").join("");
+    const match = USER_STAMP_RE.exec(text);
+    if (match && text.slice(match[0].length).trim()) {
+      return { iso: match[1], stripLen: match[0].length };
+    }
+    if (text.trim()) break;
+  }
+  return null;
+}
+
+export function formatMessageTime(raw, product = "aime") {
+  const text = String(raw || "").trim();
+  if (!text) return null;
+  if (DATE_ONLY_RE.test(text)) return { label: text, title: text };
+  const normalized = NAIVE_DT_RE.test(text) ? `${text.replace(" ", "T")}Z` : text;
+  const ms = Date.parse(normalized);
+  if (!Number.isFinite(ms)) return null;
+  const { fmt: formatter, zoneLabel } = timeFormatter(product);
+  const label = formatter.format(new Date(ms));
+  return { label, title: `${text}（${zoneLabel}）` };
+}
+
+export function userMessageTime(D, t, m) {
+  const stamp = extractUserStamp(m);
+  const trMeta = D?.input?.traces?.[t]?.meta || {};
+  const raw = stamp?.iso
+    || m?.ts || m?.timestamp || m?.start
+    || trMeta.request_time || trMeta.lf_start_time || trMeta.timestamp || trMeta.start_time
+    || D?.meta?.request_time || D?.session_meta?.request_time || D?.session_meta?.lf_start_time
+    || D?.date;
+  return formatMessageTime(raw, D?.product);
+}
+
 /* 当前轮次的提问文本：与消息流里的用户气泡（k === "user"）取同一来源；
    在 session 总评视图或该轮无用户消息时回退到会话级 D.question。 */
 export function roundQuestionOf(D, traceIndex = 0, sessionView = false) {
   if (!sessionView) {
     const turn = D?.input?.traces?.[traceIndex];
     const user = (turn?.messages || []).find((m) => m.k === "user");
-    const text = (user?.blocks || [])
+    const rawText = (user?.blocks || [])
       .filter((b) => !isContextBlock(b))
       .map((b) => (b.x || []).filter((x) => typeof x === "string").join(""))
       .join(" ")
+      .replace(USER_STAMP_RE, "")
       .replace(/\s+/g, " ")
       .trim();
-    if (text) return text;
+    if (rawText) return rawText;
   }
-  return D?.question || "";
+  return String(D?.question || "").replace(USER_STAMP_RE, "").trim();
 }
 
 export function sortSessionRows(rows) {
@@ -954,8 +1009,14 @@ function renderTrace() {
   }
   if (session) {
     $(`#${prefix}sout`, root).innerHTML = "";
-    $(`#${prefix}stl`, root).innerHTML = qaHTML(D);
-    markProse($(`#${prefix}stl`, root));
+    const stl = $(`#${prefix}stl`, root);
+    const totalUsers = (D.input.traces || []).reduce(
+      (n, tr) => n + (tr.messages || []).filter((m) => m.k === "user").length,
+      0,
+    );
+    stl.classList.toggle("is-multi-turn", totalUsers > 1);
+    stl.innerHTML = qaHTML(D);
+    markProse(stl);
     enter();
     scheduleThreadsCompensate();
     return;
@@ -963,11 +1024,15 @@ function renderTrace() {
   const tr = D.input.traces?.[S.trace];
   if (!tr) return renderMissingState();   // 切回这一轮时恢复空态，别把上一屏留在中间列
   renderOverview();
-  $(`#${prefix}stl`, root).innerHTML = timelineHTML(S.trace, tr.messages || [], {
+  const stl = $(`#${prefix}stl`, root);
+  const msgs = tr.messages || [];
+  const multiTurn = msgs.filter((m) => m.k === "user").length > 1;
+  stl.classList.toggle("is-multi-turn", multiTurn);
+  stl.innerHTML = timelineHTML(S.trace, msgs, {
     chainFold: compareFolds, chainCollapsed: !S.folds.chain,
   }) || `<div class="empty">该轮没有消息</div>`;
-  if (!$(".chain-box", $(`#${prefix}stl`, root))) $(`#${prefix}stl`, root).insertAdjacentHTML("beforeend", bandToggleHTML());
-  markProse($(`#${prefix}stl`, root));
+  if (!$(".chain-box", stl)) stl.insertAdjacentHTML("beforeend", bandToggleHTML());
+  markProse(stl);
   enter();
   scheduleThreadsCompensate();
 }
@@ -987,10 +1052,17 @@ function enter() {
    链路在自己的盒子里滚，用户问句和最终回答始终留在盒子的上下。 */
 const CHAIN_KINDS = new Set(["user", "answer"]);
 
+const turnSepHTML = (turnIdx) => `<div class="turn-sep${turnIdx === 0 ? " is-first" : ""}" role="separator" aria-label="第 ${turnIdx + 1} 轮">
+  <span class="turn-sep-tag num">第 ${turnIdx + 1} 轮</span>
+  <span class="turn-sep-line" aria-hidden="true"></span>
+</div>`;
+
 function timelineHTML(t, messages, ui = {}) {
   const out = [];
   let run = [];
   let pending = [];   // 出现在第一条对话消息之前的 system 之类：挂起来，等问句出来后并入它下面的链路
+  const multiTurn = messages.filter((m) => m.k === "user").length > 1;
+  let turnIdx = 0;
   const flush = () => {
     if (!run.length) return;
     const head = ui.chainFold
@@ -1013,6 +1085,10 @@ function timelineHTML(t, messages, ui = {}) {
   messages.forEach((m, i) => {
     if (CHAIN_KINDS.has(m.k)) {
       flush();
+      if (multiTurn && m.k === "user") {
+        out.push(turnSepHTML(turnIdx));
+        turnIdx += 1;
+      }
       out.push(msgHTML(t, i, m));
       if (m.k === "user" && !S.sessionView) {
         const uctx = userCtxHTML(t, i, m);
@@ -1038,9 +1114,21 @@ function timelineHTML(t, messages, ui = {}) {
    the full tool/LLM trace. */
 function qaHTML(D) {
   const rows = [];
-  (D.input.traces || []).forEach((tr, t) => {
+  const traces = D.input.traces || [];
+  const multiTurn = traces.reduce(
+    (n, tr) => n + (tr.messages || []).filter((m) => m.k === "user").length,
+    0,
+  ) > 1;
+  let turnIdx = 0;
+  traces.forEach((tr, t) => {
     (tr.messages || []).forEach((m, i) => {
-      if (m.k === "user" || m.k === "answer") rows.push(msgHTML(t, i, m));
+      if (m.k === "user" || m.k === "answer") {
+        if (multiTurn && m.k === "user") {
+          rows.push(turnSepHTML(turnIdx));
+          turnIdx += 1;
+        }
+        rows.push(msgHTML(t, i, m));
+      }
     });
   });
   return rows.join("") || `<div class="empty">这一组没有 QA 消息</div>`;
@@ -1072,6 +1160,8 @@ function msgHTML(t, i, m) {
   const foldable = answerFold || !FOLD_OPEN.has(m.k);
   const folded = answerFold ? S.closedAnswers.has(key) : (!FOLD_OPEN.has(m.k) && !S.open.has(key));
   const time = m.dur != null ? `<span class="num dur">${m.dur >= 1000 ? fmt(m.dur / 1000, 1) + " s" : m.dur + " ms"}</span>` : "";
+  const userTs = m.k === "user" ? userMessageTime(D, t, m) : null;
+  const tsHTML = userTs ? `<span class="msg-ts num" title="${esc(userTs.title)}">${esc(userTs.label)}</span>` : "";
   const who = KIND[m.k] || m.k;
   const firstUser = t === 0 ? S.D.input.traces[0].messages.findIndex((x) => x.k === "user") : -1;
   const trans = t === 0 && i === firstUser && S.D.question_zh && S.D.question_zh !== S.D.question ? S.D.question_zh : "";
@@ -1082,7 +1172,7 @@ function msgHTML(t, i, m) {
     <div class="msg-body"><div class="msg-top">
       <span class="who">${who}</span>
       <span class="num idx faint">#${i}</span>
-      ${m.name ? `<span class="mname">${esc(m.name)}</span>` : m.model ? `<span class="faint">${esc(m.model)}</span>` : '<span></span>'}
+      ${tsHTML || (m.name ? `<span class="mname">${esc(m.name)}</span>` : m.model ? `<span class="faint">${esc(m.model)}</span>` : '<span></span>')}
       ${time}
       ${!foldable || !hasBody ? '<span></span>' : `<button type="button" class="toggle" data-fold="${key}"${answerFold ? ' data-fold-kind="answer"' : ""}>${folded ? "展开" : "收起"}</button>`}
       <span class="evs">${sevs.map((s) => `<i style="--c:${sevColor(s)}" title="${s} 证据"></i>`).join("")}</span>
@@ -1204,21 +1294,32 @@ function pieceHTML(t, mi, bi, b, kind = "") {
     .map((e) => ({ e: [e], src: D.evidence[e].src, s: D.evidence[e].o[0], z: D.evidence[e].o[1] }));
 
   if (!gaps) {
-    const fullText = b.x.join("");
+    let fullText = b.x.join("");
+    let localMarks = marks;
+    if (kind === "user") {
+      const match = USER_STAMP_RE.exec(fullText);
+      if (match && fullText.slice(match[0].length).trim()) {
+        const shift = match[0].length;
+        fullText = fullText.slice(shift);
+        localMarks = marks
+          .map((k) => ({ ...k, s: Math.max(0, k.s - shift), z: Math.max(0, k.z - shift) }))
+          .filter((k) => k.z > k.s);
+      }
+    }
     const pages = splitBlockPages(fullText, blockPageLimit(kind, b.l));
     if (pages.length <= 1) {
       if (plain) {
         const html = renderContent(fullText, b.f);
-        const attr = marks.filter((k) => k.src === "attr");
+        const attr = localMarks.filter((k) => k.src === "attr");
         return attr.length ? `<div class="md-find" data-src="${t}:${mi}:${bi}" data-ev="${attr.map((k) => k.e[0]).join(" ")}">${html}</div>` : html;
       }
-      if (!marks.length) return renderContent(fullText, b.f);
-      return segment(fullText, marks, markHTML, b.f === "json" ? "plain" : "inline");
+      if (!localMarks.length) return renderContent(fullText, b.f);
+      return segment(fullText, localMarks, markHTML, b.f === "json" ? "plain" : "inline");
     }
     const blkKey = `${t}:${mi}:${bi}`;
     const pageIdx = Math.max(0, Math.min(pages.length - 1, S.blockPages.get(blkKey) ?? 0));
     const pg = pages[pageIdx];
-    const local = marks
+    const local = localMarks
       .filter((k) => k.s < pg.end && k.z > pg.start)
       .map((k) => ({
         s: Math.max(0, k.s - pg.start),
@@ -1227,7 +1328,7 @@ function pieceHTML(t, mi, bi, b, kind = "") {
         src: k.src,
       }));
     const evPages = new Set();
-    marks.forEach((k) => {
+    localMarks.forEach((k) => {
       if (k.src !== "attr") return;
       const p0 = pageIndexForOffset(pages, k.s);
       const p1 = pageIndexForOffset(pages, Math.max(k.s, k.z - 1));

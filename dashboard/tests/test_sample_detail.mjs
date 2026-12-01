@@ -15,6 +15,7 @@ const {
   sortSessionRows, canLazyLoadSession, pickLazyRound, buildLazyRoundDetail,
   blockPageLimit, splitBlockPages, pageIndexForOffset, pageWindow,
   isContextBlock, splitUserBlocks, contextMeta,
+  extractUserStamp, formatMessageTime, userMessageTime,
 } = await import("../static/js/sample_detail.js");
 const { sessionRows } = await import("../static/js/compare.js");
 
@@ -259,4 +260,28 @@ test("splitUserBlocks and contextMeta separate injected context and exclude it f
     input: { traces: [{ messages: [{ k: "user", blocks }] }] },
   };
   assert.equal(roundQuestionOf(D, 0, false), "Ok noted");
+});
+
+test("userMessageTime extracts inline stamp or falls back to trace/meta request_time in product timezone", () => {
+  const stampedMsg = {
+    k: "user",
+    blocks: [{ l: null, x: ["[2026-11-30T08:33:47-05:00] I misspoke, I meant IBB AND XBI rotation"] }],
+  };
+  assert.deepEqual(extractUserStamp(stampedMsg), {
+    iso: "2026-11-30T08:33:47-05:00",
+    stripLen: "[2026-11-30T08:33:47-05:00] ".length,
+  });
+  const D1 = { product: "aime", input: { traces: [{ meta: {}, messages: [stampedMsg] }] } };
+  assert.equal(userMessageTime(D1, 0, stampedMsg)?.label, "2026-11-30 08:33:47");
+  assert.equal(roundQuestionOf(D1, 0, false), "I misspoke, I meant IBB AND XBI rotation");
+
+  const plainMsg = { k: "user", blocks: [{ l: null, x: ["Delete all three META alerts"] }] };
+  const D2 = {
+    product: "aime",
+    meta: { request_time: "2026-11-30T13:31:05Z" },
+    input: { traces: [{ meta: {}, messages: [plainMsg] }] },
+  };
+  assert.equal(userMessageTime(D2, 0, plainMsg)?.label, "2026-11-30 08:31:05");
+  assert.equal(formatMessageTime("2026-11-30T13:31:05Z", "wencai")?.label, "2026-11-30 21:31:05");
+  assert.equal(formatMessageTime("2026-11-30", "aime")?.label, "2026-11-30");
 });

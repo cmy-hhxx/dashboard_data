@@ -5,7 +5,7 @@ import test from "node:test";
 // the other front-end tests (core.js reads location.search at import time).
 globalThis.location = { search: "" };
 globalThis.window = {};
-const { parseCompareURL, resolveCompareFace, pickRound, sortPairs, filterPairs, pagePairs, pairGaps, readyOf, detailReady, timelineModel, splitRoundTitle, timelinePlotHTML } =
+const { parseCompareURL, resolveCompareFace, pickRound, sortPairs, filterPairs, pairDiffKind, pairP0Kind, pairTurnKind, pairModelEntries, rowCountsHTML, pagePairs, pairGaps, readyOf, detailReady, timelineModel, splitRoundTitle, timelinePlotHTML } =
   await import("../static/js/compare.js");
 
 const pair = (eq, before, after, q = `题目 ${eq}`) => ({ id: `t${eq}`, eq, q, before: { n: before, detail: "s1" }, after: after == null ? null : { n: after, detail: eq } });
@@ -135,4 +135,74 @@ test("splitRoundTitle separates parenthetical notes and timelinePlotHTML renders
   assert.match(html, /class="compare-tl-name">1127 内部评测</);
   assert.match(html, /class="compare-tl-note">Bench500\+专项203</);
   assert.match(html, /title="AIME v1127 内部评测 · expert"/);
+});
+
+test("diff and P0 filters match better, worse, added P0, and cleared P0 pairs", () => {
+  const mk = (eq, bN, aN, bP0 = 0, aP0 = 0, bSev = "", aSev = "") => ({
+    id: `t${eq}`,
+    eq,
+    q: `题目 ${eq}`,
+    before: { n: bN, p0: bP0, sev: bSev, detail: `b${eq}` },
+    after: { n: aN, p0: aP0, sev: aSev, detail: `a${eq}` },
+  });
+  const list = [
+    mk(1, 5, 2, 1, 0, "P0", "P2"), // better + cleared P0
+    mk(2, 2, 6, 0, 2, "P2", "P0"), // worse + added P0
+    mk(3, 3, 3, 1, 1, "P0", "P0"), // flat + kept P0
+    mk(4, 1, 1, 0, 0, "P1", "P0"), // flat + added P0 via sev fallback
+    { id: "t5", eq: 5, q: "题目 5", before: null, after: { n: 2, p0: 1, sev: "P0", detail: "a5" } },
+  ];
+  assert.equal(pairDiffKind(list[0]), "better");
+  assert.equal(pairDiffKind(list[1]), "worse");
+  assert.equal(pairDiffKind(list[2]), "flat");
+  assert.equal(pairDiffKind(list[4]), "");
+  assert.equal(pairP0Kind(list[0]), "clear");
+  assert.equal(pairP0Kind(list[1]), "add");
+  assert.equal(pairP0Kind(list[2]), "keep");
+  assert.equal(pairP0Kind(list[3]), "add");
+  assert.deepEqual(filterPairs(list, "", "better").map((p) => p.eq), [1]);
+  assert.deepEqual(filterPairs(list, "", "worse").map((p) => p.eq), [2]);
+  assert.deepEqual(filterPairs(list, "", "p0-add").map((p) => p.eq), [2, 4]);
+  assert.deepEqual(filterPairs(list, "", "p0-clear").map((p) => p.eq), [1]);
+  assert.deepEqual(filterPairs(list, "题目 4", "p0-add").map((p) => p.eq), [4]);
+});
+
+test("rowCountsHTML renders compact color-coded counts for 2 models and N models", () => {
+  const two = rowCountsHTML(
+    { before: { n: 3 }, after: { n: 7 } },
+    { before_label: "线上旧版", after_label: "线上新版(20261127 online-expert)" },
+  );
+  assert.equal(two.tip, "线上旧版 3 · 线上新版(20261127 online-expert) 7");
+  assert.match(two.html, /class="cmp-pair"/);
+  assert.match(two.html, />3<\/b>.*>7<\/b>/);
+
+  const four = rowCountsHTML({
+    models: [
+      { label: "模型A", n: 9 },
+      { label: "模型B", n: 4 },
+      { label: "模型C", n: 2 },
+      { label: "模型D", n: 5 },
+    ],
+  });
+  assert.equal(pairModelEntries({ models: [{ label: "A", n: 1 }, { label: "B", n: 2 }, { label: "C", n: 3 }, { label: "D", n: 4 }] }).length, 4);
+  assert.equal(four.count, 4);
+  assert.equal(four.tip, "模型A 9 · 模型B 4 · 模型C 2 · 模型D 5");
+  assert.match(four.html, /class="cmp-series"/);
+  assert.match(four.html, />9<\/b>.*>4<\/b>.*>2<\/b>.*>5<\/b>/);
+});
+
+test("pairTurnKind and filterPairs filter single-turn and multi-turn conversations", () => {
+  const rows = [
+    { id: "s1", eq: 1, q: "single worse", turn: "single", before: { n: 1 }, after: { n: 3 } },
+    { id: "m1", eq: 2, q: "multi better", turn: "multi", before: { n: 5 }, after: { n: 2 } },
+    { id: "m2", eq: 3, q: "multi worse", session_round: 3, before: { n: 1 }, after: { n: 4 } },
+    { id: "u1", eq: 4, q: "unknown", before: { n: 2 }, after: { n: 2 } },
+  ];
+  assert.equal(pairTurnKind(rows[0]), "single");
+  assert.equal(pairTurnKind(rows[1]), "multi");
+  assert.equal(pairTurnKind(rows[2]), "multi");
+  assert.equal(pairTurnKind(rows[3]), "");
+  assert.deepEqual(filterPairs(rows, "", "", "single").map((p) => p.eq), [1]);
+  assert.deepEqual(filterPairs(rows, "", "", "multi").map((p) => p.eq), [2, 3]);
+  assert.deepEqual(filterPairs(rows, "", "worse", "multi").map((p) => p.eq), [3]);
 });

@@ -550,11 +550,13 @@ def _build_pg_ab_payload(
 
         targets = conn.execute(
             """
-            SELECT target_id, eq_index, case_key, source_trace_id, question_text,
-                   task_category, subtask_category, extra
-            FROM public.ab_targets
-            WHERE round_id = %s
-            ORDER BY eq_index ASC
+            SELECT t.target_id, t.eq_index, t.case_key, t.source_trace_id, t.question_text,
+                   t.turn_type, t.session_round, t.task_category, t.subtask_category, t.extra,
+                   ei.is_multi_turn
+            FROM public.ab_targets t
+            LEFT JOIN public.eval_inputs ei ON ei.input_id = t.source_input_id
+            WHERE t.round_id = %s
+            ORDER BY t.eq_index ASC
             """,
             (rid,),
         ).fetchall()
@@ -563,7 +565,7 @@ def _build_pg_ab_payload(
             """
             SELECT case_id, candidate_id, target_id, eq_index, status, eval_bucket,
                    trace_id, session_id, request_time, attr_file_id, linked_output_id,
-                   input_file_id, problem_count, max_severity, is_gold
+                   input_file_id, problem_count, max_severity, p0_cnt, is_gold
             FROM public.ab_candidate_cases
             WHERE round_id = %s
             """,
@@ -679,6 +681,10 @@ def _build_pg_ab_payload(
 
             b_detail = f"before-{eq}" if (b_eval and _has_detail(bc)) else None
             a_detail = f"after-{eq}" if (a_eval and _has_detail(ac)) else None
+            b_sev = str(bc["max_severity"] or "") if bc else ""
+            a_sev = str(ac["max_severity"] or "") if ac else ""
+            b_p0 = (int(bc["p0_cnt"] or 0) or (1 if b_sev.upper() == "P0" else 0)) if bc else 0
+            a_p0 = (int(ac["p0_cnt"] or 0) or (1 if a_sev.upper() == "P0" else 0)) if ac else 0
 
             before_obj = {
                 "trace": trace,
@@ -687,6 +693,8 @@ def _build_pg_ab_payload(
                 "n": len(b_paths),
                 "paths": b_paths,
                 "status": str(bc["status"]) if bc else "missing",
+                "sev": b_sev,
+                "p0": b_p0,
             } if b_eval else None
             a_status_str = str(ac["status"]) if ac else "missing"
             after_obj = {
@@ -696,7 +704,20 @@ def _build_pg_ab_payload(
                 "n": len(a_paths),
                 "paths": a_paths,
                 "status": a_status_str,
+                "sev": a_sev,
+                "p0": a_p0,
             } if (a_eval or a_status_str in ("failed", "pending")) else None
+
+            raw_turn = str(t["turn_type"] or tex.get("turn_type") or tex.get("turn") or "").strip().lower()
+            sess_rnd = t["session_round"] or tex.get("session_round")
+            if raw_turn in ("single", "multi"):
+                turn_kind = raw_turn
+            elif t["is_multi_turn"] is not None:
+                turn_kind = "multi" if t["is_multi_turn"] else "single"
+            elif sess_rnd is not None:
+                turn_kind = "multi" if int(sess_rnd) > 1 else "single"
+            else:
+                turn_kind = ""
 
             pairs.append({
                 "id": trace,
@@ -704,6 +725,7 @@ def _build_pg_ab_payload(
                 "q": ab_test._clip(q, 160),
                 "scene": task,
                 "sub": sub,
+                "turn": turn_kind,
                 "before": before_obj,
                 "after": after_obj,
             })

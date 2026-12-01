@@ -23,7 +23,7 @@ const SAMPLE_VIEW_RESET = {
 const C = {
   root: null, ctx: null, product: null, round: null, pairs: [], list: [], page: 1, query: "",
   pairId: null, gen: "", skelKey: "", listKey: "", sidesKey: "", token: 0, details: [],
-  listOff: false, syncScroll: false, verifyOnly: false, sides: { b: true, a: true, g: true },
+  listOff: false, syncScroll: false, verifyOnly: false, diffFilter: "", turnFilter: "", sides: { b: true, a: true, g: true },
 };
 
 /* ---------------------------------------------------------------- pure helpers (tested) */
@@ -321,10 +321,58 @@ export function sortPairs(pairs) {
     .sort((a, b) => readyOf(b) - readyOf(a) || changeOf(b) - changeOf(a) || Number(a.eq || 0) - Number(b.eq || 0));
 }
 
-export function filterPairs(pairs, query) {
+export function sideHasP0(side) {
+  return !!side && (Number(side.p0 || 0) > 0 || String(side.sev || "").toUpperCase() === "P0");
+}
+
+export function pairDiffKind(pair) {
+  if (!pair?.before || !pair?.after) return "";
+  const bn = pair.before.n;
+  const an = pair.after.n;
+  if (bn == null || an == null) return "";
+  const diff = Number(an) - Number(bn);
+  if (diff < 0) return "better";
+  if (diff > 0) return "worse";
+  return "flat";
+}
+
+export function pairP0Kind(pair) {
+  if (!pair?.before || !pair?.after) return "";
+  const beforeP0 = sideHasP0(pair.before);
+  const afterP0 = sideHasP0(pair.after);
+  if (!beforeP0 && afterP0) return "add";
+  if (beforeP0 && !afterP0) return "clear";
+  if (beforeP0 && afterP0) return "keep";
+  return "";
+}
+
+export function pairTurnKind(pair) {
+  const turn = String(pair?.turn || "").trim().toLowerCase();
+  if (turn === "single" || turn === "multi") return turn;
+  const sr = Number(pair?.session_round || 0);
+  if (sr > 1) return "multi";
+  if (sr === 1) return "single";
+  return "";
+}
+
+export function matchesDiffFilter(pair, diffFilter = "") {
+  if (!diffFilter) return true;
+  if (diffFilter === "better") return pairDiffKind(pair) === "better";
+  if (diffFilter === "worse") return pairDiffKind(pair) === "worse";
+  if (diffFilter === "p0-add") return pairP0Kind(pair) === "add";
+  if (diffFilter === "p0-clear") return pairP0Kind(pair) === "clear";
+  return true;
+}
+
+export function filterPairs(pairs, query, diffFilter = "", turnFilter = "") {
   const needle = String(query || "").trim().toLowerCase();
-  if (!needle) return Array.isArray(pairs) ? pairs.slice() : [];
-  return (Array.isArray(pairs) ? pairs : []).filter((pair) => String(pair.q || "").toLowerCase().includes(needle));
+  const list = Array.isArray(pairs) ? pairs : [];
+  if (!needle && !diffFilter && !turnFilter) return list.slice();
+  return list.filter((pair) => {
+    if (needle && !String(pair.q || "").toLowerCase().includes(needle)) return false;
+    if (turnFilter && pairTurnKind(pair) !== turnFilter) return false;
+    return matchesDiffFilter(pair, diffFilter);
+  });
 }
 
 export function pagePairs(pairs, page, size = PAGE) {
@@ -368,24 +416,79 @@ const roundCount = (round) => Number(round?.fixed?.total) || Number(round?.targe
 const isVerified = (pair) => !!C.round?.verify?.[pair?.id];
 const verifiedCount = (round) => (Array.isArray(round?.pairs) ? round.pairs : [])
   .filter((pair) => !!round.verify?.[pair.id]).length;
+const hasP0Meta = (pairs) => (Array.isArray(pairs) ? pairs : []).some(
+  (pair) => (pair?.before && (pair.before.p0 != null || pair.before.sev != null))
+    || (pair?.after && (pair.after.p0 != null || pair.after.sev != null)),
+);
+const hasTurnMeta = (pairs) => (Array.isArray(pairs) ? pairs : []).some((pair) => !!pairTurnKind(pair));
+const MODEL_DOTS = [
+  "var(--muted)",
+  "var(--accent)",
+  "var(--loc-vir)",
+  "var(--loc-ulq)",
+  "var(--sev-2)",
+  "var(--ink-2)",
+];
+const DIFF_FILTERS = [
+  { key: "better", label: "变好", tone: "is-better", title: "问题数减少的题目" },
+  { key: "worse", label: "变差", tone: "is-worse", title: "问题数增多的题目" },
+  { key: "p0-add", label: "新增P0", tone: "is-p0-add", title: "对比版本新出现 P0 的题目" },
+  { key: "p0-clear", label: "消除P0", tone: "is-p0-clear", title: "对比版本消除 P0 的题目" },
+];
+const TURN_FILTERS = [
+  { key: "single", label: "单轮对话", title: "仅看单轮对话题目" },
+  { key: "multi", label: "多轮对话", title: "仅看多轮对话题目" },
+];
+
+export function pairModelEntries(pair, round = null) {
+  const list = Array.isArray(pair?.models) ? pair.models
+    : Array.isArray(pair?.candidates) ? pair.candidates : null;
+  if (list && list.length) {
+    return list.map((item, idx) => ({
+      label: item?.label || item?.description || item?.model || `模型 ${idx + 1}`,
+      n: item?.n != null ? Number(item.n) : null,
+      p0: Number(item?.p0 || 0),
+      sev: item?.sev || "",
+    }));
+  }
+  const beforeName = round?.before_label || "基线";
+  const afterName = round?.after_label || "对比";
+  return [
+    {
+      label: beforeName,
+      n: pair?.before ? Number(pair.before.n || 0) : null,
+      p0: Number(pair?.before?.p0 || 0),
+      sev: pair?.before?.sev || "",
+    },
+    {
+      label: afterName,
+      n: pair?.after ? Number(pair.after.n || 0) : null,
+      p0: Number(pair?.after?.p0 || 0),
+      sev: pair?.after?.sev || "",
+    },
+  ];
+}
 function listPairs() {
-  const base = filterPairs(sortPairs(C.pairs), C.query);
+  const base = filterPairs(sortPairs(C.pairs), C.query, C.diffFilter, C.turnFilter);
   return C.verifyOnly ? base.filter(isVerified) : base;
 }
 
 /* ---------------------------------------------------------------- shell */
 function skeleton(host, round, hasAB = false) {
   const mode = modelMode(round);
+  const totalCount = roundCount(round);
   const backBtn = hasAB
     ? `<button type="button" class="compare-back compare-to-ab" data-act="to-ab" title="返回版本对比分析" aria-label="返回版本对比分析">${CHEV_LEFT}<span>分析</span></button>`
     : `<button type="button" class="compare-back" data-act="testsets" title="返回测试集" aria-label="返回测试集">${CHEV_LEFT}</button>`;
   const railBackBtn = hasAB
     ? `<button type="button" class="compare-rail-ab" data-act="to-ab" title="返回版本对比分析" aria-label="返回版本对比分析">${CHEV_LEFT}<span>分析</span></button>`
     : "";
+  const diffFilterHTML = DIFF_FILTERS.map((f) => `<button type="button" class="compare-qfilter ${f.tone}" data-act="diff-filter" data-filter="${f.key}" aria-pressed="${C.diffFilter === f.key}" title="${esc(f.title)}"><span class="compare-qfilter-k"><i></i><span>${f.label}</span></span><b class="num" data-fcount="${f.key}">0</b></button>`).join("");
+  const turnFilterHTML = TURN_FILTERS.map((f) => `<button type="button" class="compare-qfilter is-turn" data-act="turn-filter" data-turn="${f.key}" aria-pressed="${C.turnFilter === f.key}" title="${esc(f.title)}"><span class="compare-qfilter-k"><span>${f.label}</span></span><b class="num" data-tcount="${f.key}">0</b></button>`).join("");
   host.innerHTML = `<div class="compare-standalone-head">
       <b class="compare-top-name">${esc(roundName(round))}</b>
       ${mode ? `<span class="compare-mode">${esc(mode)} 模式</span>` : ""}
-      <span class="compare-top-count num">${fmt(roundCount(round))} 道题目</span>
+      <span class="compare-top-count num">${fmt(totalCount)} 道题目</span>
     </div>
     <div class="bench bench-compare">
     <aside class="pane pane-sticky compare-list" aria-label="同题列表">
@@ -394,20 +497,24 @@ function skeleton(host, round, hasAB = false) {
       <div class="pane-head compare-list-head">
         <div class="compare-round">
           ${backBtn}
-          <b class="compare-top-name">${esc(roundName(round))}</b>
-          <span class="compare-top-count num">${fmt(roundCount(round))} 道题目</span>
+          <b class="compare-top-name" title="${esc(roundName(round))}">${esc(roundName(round))}</b>
+          <span class="compare-round-meta">
+            ${mode ? `<span class="compare-mode-tag" title="${esc(`${mode} 模式`)}">${esc(mode)}</span>` : ""}
+            <span class="compare-top-count num" title="${esc(`${fmt(totalCount)} 道题目`)}">${fmt(totalCount)} 题</span>
+          </span>
         </div>
-        <div class="compare-modes">
-          ${mode ? `<span class="compare-mode">${esc(mode)} 模式</span>` : ""}
-          <span class="compare-models" role="group" aria-label="选择要展示的模型"></span>
+        <div class="compare-models" role="group" aria-label="选择要展示的版本列" hidden></div>
+        <div class="search-row">
+          <input class="search" id="cmpq" type="search" placeholder="搜索问题" autocomplete="off">
+          <button type="button" class="compare-icon-btn compare-sync" data-act="sync" aria-pressed="${C.syncScroll}" title="同步滚动" aria-label="同步滚动">${SYNC_ICON}</button>
+          <button type="button" class="compare-icon-btn collapse-btn" data-act="toggle-list" title="折叠同题列表" aria-label="折叠同题列表">${CHEV_LEFT}</button>
         </div>
-        <input class="search" id="cmpq" type="search" placeholder="搜索问题" autocomplete="off">
+        <div class="compare-filters" role="group" aria-label="按变化筛选">${diffFilterHTML}${turnFilterHTML}</div>
         <div class="list-meta">
           <span id="cmpcount" class="num"></span>
           <span class="meta-end">
             ${verifiedCount(round) ? `<button type="button" class="compare-filter" data-act="verify-only" aria-pressed="${C.verifyOnly}" title="只看有事实核验的题目">${VERIFY_ICON}<span>有核验</span><b class="num">${verifiedCount(round)}</b></button>` : ""}
-            <button type="button" class="compare-icon-btn compare-sync" data-act="sync" aria-pressed="${C.syncScroll}" title="同步滚动" aria-label="同步滚动">${SYNC_ICON}</button>
-            <button type="button" class="compare-icon-btn" data-act="toggle-list" title="折叠同题列表" aria-label="折叠同题列表">${CHEV_LEFT}</button>
+            <button type="button" class="reset" id="cmpreset" data-act="reset-filters" hidden>重置</button>
           </span>
         </div>
       </div>
@@ -568,6 +675,40 @@ function wireSkeleton(host) {
       $("#cmplist", host).scrollTop = 0;
       return;
     }
+    if (act?.dataset.act === "diff-filter") {
+      const next = act.dataset.filter || "";
+      C.diffFilter = C.diffFilter === next ? "" : next;
+      C.page = 1;
+      C.list = listPairs();
+      C.listKey = "";
+      paintList(pagePairs(C.list, C.page));
+      $("#cmplist", host).scrollTop = 0;
+      return;
+    }
+    if (act?.dataset.act === "turn-filter") {
+      const next = act.dataset.turn || "";
+      C.turnFilter = C.turnFilter === next ? "" : next;
+      C.page = 1;
+      C.list = listPairs();
+      C.listKey = "";
+      paintList(pagePairs(C.list, C.page));
+      $("#cmplist", host).scrollTop = 0;
+      return;
+    }
+    if (act?.dataset.act === "reset-filters") {
+      C.query = "";
+      C.diffFilter = "";
+      C.turnFilter = "";
+      C.verifyOnly = false;
+      const search = $("#cmpq", host);
+      if (search) search.value = "";
+      C.page = 1;
+      C.list = listPairs();
+      C.listKey = "";
+      paintList(pagePairs(C.list, C.page));
+      $("#cmplist", host).scrollTop = 0;
+      return;
+    }
     if (act?.dataset.act === "side") {
       const side = act.dataset.side;
       if (!C.sides || !(side in C.sides)) return;
@@ -593,25 +734,108 @@ function applyLayout() {
 
 const VERIFY_ICON = `<svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true"><path d="M3.5 8.5 6.5 11.5 12.5 4.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
 
+export function rowCountsHTML(pair, round = null) {
+  const entries = pairModelEntries(pair, round);
+  const dotAt = (idx) => MODEL_DOTS[idx % MODEL_DOTS.length];
+  const tip = entries.map((e) => `${e.label} ${e.n == null ? "—" : fmt(e.n)}`).join(" · ");
+  if (entries.length === 2) {
+    const [b, a] = entries;
+    const bText = b.n == null ? "—" : fmt(b.n);
+    const aText = a.n == null ? "—" : fmt(a.n);
+    return {
+      count: 2,
+      entries,
+      tip,
+      html: `<span class="cmp-pair"><span class="cmp-n is-before"><i class="cmp-dot" style="--dot:${dotAt(0)}" aria-hidden="true"></i><b>${bText}</b></span><span class="cmp-arr" aria-hidden="true">→</span><span class="cmp-n is-after"><i class="cmp-dot" style="--dot:${dotAt(1)}" aria-hidden="true"></i><b>${aText}</b></span></span>`,
+    };
+  }
+  const items = entries.map((e, idx) => `<span class="cmp-n"><i class="cmp-dot" style="--dot:${dotAt(idx)}" aria-hidden="true"></i><b>${e.n == null ? "—" : fmt(e.n)}</b></span>`);
+  return {
+    count: entries.length,
+    entries,
+    tip,
+    html: `<span class="cmp-series">${items.join("")}</span>`,
+  };
+}
+
 function rowHTML(pair) {
   const before = pair.before ? Number(pair.before.n || 0) : null;
   const after = pair.after ? Number(pair.after.n || 0) : null;
-  const beforeName = C.round?.before_label || "优化前";
-  const afterName = C.round?.after_label || "优化后";
   const verified = !!C.round?.verify?.[pair.id];
-  return `<button type="button" class="srow" data-pair="${esc(pair.id)}" style="--c:var(--t3)">
+  const counts = rowCountsHTML(pair, C.round);
+  const isTwo = counts.count === 2;
+  const diffKind = isTwo ? pairDiffKind(pair) : "";
+  const p0Kind = isTwo ? pairP0Kind(pair) : "";
+  const anyP0 = !isTwo && counts.entries.some((e) => e.p0 > 0 || String(e.sev || "").toUpperCase() === "P0");
+  const delta = isTwo && before != null && after != null ? after - before : null;
+  const barColor = p0Kind === "add" || anyP0 ? "var(--sev-0)"
+    : diffKind === "worse" ? "var(--sev-1)"
+      : diffKind === "better" ? "var(--accent)"
+        : "var(--t4)";
+  const deltaHTML = delta == null ? ""
+    : delta < 0 ? `<span class="cmp-delta is-better">−${fmt(-delta)}</span>`
+      : delta > 0 ? `<span class="cmp-delta is-worse">+${fmt(delta)}</span>`
+        : `<span class="cmp-delta is-flat">持平</span>`;
+  const p0HTML = p0Kind === "add" ? `<span class="cmp-p0 is-add">新增P0</span>`
+    : p0Kind === "clear" ? `<span class="cmp-p0 is-clear">消P0</span>`
+      : p0Kind === "keep" || anyP0 ? `<span class="cmp-p0 is-keep">P0</span>`
+        : "";
+  return `<button type="button" class="srow" data-pair="${esc(pair.id)}" style="--c:${barColor}">
     <span class="bar"></span>
     <span class="srow-body"><span class="q">${esc(pair.q || "（无提问）")}</span>
-    <span class="m num"><span class="srow-model">${esc(beforeName)} ${before == null ? "—" : fmt(before)} · ${esc(afterName)} ${after == null ? "—" : fmt(after)}</span>${verified ? `<span class="srow-verify" role="img" aria-label="事实核验" title="事实核验">${VERIFY_ICON}</span>` : ""}</span></span>
+    <span class="m num" title="${esc(counts.tip)}">${counts.html}${deltaHTML}${p0HTML}${verified ? `<span class="srow-verify" role="img" aria-label="事实核验" title="事实核验">${VERIFY_ICON}</span>` : ""}</span></span>
   </button>`;
+}
+
+function syncListHeadMeta(root) {
+  const pool = C.verifyOnly ? C.pairs.filter(isVerified) : C.pairs;
+  const diffPool = C.turnFilter ? pool.filter((pair) => pairTurnKind(pair) === C.turnFilter) : pool;
+  const turnPool = C.diffFilter ? pool.filter((pair) => matchesDiffFilter(pair, C.diffFilter)) : pool;
+  const counts = { better: 0, worse: 0, "p0-add": 0, "p0-clear": 0 };
+  diffPool.forEach((pair) => {
+    const dk = pairDiffKind(pair);
+    if (dk === "better") counts.better += 1;
+    else if (dk === "worse") counts.worse += 1;
+    const pk = pairP0Kind(pair);
+    if (pk === "add") counts["p0-add"] += 1;
+    else if (pk === "clear") counts["p0-clear"] += 1;
+  });
+  const turnCounts = { single: 0, multi: 0 };
+  turnPool.forEach((pair) => {
+    const tk = pairTurnKind(pair);
+    if (tk === "single" || tk === "multi") turnCounts[tk] += 1;
+  });
+  const p0Ready = hasP0Meta(C.pairs);
+  const turnReady = hasTurnMeta(C.pairs);
+  $$("[data-act='diff-filter']", root).forEach((btn) => {
+    const key = btn.dataset.filter;
+    btn.setAttribute("aria-pressed", String(C.diffFilter === key));
+    const numEl = btn.querySelector("[data-fcount]");
+    const isP0 = key === "p0-add" || key === "p0-clear";
+    if (numEl) numEl.textContent = isP0 && !p0Ready ? "—" : fmt(counts[key] || 0);
+    btn.classList.toggle("is-dim", isP0 && !p0Ready);
+  });
+  $$("[data-act='turn-filter']", root).forEach((btn) => {
+    const key = btn.dataset.turn;
+    btn.setAttribute("aria-pressed", String(C.turnFilter === key));
+    const numEl = btn.querySelector("[data-tcount]");
+    if (numEl) numEl.textContent = turnReady ? fmt(turnCounts[key] || 0) : "—";
+    btn.classList.toggle("is-dim", !turnReady);
+  });
+  const verifyBtn = $("[data-act='verify-only']", root);
+  if (verifyBtn) verifyBtn.setAttribute("aria-pressed", String(C.verifyOnly));
+  const resetBtn = $("#cmpreset", root);
+  if (resetBtn) resetBtn.hidden = !(C.query || C.diffFilter || C.turnFilter || C.verifyOnly);
 }
 
 function paintList(page) {
   const root = C.root;
-  const key = `${C.gen}|${C.round.id}|${C.query}|${C.page}|${C.list.length}|${C.verifyOnly ? 1 : 0}`;
+  const key = `${C.gen}|${C.round.id}|${C.query}|${C.diffFilter}|${C.turnFilter}|${C.page}|${C.list.length}|${C.verifyOnly ? 1 : 0}`;
+  const totalPool = C.verifyOnly ? verifiedCount(C.round) : C.pairs.length;
   $("#cmpcount", root).textContent = C.verifyOnly
-    ? `${fmt(C.list.length)} / ${fmt(verifiedCount(C.round))} 有核验`
-    : `${fmt(C.list.length)} / ${fmt(C.pairs.length)} 道同题`;
+    ? `${fmt(C.list.length)} / ${fmt(totalPool)} 有核验`
+    : `${fmt(C.list.length)} / ${fmt(totalPool)} 道同题`;
+  syncListHeadMeta(root);
   const list = $("#cmplist", root);
   if (key !== C.listKey) {
     C.listKey = key;
@@ -912,9 +1136,11 @@ async function paintSides(round, pair) {
   const modelHost = $(".compare-models", C.root);
   if (modelHost) {
     modelHost.hidden = false;
-    modelHost.innerHTML = allColumns.map((column) => {
+    modelHost.dataset.cols = String(allColumns.length);
+    modelHost.innerHTML = allColumns.map((column, idx) => {
       const on = C.sides[column.prefix] !== false;
-      return `<button type="button" class="compare-model" data-act="side" data-side="${column.prefix}" aria-pressed="${on}" title="${esc(`${on ? "隐藏" : "显示"} ${column.label}${column.model ? ` · ${column.model}` : ""}`)}">${esc(column.label)}</button>`;
+      const dot = MODEL_DOTS[idx % MODEL_DOTS.length];
+      return `<button type="button" class="compare-model" data-act="side" data-side="${column.prefix}" aria-pressed="${on}" title="${esc(`${on ? "隐藏" : "显示"} ${column.label}${column.model ? ` · ${column.model}` : ""}`)}"><i class="cmp-dot" style="--dot:${dot}" aria-hidden="true"></i><span>${esc(column.label)}</span></button>`;
     }).join("");
   }
   const rates = columns.map((column) => predictionRate(productData, column.model));
@@ -1013,6 +1239,8 @@ async function mountBackDetail(backHost, ctx, payload, round, url, hasAB) {
     C.query = "";
     C.page = 1;
     C.verifyOnly = false;
+    C.diffFilter = "";
+    C.turnFilter = "";
     skeleton(backHost, round, hasAB);
     C.skelKey = skelKey;
     C.listKey = "";
@@ -1024,11 +1252,12 @@ async function mountBackDetail(backHost, ctx, payload, round, url, hasAB) {
   C.list = listPairs();
   let wanted = url.pair ? C.list.find((pair) => String(pair.id) === String(url.pair)) : null;
   if (url.pair && !wanted) {
-    if (C.query || C.verifyOnly) {
+    if (C.query || C.verifyOnly || C.diffFilter || C.turnFilter) {
       C.query = "";
       C.verifyOnly = false;
+      C.diffFilter = "";
+      C.turnFilter = "";
       $("#cmpq", backHost).value = "";
-      $(".compare-filter", backHost)?.setAttribute("aria-pressed", "false");
       C.list = listPairs();
       wanted = url.pair ? C.list.find((pair) => String(pair.id) === String(url.pair)) : null;
     }
