@@ -5,7 +5,7 @@ import test from "node:test";
 globalThis.location = { search: "" };
 globalThis.window = {};
 const { deriveEvalStatus, shellHTML, stageHTML, flipToFace, modelRowsHTML, buildMonthlySeries, monthBarHTML, dateChartHTML, dateDetailHTML, applyData, buildPgSpeedSamples, buildPgRpmSamples } = await import("../static/js/speed.js");
-const { internalShellHTML, createInternalState, applyInternalData, buildInternalSpeedSamples, runCardHTML, historyRowsHTML, resolveRunDisplay, pagerHTML } = await import("../static/js/speed_internal.js");
+const { internalShellHTML, createInternalState, applyInternalData, buildInternalSpeedSamples, buildTaskSpeedSeries, smoothCurvePath, queueBarHTML, runCardHTML, historyCardHTML, historyCardsHTML, resolveRunDisplay, pagerHTML } = await import("../static/js/speed_internal.js");
 const speedCss = fs.readFileSync(new URL("../static/css/speed.css", import.meta.url), "utf8");
 const systemCss = fs.readFileSync(new URL("../static/css/system.css", import.meta.url), "utf8");
 const speedJs = fs.readFileSync(new URL("../static/js/speed.js", import.meta.url), "utf8");
@@ -529,11 +529,30 @@ test("3D flip stage and internal_eval back-face enforce zero subheadings/meta cl
   assert.ok(!/<h[3-6]\b/i.test(backHtml), "internal_eval view must not contain secondary headings (h3-h6)");
   assert.ok(!backHtml.includes('class="meta'), "internal_eval view must not contain explanatory .meta text");
   assert.ok(!/chunk/i.test(backHtml));
-  for (const title of ["内部评估", "评测速率", "推理速率", "在途异常", "预计完成", "评测记录", "速度趋势"]) {
+  assert.ok(!backHtml.includes("sp-rate-card"), "internal_eval must not render redundant 4 rate KPI cards");
+  assert.ok(!speedCss.includes("drop-shadow("), "speed.css must not use colored SVG drop-shadow glows");
+  assert.ok(!/border-left\s*:/.test(speedCss), "speed.css must not use border-left styling");
+  assert.ok(!/\.spi-card\.is-open\s*\{[^}]*grid-column/.test(speedCss), "cards must open in single-task focus view rather than spanning mid-grid");
+  for (const title of ["内部评估", "任务速度趋势", "评测记录"]) {
     assert.ok(backHtml.includes(`<h2>${title}</h2>`), `missing card heading ${title}`);
   }
-  assert.ok(backHtml.indexOf("<h2>评测记录</h2>") < backHtml.indexOf("<h2>速度趋势</h2>"), "评测记录 must sit above 速度趋势");
-  assert.ok(backHtml.lastIndexOf("<article") < backHtml.indexOf("<h2>速度趋势</h2>"), "速度趋势 must be the bottom card");
+  assert.ok(backHtml.indexOf("<h2>任务速度趋势</h2>") < backHtml.indexOf("<h2>评测记录</h2>"), "任务速度趋势 must sit above 评测记录");
+  assert.ok(backHtml.includes('id="spiQueueBar"'), "queued runs must render in a compact single-line queue strip");
+  assert.ok(backHtml.includes('id="spiScrubTime"'), "chart scrub readout must dock calmly in the header instead of popping a floating tooltip");
+  assert.ok(!speedInternalJs.includes("showTip("), "task speed chart must not use jumping floating showTip popups");
+  assert.ok(!/\.spi-task-g\.is-dim\s*\{\s*opacity:\s*0\.14\b/.test(speedCss), "curve dim must stay calm rather than slamming to 0.14");
+
+  // Clamped monotone cubic spline stays smooth and never dips below baseline
+  const spikePath = smoothCurvePath([
+    { x: 0, y: 150 },
+    { x: 20, y: 150 },
+    { x: 40, y: 60 },
+    { x: 60, y: 150 },
+    { x: 80, y: 150 },
+  ]);
+  assert.ok(spikePath.includes(" C"), "multi-point series must use smooth cubic Bezier curves");
+  const ys = [...spikePath.matchAll(/,(-?\d+(?:\.\d+)?)/g)].map((m) => Number(m[1]));
+  assert.ok(ys.every((y) => y >= 60 && y <= 150), `monotone curve must stay within [60, 150], got ${ys}`);
 
   const nowTs = Math.floor(Date.now() / 1000);
   const samplePayload = {
@@ -595,17 +614,32 @@ test("3D flip stage and internal_eval back-face enforce zero subheadings/meta cl
     }],
     series: [[nowTs - 120, 6, 0], [nowTs - 60, 7, 1]],
     series_by_type: { internal_eval: [[nowTs - 120, 6, 0], [nowTs - 60, 7, 1]], rsi: [] },
+    series_by_run: [
+      { round_key: "run_live_1", title: "ckpt_800", eval_type: "internal_eval", status: "evaluating", is_active: true, points: [[nowTs - 120, 6, 0], [nowTs - 60, 7, 1]] },
+      { round_key: "run_done_0", title: "v1130", eval_type: "rsi", status: "succeeded", is_active: false, points: [[nowTs - 180, 5, 0], [nowTs - 120, 4, 0]] },
+    ],
   };
 
-  const expandedCard = runCardHTML(samplePayload.active_runs[0], { expanded: true });
+  const expandedCard = runCardHTML(samplePayload.active_runs[0], { expanded: true, color: "#2563eb" });
   assert.ok(!/<h[3-6]\b/i.test(expandedCard), "expanded run drilldown must have no h3-h6 subheadings");
   assert.ok(!expandedCard.includes("spi-stage-bar"), "spi-stage-bar must be removed");
-  assert.ok(!expandedCard.includes("spi-dual-bars"), "bar progress tracks must be replaced by mini rings");
-  assert.ok(expandedCard.includes("spi-stepper") && expandedCard.includes("spi-dual-rings"));
+  assert.ok(!expandedCard.includes("spi-stepper"), "noisy 6-step stepper must be removed");
+  assert.ok(!expandedCard.includes("spi-prog") && !expandedCard.includes('role="progressbar"'), "task cards must not render progress bars");
+  assert.ok(!speedCss.includes(".spi-prog"), "speed.css must not keep unused .spi-prog progress bar styles");
+  assert.ok(expandedCard.includes("spi-hstats") && expandedCard.includes("spi-cdot is-mapped"));
   assert.ok(expandedCard.includes("spi-drill") && expandedCard.includes("TM partial 重试"));
 
-  const histHtml = historyRowsHTML(samplePayload.history_runs, new Set(["run_done_0"]));
-  assert.ok(histHtml.includes("spi-drill-row") && histHtml.includes("v1130"));
+  const collapsedHist = historyCardHTML(samplePayload.history_runs[0], { color: "#0d9488" });
+  assert.ok(collapsedHist.includes("spi-card is-history") && collapsedHist.includes("spi-hstats") && collapsedHist.includes("v1130"));
+  assert.ok(!collapsedHist.includes("<table") && !collapsedHist.includes("<tr"), "collapsed history card must render as a card, not a table row");
+
+  const histHtml = historyCardsHTML(samplePayload.history_runs, new Set(["run_done_0"]));
+  assert.ok(histHtml.includes("spi-card is-history") && histHtml.includes("is-open") && histHtml.includes("spi-drill") && histHtml.includes("v1130"));
+  assert.ok(!histHtml.includes("spi-hrow") && !histHtml.includes("spi-drill-row"), "expanded history card must not use legacy table rows");
+
+  const qBarHtml = queueBarHTML(samplePayload.queued_runs);
+  assert.ok(qBarHtml.includes("spi-qchip") && qBarHtml.includes("#1") && qBarHtml.includes("v1201"));
+  assert.equal(queueBarHTML([]), "");
 
   const byId = new Map();
   const makeNode = (id) => {
@@ -623,7 +657,7 @@ test("3D flip stage and internal_eval back-face enforce zero subheadings/meta cl
       get innerHTML() { return this._html; },
       setAttribute(k, v) { this.attributes[k] = String(v); },
       getAttribute(k) { return this.attributes[k]; },
-      getBoundingClientRect() { return { width: 960, height: 256, left: 0, top: 0, right: 960, bottom: 256 }; },
+      getBoundingClientRect() { return { width: 960, height: 176, left: 0, top: 0, right: 960, bottom: 176 }; },
     };
     byId.set(id, el);
     return el;
@@ -642,15 +676,69 @@ test("3D flip stage and internal_eval back-face enforce zero subheadings/meta cl
   const ist = createInternalState();
   applyInternalData(root, samplePayload, ist);
   assert.equal(byId.get("spiSlotRun").textContent, "1/3");
-  assert.equal(byId.get("spiSlotQueue").textContent, "排队 1/20");
-  assert.equal(byId.get("spiEvalRate").textContent, "6.4");
-  assert.equal(byId.get("spiInfRate").textContent, "12.5");
-  assert.equal(byId.get("spiErrCount").textContent, "2");
+  assert.equal(byId.get("spiSlotQueue").textContent, "1/20");
+  assert.equal(byId.get("spiQueueBar").hidden, false);
+  assert.ok(byId.get("spiQueueBar").innerHTML.includes("#1") && byId.get("spiQueueBar").innerHTML.includes("v1201"));
+  assert.ok(byId.get("spiChartLegend").innerHTML.includes("ckpt_800") && byId.get("spiChartLegend").innerHTML.includes("v1130"));
+  assert.ok(byId.get("spiChartLegend").innerHTML.includes('data-spi-rate="run_live_1"'));
+  assert.ok(byId.get("spiLines").innerHTML.includes('data-spi-line="run_live_1"') && byId.get("spiLines").innerHTML.includes('data-spi-line="run_done_0"'));
+  assert.ok(byId.get("spiLines").innerHTML.includes(" C"), "rendered speed curves must use smooth cubic segments");
+  assert.ok(byId.get("spiPointLayer").innerHTML.includes('data-spi-dot="run_live_1"'), "persistent scrub dots must be pre-mounted");
+  assert.ok(byId.get("spiRunsBody").innerHTML.includes("spi-card-grid"));
   assert.ok(byId.get("spiRunsBody").innerHTML.includes("run_live_1"));
-  assert.ok(byId.get("spiRunsBody").innerHTML.includes("#1"));
   assert.ok(byId.get("spiRunsBody").innerHTML.includes("v1130"));
+  assert.ok(!byId.get("spiRunsBody").innerHTML.includes("run_q_2"), "queued runs must stay in the queue bar, never occupy task cards");
+  assert.ok(!byId.get("spiRunsBody").innerHTML.includes("<table"), "collapsed paginated card grid must not mix legacy tables");
   assert.equal(byId.get("spiPager").hidden, false);
   assert.ok(byId.get("spiPager").innerHTML.includes("第 1 / 1 页"));
+  assert.ok(speedCss.includes(".spi-card-grid") && speedCss.includes(".spi-focus-view") && speedCss.includes(".spi-queue-bar"));
+
+  // Single-task focused view shows ONLY that one task in a dedicated no-progress-bar workbench and hides grid & pager
+  ist.focusedKey = "run_live_1";
+  applyInternalData(root, samplePayload, ist);
+  const focusHtml = byId.get("spiRunsBody").innerHTML;
+  assert.ok(focusHtml.includes("spi-focus-view") && focusHtml.includes("全部记录"));
+  assert.ok(focusHtml.includes("spi-focus-card") && focusHtml.includes("spi-focus-metrics") && focusHtml.includes("spi-focus-stages"));
+  assert.ok(focusHtml.includes("run_live_1") && focusHtml.includes("spi-drill"));
+  assert.ok(!focusHtml.includes("spi-prog") && !focusHtml.includes('role="progressbar"'), "focused task view must have zero progress bars");
+  assert.ok(!/<h[3-6]\b/i.test(focusHtml), "focused task view must not contain h3-h6 subheadings");
+  assert.ok(!focusHtml.includes("v1130"), "focused view must show only the single focused task");
+  assert.equal(byId.get("spiPager").hidden, true);
+  assert.equal(byId.get("spiQueueBar").hidden, true);
+  ist.focusedKey = "";
+  applyInternalData(root, samplePayload, ist);
+  assert.ok(byId.get("spiRunsBody").innerHTML.includes("spi-card-grid"));
+
+  // Multi-task chart series alignment assigns distinct colors across concurrent/recent runs
+  const multi = buildTaskSpeedSeries(samplePayload, 3600, nowTs, "__all__");
+  assert.equal(multi.tasks.length, 2);
+  assert.equal(multi.tasks[0].round_key, "run_live_1");
+  assert.equal(multi.tasks[1].round_key, "run_done_0");
+  assert.notEqual(multi.tasks[0].color, multi.tasks[1].color);
+  assert.equal(multi.othersSeries, null);
+
+  // Many tasks (>5): keep Top 5 foreground curves + aggregate remainder into "其余 N 个任务", with promotion support
+  const manyRunsPayload = {
+    ...samplePayload,
+    active_runs: [],
+    series_by_run: Array.from({ length: 8 }, (_, i) => ({
+      round_key: `rk_${i}`,
+      title: `任务 ${i}`,
+      eval_type: "internal_eval",
+      status: i === 0 ? "evaluating" : "succeeded",
+      is_active: i === 0,
+      points: [[nowTs - (10 + i) * 60, 4 + (i % 3), 0]],
+    })),
+  };
+  const capped = buildTaskSpeedSeries(manyRunsPayload, 3600, nowTs, "__all__");
+  assert.equal(capped.tasks.length, 5);
+  assert.equal(capped.overflowTasks.length, 3);
+  assert.equal(capped.othersSeries.round_key, "__others__");
+  assert.equal(capped.othersSeries.count, 3);
+  // Promoting task rk_7 moves it into the Top 5 foreground curves
+  const promoted = buildTaskSpeedSeries(manyRunsPayload, 3600, nowTs, "__all__", { promoteKeys: ["rk_7"] });
+  assert.equal(promoted.tasks[0].round_key, "rk_7");
+  assert.ok(speedCss.includes(".sp-workers-wrap") && /max-height\s*:/.test(speedCss) && speedCss.includes("position: sticky"));
 
   // Closed-loop state derivation (TM 10/10 completed + 9/10 evaluated must NOT show 推理中)
   const dropRun = {

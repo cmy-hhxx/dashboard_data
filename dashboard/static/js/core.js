@@ -1,6 +1,12 @@
 /* Shared helpers: formatting, severity, counters, tooltip, segmented controls. */
 export const $ = (sel, root = document) => root.querySelector(sel);
 export const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+/* Root rem scale factor relative to 16px (0.75 on dashboard, 1 on standalone/Node). */
+export function uiScale() {
+  if (typeof document === "undefined" || typeof getComputedStyle !== "function") return 1;
+  const fs = parseFloat(getComputedStyle(document.documentElement).fontSize);
+  return Number.isFinite(fs) && fs > 0 ? fs / 16 : 1;
+}
 export const REDUCED =
   new URLSearchParams(location.search).has("still") ||
   (window.matchMedia && matchMedia("(prefers-reduced-motion: reduce)").matches);

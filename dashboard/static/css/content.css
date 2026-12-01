@@ -1,7 +1,7 @@
 /* Shared message content (render.js): Markdown, JSON, evidence marks, message kinds,
    plus the evidence-anatomy grid both the 体系 golden case and 具体数据 build on. */
-.kind { display: inline-flex; align-items: center; gap: 5px; font-size: var(--fs-meta); color: var(--muted); white-space: nowrap; }
-.kind::before { content: ""; width: 6px; height: 6px; border-radius: 2px; background: var(--kc, var(--faint)); }
+.kind { display: inline-flex; align-items: center; gap: 0.3125rem; font-size: var(--fs-meta); color: var(--muted); white-space: nowrap; }
+.kind::before { content: ""; width: 0.375rem; height: 0.375rem; border-radius: 0.125rem; background: var(--kc, var(--faint)); }
 .k-user { --kc: var(--accent); }
 .k-answer { --kc: var(--ink-2); }
 .k-llm, .k-think { --kc: color-mix(in oklab, var(--accent) 45%, var(--faint)); }
@@ -10,34 +10,34 @@
 
 
 /* ---- message content: markdown + json, shared renderer */
-.blk { margin-top: 4px; font-size: var(--fs-body); line-height: 1.65; white-space: pre-wrap; word-break: break-word; color: var(--ink); }
+.blk { margin-top: 0.25rem; font-size: var(--fs-body); line-height: 1.65; white-space: pre-wrap; word-break: break-word; color: var(--ink); }
 .blk > :first-child { margin-top: 0; }
 .blk > :last-child { margin-bottom: 0; }
-.blk p { margin: 0 0 8px; }
+.blk p { margin: 0 0 0.5rem; }
 .blk p:last-child { margin-bottom: 0; }
-.md-h { font-size: var(--fs-body); font-weight: var(--w-title); margin: 10px 0 4px; color: var(--ink); letter-spacing: -0.002em; }
-.md-list { margin: 4px 0 8px; padding-left: 18px; }
-.md-list li { margin: 2px 0; }
+.md-h { font-size: var(--fs-body); font-weight: var(--w-title); margin: 0.625rem 0 0.25rem; color: var(--ink); letter-spacing: -0.002em; }
+.md-list { margin: 0.25rem 0 0.5rem; padding-left: 1.125rem; }
+.md-list li { margin: 0.125rem 0; }
 .md-list li::marker { color: var(--muted); }
-.blk blockquote { margin: 6px 0; padding: 2px 0 2px 10px; border-left: 2px solid var(--well-2); color: var(--muted); }
-.blk hr { border: 0; border-top: 1px solid var(--well-2); margin: 10px 0; }
-.blk code { font-family: var(--mono); font-size: var(--fs-small); padding: 1px 4px; border-radius: 4px; background: var(--well-2); }
-.blk a { color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }
+.blk blockquote { margin: 0.375rem 0; padding: 0.125rem 0 0.125rem 0.625rem; border-left: 0.125rem solid var(--well-2); color: var(--muted); }
+.blk hr { border: 0; border-top: 1px solid var(--well-2); margin: 0.625rem 0; }
+.blk code { font-family: var(--mono); font-size: var(--fs-small); padding: 1px 0.25rem; border-radius: 0.25rem; background: var(--well-2); }
+.blk a { color: var(--accent); text-decoration: underline; text-underline-offset: 0.125rem; }
 .blk del { color: var(--muted); }
 .blk strong { font-weight: var(--w-title); color: var(--ink); }
 .blk pre.code {
-  margin: 6px 0; padding: 10px 12px; border-radius: 8px; background: var(--well);
+  margin: 0.375rem 0; padding: 0.625rem 0.75rem; border-radius: 0.5rem; background: var(--well);
   overflow: visible; max-height: none; white-space: pre-wrap; overflow-wrap: anywhere;
   font-size: var(--fs-small); line-height: 1.6;
 }
 .blk pre.code code { background: none; padding: 0; font-size: inherit; }
-.md-table { overflow-x: auto; margin: 6px 0; }
+.md-table { overflow-x: auto; margin: 0.375rem 0; }
 .md-table table { border-collapse: collapse; font-size: var(--fs-small); width: 100%; }
-.md-table th, .md-table td { text-align: left; padding: 5px 8px; border-bottom: 1px solid var(--well-2); vertical-align: top; }
+.md-table th, .md-table td { text-align: left; padding: 0.3125rem 0.5rem; border-bottom: 1px solid var(--well-2); vertical-align: top; }
 .md-table tr:last-child td { border-bottom: 0; }
 
 .json-view {
-  margin: 4px 0; padding: 9px 11px; border-radius: 8px; background: var(--well);
+  margin: 0.25rem 0; padding: 0.5625rem 0.6875rem; border-radius: 0.5rem; background: var(--well);
   font-family: var(--mono); font-size: var(--fs-meta); line-height: 1.55; color: var(--ink-2);
   white-space: pre-wrap; overflow-wrap: anywhere; overflow: visible; max-height: none;
 }
@@ -52,18 +52,18 @@
    `.ev.on` is the jumped-to quote; `.cx` is a compact citation. */
 /* Evidence is quiet until a problem is hovered or one of its evidence buttons was clicked:
    the quoted text looks like plain text, and only the focused problem's marks tint in. */
-mark.ev { background: none; color: inherit; border-radius: 3px; padding: 0 1px; cursor: pointer; }
+mark.ev { background: none; color: inherit; border-radius: 0.1875rem; padding: 0 1px; cursor: pointer; }
 mark.ev.on {
   background: color-mix(in oklab, var(--c) 22%, transparent);
   box-shadow: inset 0 -1.5px 0 var(--c);
 }
-mark.cx { background: color-mix(in oklab, var(--accent) 18%, transparent); color: inherit; border-radius: 3px; }
+mark.cx { background: color-mix(in oklab, var(--accent) 18%, transparent); color: inherit; border-radius: 0.1875rem; }
 .md-find { display: contents; }
 
 /* ---- evidence anatomy: messages | threads | problems */
 .anatomy {
   display: grid; position: relative; gap: 0; min-height: 100%;
-  grid-template-columns: minmax(0, 1.3fr) minmax(88px, 0.34fr) minmax(0, 0.9fr);
+  grid-template-columns: minmax(0, 1.3fr) minmax(5.5rem, 0.34fr) minmax(0, 0.9fr);
 }
 .threads { position: relative; }
 .threads svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
@@ -76,9 +76,9 @@ mark.cx { background: color-mix(in oklab, var(--accent) 18%, transparent); color
 .flow-canvas { position: absolute; left: 0; top: 0; width: 100%; height: 0; pointer-events: none; }
 .anatomy.is-focus .threads path { opacity: 0.06; }
 .anatomy.is-focus .threads path.on { opacity: 0.92; stroke-width: 2; }
-.aprobs { display: grid; gap: 8px; align-content: start; min-width: 0; }
+.aprobs { display: grid; gap: 0.5rem; align-content: start; min-width: 0; }
 
-@media (max-width: 860px) {
+@media (max-width: 731px) {
   .anatomy { grid-template-columns: minmax(0, 1fr); }
   .threads { display: none; }
 }

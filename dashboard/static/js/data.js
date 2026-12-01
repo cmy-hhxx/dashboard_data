@@ -1,6 +1,6 @@
 /* 数据: 会话场 · 聚类矩阵 · 数据量 · 评测量 · 归因体系 · 聚类体系 · 预测体系. Titles only; the layout carries the rest.
    Charts drill in place; a session tile opens 具体数据 for that Trace, a matrix cell opens its trend chart in the card. */
-import { $, $$, esc, fmt, pct, sum, compact, WORST, SEV_NAME, KIND, sevColor, counter, runCounters, bindTips, segmented, REDUCED, showTip, hideTip, getJSON } from "./core.js";
+import { $, $$, esc, fmt, pct, sum, compact, WORST, SEV_NAME, KIND, sevColor, counter, runCounters, bindTips, segmented, REDUCED, showTip, hideTip, getJSON, uiScale } from "./core.js";
 import { renderContent } from "./render.js";
 import { sunburst } from "./sunburst.js";
 import { sunburstTween } from "./motion.js";
@@ -275,10 +275,13 @@ function paintField(field, p, filter, { eager = false } = {}) {
     const tiles = $(".tiles", group);
     const pager = $(".field-pager", group);
     if (!tiles) return;
-    const perRow = Math.max(1, Math.floor((tiles.clientWidth + 2) / FIELD_TILE));
+    const s = uiScale();
+    const tileStep = FIELD_TILE * s;
+    const tileGap = 2 * s;
+    const perRow = Math.max(1, Math.floor((tiles.clientWidth + tileGap) / tileStep));
     const capacity = Math.max(1, perRow * rows);
     const total = fieldTotal(g);
-    tiles.style.minHeight = `${Math.max(0, rows * FIELD_TILE - 2)}px`;
+    tiles.style.minHeight = `${Math.max(0, Math.round(rows * tileStep - tileGap))}px`;
     if (Array.isArray(g.cells)) {
       const dealt = dealFieldPages(g.cells, capacity);
       const pages = dealt.pages.length;
@@ -909,7 +912,7 @@ const sevDist = (sv) => {
     : "")).join("");
 };
 
-const ED_INPUT_COLS = '<colgroup><col><col style="width:116px"><col style="width:52px"><col style="width:224px"><col style="width:72px"><col style="width:72px"></colgroup>';
+const ED_INPUT_COLS = '<colgroup><col><col style="width:7.25rem"><col style="width:3.25rem"><col style="width:14rem"><col style="width:4.5rem"><col style="width:4.5rem"></colgroup>';
 
 function renderInputTable() {
   if (!inputView) return;
@@ -3031,7 +3034,7 @@ function matrixCard(p, tax) {
    map. The move is FLIP + Web Animations: measure, switch the layout, then play every card from its
    old box to its new one on one spring, so neighbours stay edge to edge the whole way. */
 const ROW = { vol: "top", eval: "top", attr: "bottom", clu: "bottom", pred: "bottom" };
-const WIDE = "(min-width: 1181px)";
+const isWide = () => matchMedia(`(min-width: ${Math.round(1181 * uiScale())}px)`).matches;
 const LAYOUT_EASE = window.CSS && CSS.supports && CSS.supports("transition-timing-function", "linear(0, 1)")
   ? "linear(0, 0.012, 0.047 2.6%, 0.18 5.6%, 0.738 17.3%, 0.928 23.1%, 1.012 28.4%, 1.04 33%, 1.042 37.4%, 1.027 43.7%, 1.003 55.8%, 0.996 66.3%, 1)"
   : "cubic-bezier(0.16, 1, 0.3, 1)";
@@ -3062,7 +3065,7 @@ function pushPull(bento, p, tax, u) {
     const cards = $$(":scope > .card", bento);
     const before = new Map(cards.map((c) => [c, c.getBoundingClientRect()]));
     mutate();
-    if (booting || REDUCED || ctx.refresh || !matchMedia(WIDE).matches) return;
+    if (booting || REDUCED || ctx.refresh || !isWide()) return;
     cards.forEach((c) => {
       const a = before.get(c);
       const b = c.getBoundingClientRect();
@@ -3517,7 +3520,7 @@ function pushPull(bento, p, tax, u) {
       return;
     }
     const folded = e.target.closest(".card.is-compact");
-    if (folded && matchMedia(WIDE).matches) {
+    if (folded && isWide()) {
       close(ROW[folded.dataset.card]);
       return;
     }

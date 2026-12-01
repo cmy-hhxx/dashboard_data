@@ -3,7 +3,7 @@
    全部状态都在 createSampleDetail 的闭包里，所以同一页可以挂多份详情（compare 的左右两栏）。
    samples 用 prefix=""，保持 #shead/#sbody 等原 id；compare 用 "b"/"a" 前缀，避免重复 id。
    面板内容、事件、证据跳转、三列对齐全部沿用 samples.js 原来的实现。 */
-import { $, $$, esc, fmt, compact, SEV, sevColor, KIND, getJSON, REDUCED } from "./core.js";
+import { $, $$, esc, fmt, compact, SEV, sevColor, KIND, getJSON, REDUCED, uiScale } from "./core.js";
 import { renderContent, segment } from "./render.js";
 import { patternOf } from "./taxonomy.js";
 import { threadFlow } from "./particles.js";
@@ -2452,8 +2452,9 @@ function alignColumns() {
   // 展开后链路可能几千像素：标题行吸顶，滚到中段也点得到「收起 / 全部收起」。
   $$(".chain-box", root).forEach((b) => b.classList.toggle("is-open", S.bandOpen));
   const zoom = stl.offsetHeight ? stl.getBoundingClientRect().height / stl.offsetHeight : 1;   // 整页 zoom 时 rect 是放大后的像素
+  const s = uiScale();
   // 窄屏是单栏堆叠，对齐关闭。
-  if (!matchMedia("(min-width: 1181px)").matches || root.clientWidth < 900) return;
+  if (!matchMedia(`(min-width: ${Math.round(1181 * s)}px)`).matches || root.clientWidth < Math.round(900 * s)) return;
   // Session 总评：左列是「问 → 答」的全景，没有链路也没有轨迹列。右列归因卡片仍然要对齐
   // 到第一段模型回答的顶部（和单轮视图里对齐链路第一步是一个意思），而不是跟着用户问句走。
   if (box.classList.contains("is-session")) {

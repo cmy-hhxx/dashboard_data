@@ -99,10 +99,10 @@ const SKELETON = {
 };
 function skeletonHTML(view) {
   if (view === "samples" || view === "forecast") {
-    return `<div class="bench-skel"><div class="skel-card"><span class="skel" style="height:36px"></span>${'<span class="skel skel-line"></span>'.repeat(9)}</div><div class="skel-card"><span class="skel" style="height:56px"></span><span class="skel" style="flex:1"></span></div></div>`;
+    return `<div class="bench-skel"><div class="skel-card"><span class="skel" style="height:2.25rem"></span>${'<span class="skel skel-line"></span>'.repeat(9)}</div><div class="skel-card"><span class="skel" style="height:3.5rem"></span><span class="skel" style="flex:1"></span></div></div>`;
   }
   return `<div class="bento" aria-busy="true">${(SKELETON[view] || SKELETON.system).map(([span, h], i) =>
-    `<div class="card skel-card" style="--span:${span};height:${h}px;--i:${i}"><span class="skel skel-title"></span><span class="skel" style="flex:1"></span></div>`).join("")}</div>`;
+    `<div class="card skel-card" style="--span:${span};height:${+(h / 16).toFixed(4)}rem;--i:${i}"><span class="skel skel-title"></span><span class="skel" style="flex:1"></span></div>`).join("")}</div>`;
 }
 
 function readURL() {

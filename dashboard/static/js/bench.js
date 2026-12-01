@@ -1,6 +1,6 @@
 import {
   $, $$, sevColor, esc, fmt, pct, compact, sum,
-  runCounters, bindTips, segmented, getJSON, announce, copyText, flashCopy,
+  runCounters, bindTips, segmented, getJSON, announce, copyText, flashCopy, uiScale,
 } from "./core.js";
 import { sunburst } from "./sunburst.js";
 import { createSampleDetail, detailPaneHTML } from "./sample_detail.js";
@@ -218,8 +218,9 @@ function svgDonutHTML(items, { size = 148, rOut = 64, rIn = 40, centerVal = "", 
   const midCls = `bn-pie-mid${activeItem ? " is-focus" : ""}`;
   const midStyle = activeItem?.color ? ` style="--c:${activeItem.color}"` : "";
 
+  const boxRem = `${+(size / 16).toFixed(4)}rem`;
   if (total <= 0) {
-    return `<div class="bn-pie-box" style="width:${size}px;height:${size}px;--ring-w:${ringW}">
+    return `<div class="bn-pie-box" style="width:${boxRem};height:${boxRem};--ring-w:${ringW}">
       <svg viewBox="0 0 ${size} ${size}" aria-hidden="true"><circle class="bn-ring-track" cx="${cx}" cy="${cy}" r="${r.toFixed(2)}"/></svg>
       <div class="${midCls}" data-default-val="${esc(defaultVal)}" data-default-sub="${esc(defaultSub)}"><b class="num">${esc(showVal)}</b><span>${esc(showSub)}</span></div>
     </div>`;
@@ -242,7 +243,7 @@ function svgDonutHTML(items, { size = 148, rOut = 64, rIn = 40, centerVal = "", 
     })
     .join("");
 
-  return `<div class="bn-pie-box" style="width:${size}px;height:${size}px;--ring-w:${ringW}">
+  return `<div class="bn-pie-box" style="width:${boxRem};height:${boxRem};--ring-w:${ringW}">
     <svg viewBox="0 0 ${size} ${size}" role="img" aria-label="${esc(defaultSub || "占比环形图")}">
       <circle class="bn-ring-track" cx="${cx}" cy="${cy}" r="${r.toFixed(2)}"/>
       ${arcs}
@@ -1639,7 +1640,7 @@ export async function render(root, ctx) {
           <div class="bn-mech-rank${S.f.l2 ? " has-focus" : ""}">
             ${mechItems.map((x) => {
               const dotPx = x.n > 0 ? 5 + (x.share / maxMechShare) * 6 : 4;
-              return `<button type="button" class="bn-mrow${x.n ? "" : " is-zero"}" data-fmech="${x.m}" aria-pressed="${S.f.l2 === x.m}" data-tip="${esc(x.fullLbl)} · ${fmt(x.n)} 条 (${x.share.toFixed(1)}%)" style="--c:${x.c};--s:${dotPx.toFixed(1)}px">
+              return `<button type="button" class="bn-mrow${x.n ? "" : " is-zero"}" data-fmech="${x.m}" aria-pressed="${S.f.l2 === x.m}" data-tip="${esc(x.fullLbl)} · ${fmt(x.n)} 条 (${x.share.toFixed(1)}%)" style="--c:${x.c};--s:${(dotPx / 16).toFixed(4)}rem">
                 <span class="bn-mdot" aria-hidden="true"><i></i></span>
                 <span class="bn-mname">${esc(x.shortLbl)}</span>
                 <b class="bn-mpct num">${x.share >= 1 || x.n === 0 ? `${x.share.toFixed(0)}%` : "<1%"}</b>
@@ -2138,7 +2139,9 @@ export async function render(root, ctx) {
     const cols = Math.max(1, getComputedStyle(fieldEl).gridTemplateColumns.split(" ").filter(Boolean).length);
     const groupRows = Math.max(1, Math.ceil(fieldGroupsCache.length / cols));
     const FIELD_ROWS = 16;
-    const FIELD_TILE = 13; // 11px tile + 2px gap
+    const s = uiScale();
+    const FIELD_TILE = 13 * s; // 11px tile + 2px gap (scaled with root rem)
+    const FIELD_GAP = 2 * s;
     const rows = Math.max(4, Math.floor(FIELD_ROWS / groupRows));
 
     fieldGroupsCache.forEach((g, gi) => {
@@ -2146,13 +2149,13 @@ export async function render(root, ctx) {
       const tilesEl = grpEl && $(".bn-ftiles", grpEl);
       const pagerEl = grpEl && $(".bn-field-pager", grpEl);
       if (!tilesEl) return;
-      const perRow = Math.max(1, Math.floor((tilesEl.clientWidth + 2) / FIELD_TILE));
+      const perRow = Math.max(1, Math.floor((tilesEl.clientWidth + FIELD_GAP) / FIELD_TILE));
       const capacity = Math.max(1, perRow * rows);
       const pages = Math.max(1, Math.ceil(g.items.length / capacity));
       const cur = Math.min(Math.max(1, S.fieldPages[g.key] || 1), pages);
       S.fieldPages[g.key] = cur;
       const usedRows = Math.min(rows, Math.ceil(g.items.length / perRow));
-      tilesEl.style.minHeight = `${Math.max(0, usedRows * FIELD_TILE - 2)}px`;
+      tilesEl.style.minHeight = `${Math.max(0, Math.round(usedRows * FIELD_TILE - FIELD_GAP))}px`;
       const slice = g.items.slice((cur - 1) * capacity, cur * capacity);
       tilesEl.innerHTML = slice.map((c) => {
         const col = sevTone(c.severity);

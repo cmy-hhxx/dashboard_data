@@ -6,7 +6,7 @@
 
    Route: ?view=compare&product=…&round=<roundId>&pair=<口径① trace>[&online=<slug>]
    Sample entries in the A/B panel land here; every other sample entry stays on 具体数据. */
-import { $, $$, esc, fmt, getJSON, hideTip, segmented, REDUCED, SEV, sevColor } from "./core.js";
+import { $, $$, esc, fmt, getJSON, hideTip, segmented, REDUCED, SEV, sevColor, uiScale } from "./core.js";
 import { md } from "./render.js";
 import { createSampleDetail, detailPaneHTML, flash, humanReadPillHTML, copyText } from "./sample_detail.js";
 import { mountAB } from "./abtest.js";
@@ -123,7 +123,11 @@ export function splitRoundTitle(raw) {
 }
 
 /* ---------------------------------------------------------------- testset timeline */
+const HOUR = 3600000;
 const DAY = 86400000;
+const TIMELINE_WINDOW = 6;
+const TIMELINE_CARD_W = 216;
+const TIMELINE_CARD_GUTTER = 24;
 const monthStart = (ms) => {
   const d = new Date(ms);
   return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1);
@@ -132,14 +136,28 @@ const nextMonth = (ms) => {
   const d = new Date(ms);
   return Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1);
 };
+const roundAxisTime = (round, precise = false) => {
+  if (precise) {
+    for (const raw of [round?.created_at, round?.generated_at]) {
+      const s = String(raw || "").trim();
+      if (s && /[T\s]\d{2}:\d{2}/.test(s)) {
+        const ms = Date.parse(s);
+        if (Number.isFinite(ms)) return { ms, hasClock: true };
+      }
+    }
+  }
+  const ms = Date.parse(roundDate(round));
+  return Number.isFinite(ms) ? { ms, hasClock: false } : { ms: null, hasClock: false };
+};
 
-/* The first screen is one wide release timeline. Rounds sit on a single time scale padded on
-   both sides (a lone round lands near the middle, never in a corner); nodes alternate above and
-   below the axis, and each side is pushed apart just enough for its labels not to collide. */
-export function timelineModel(rounds, width = 1200, fallbackRounds = []) {
+/* The first screen is a crisp horizontal release timeline per track.
+   Low-frequency RSI releases sit on a monthly calendar ruler; high-frequency training evals
+   automatically adapt to hourly (same-day) or daily ticks and paginate in 6-node windows so
+   same-day runs never get shoved onto fake future dates. */
+export function timelineModel(rounds, width = 1200, fallbackRounds = [], { adaptive = false } = {}) {
   const list = (Array.isArray(rounds) ? rounds : []).map((round, order) => {
-    const ms = Date.parse(roundDate(round));
-    return { round, order, time: Number.isFinite(ms) ? ms : null };
+    const t = roundAxisTime(round, adaptive);
+    return { round, order, time: t.ms, hasClock: t.hasClock };
   });
   const refDated = (Array.isArray(fallbackRounds) ? fallbackRounds : [])
     .map((round) => Date.parse(roundDate(round)))
@@ -155,24 +173,56 @@ export function timelineModel(rounds, width = 1200, fallbackRounds = []) {
   const min = ordered.length ? ordered[0].time : (refDated[0] ?? (anchor - 45 * DAY));
   const max = ordered.length ? ordered[ordered.length - 1].time : (refDated[refDated.length - 1] ?? anchor);
   const span = max - min;
-  const pad = span > 0 ? Math.max(40 * DAY, span * 0.12) : 78 * DAY;
-  const start = monthStart(min - pad);
-  const end = nextMonth(monthStart(max + pad));
+  const hasClock = ordered.some((item) => item.hasClock);
+
+  let scale = "month";
+  if (adaptive && ordered.length >= 1) {
+    if (ordered.length >= 2 && hasClock && span <= 36 * HOUR) scale = "hour";
+    else if (span <= 21 * DAY) scale = "day";
+  }
+
+  let start;
+  let end;
+  if (scale === "hour") {
+    const pad = Math.max(2 * HOUR, span * 0.16);
+    start = Math.floor((min - pad) / HOUR) * HOUR;
+    end = Math.ceil((max + pad) / HOUR) * HOUR;
+  } else if (scale === "day") {
+    const pad = span > 0 ? Math.max(12 * HOUR, span * 0.14) : 2 * DAY;
+    const d0 = new Date(min - pad);
+    const d1 = new Date(max + pad);
+    start = Date.UTC(d0.getUTCFullYear(), d0.getUTCMonth(), d0.getUTCDate());
+    end = Date.UTC(d1.getUTCFullYear(), d1.getUTCMonth(), d1.getUTCDate() + 1);
+  } else {
+    const pad = span > 0 ? Math.max(20 * DAY, span * 0.12) : 78 * DAY;
+    start = monthStart(min - pad);
+    end = nextMonth(monthStart(max + pad));
+  }
+
   const total = Math.max(1, end - start);
-  const inset = Math.max(48, Math.min(110, width * 0.06));
-  const usable = Math.max(1, width - inset * 2);
-  const at = (ms) => ((inset + ((ms - start) / total) * usable) / width) * 100;
+  const s = uiScale();
+  const cardW = TIMELINE_CARD_W * s;
+  const cardGap = TIMELINE_CARD_GUTTER * s;
+  const rulerInset = Math.max(48 * s, Math.min(84 * s, width * 0.055));
+  const usable = Math.max(1, width - rulerInset * 2);
+  const at = (ms) => ((rulerInset + ((ms - start) / total) * usable) / width) * 100;
   const nodes = ordered.map((item, i) => ({
     round: item.round, time: item.time,
     side: i % 2 ? "down" : "up", x: at(item.time),
   }));
-  const lo = (inset / width) * 100;
+  // Keep every fixed-width card inside the plot edge and separated by >=gutter on its side.
+  const nodeInset = Math.min(Math.max(rulerInset, cardW / 2 + 12 * s), width * 0.16);
+  const lo = (nodeInset / width) * 100;
   const hi = 100 - lo;
-  const gap = (Math.max(150, Math.min(252, width * 0.21)) / width) * 100;
+  const gap = ((cardW + cardGap) / width) * 100;
   const spread = (side) => {
     const items = nodes.filter((node) => node.side === side).sort((a, b) => a.x - b.x);
-    if (items.length < 2) return;
-    const room = (items.length - 1) * gap <= hi - lo;
+    if (!items.length) return;
+    if (items.length === 1) {
+      items[0].x = Math.max(lo, Math.min(hi, items[0].x));
+      return;
+    }
+    const room = (items.length - 1) * gap <= hi - lo + 1e-9;
     if (room) {
       let prev = -Infinity;
       items.forEach((item) => { item.x = Math.max(item.x, lo, prev + gap); prev = item.x; });
@@ -191,28 +241,81 @@ export function timelineModel(rounds, width = 1200, fallbackRounds = []) {
   };
   spread("up");
   spread("down");
+
   const months = [];
-  for (let cursor = start; cursor < end; cursor = nextMonth(cursor)) {
-    const d = new Date(cursor);
-    months.push({ x: at(cursor), year: d.getUTCFullYear(), month: d.getUTCMonth() + 1, label: null });
+  if (scale === "hour") {
+    const hours = Math.max(1, Math.round((end - start) / HOUR));
+    const maxTicks = Math.max(4, Math.floor(usable / (118 * s)));
+    const stepH = [1, 2, 3, 4, 6, 8, 12].find((st) => Math.ceil(hours / st) <= maxTicks) || 12;
+    let prevDay = "";
+    for (let cursor = start; cursor <= end; cursor += stepH * HOUR) {
+      const d = new Date(cursor);
+      const dayKey = `${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+      const hm = `${String(d.getHours()).padStart(2, "0")}:00`;
+      const lbl = !prevDay || dayKey !== prevDay ? `${dayKey} ${hm}` : hm;
+      prevDay = dayKey;
+      months.push({ x: at(cursor), year: d.getFullYear(), month: d.getMonth() + 1, label: lbl });
+    }
+  } else if (scale === "day") {
+    const days = Math.max(1, Math.round((end - start) / DAY));
+    const maxTicks = Math.max(4, Math.floor(usable / (108 * s)));
+    const stepD = [1, 2, 3, 4, 5, 7].find((st) => Math.ceil(days / st) <= maxTicks) || 7;
+    for (let cursor = start; cursor <= end; cursor += stepD * DAY) {
+      const d = new Date(cursor);
+      const lbl = `${String(d.getUTCMonth() + 1).padStart(2, "0")}-${String(d.getUTCDate()).padStart(2, "0")}`;
+      months.push({ x: at(cursor), year: d.getUTCFullYear(), month: d.getUTCMonth() + 1, label: lbl });
+    }
+  } else {
+    for (let cursor = start; cursor < end; cursor = nextMonth(cursor)) {
+      const d = new Date(cursor);
+      months.push({ x: at(cursor), year: d.getUTCFullYear(), month: d.getUTCMonth() + 1, label: null });
+    }
+    const every = Math.max(1, Math.ceil(months.length / Math.max(4, Math.floor(usable / (112 * s)))));
+    months.forEach((month, i) => {
+      const first = i === 0;
+      const yearStart = !first && month.year !== months[i - 1].year;
+      if (first || yearStart) month.label = `${month.year}.${String(month.month).padStart(2, "0")}`;
+      else if (i % every === 0) month.label = `${month.month}月`;
+    });
   }
-  const every = Math.max(1, Math.ceil(months.length / Math.max(4, Math.floor(usable / 112))));
-  months.forEach((month, i) => {
-    const first = i === 0;
-    const yearStart = !first && month.year !== months[i - 1].year;
-    if (first || yearStart) month.label = `${month.year}.${String(month.month).padStart(2, "0")}`;
-    else if (i % every === 0) month.label = `${month.month}月`;
-  });
-  return { nodes, months };
+  return { nodes, months, scale };
 }
 
-const timelineShell = (title, trackKey, count, single, still) => `<section class="compare-tl${single ? " is-single" : ""}${!count ? " is-empty-track" : ""}${still ? " is-still" : ""}" data-track="${esc(trackKey)}" aria-label="${esc(title)}时间轴">
-  <header class="card-head compare-tl-head">
-    <h2>${esc(title)}</h2>
-    <span class="compare-tl-total num">${fmt(count)} 期</span>
-  </header>
-  <div class="compare-tl-plot"></div>
-</section>`;
+export function sliceTimelineWindow(rounds, { offset = null, page = null, windowSize = TIMELINE_WINDOW, adaptive = false } = {}) {
+  const ordered = (Array.isArray(rounds) ? rounds : [])
+    .map((round, order) => ({ round, order, ms: roundAxisTime(round, adaptive).ms ?? 0 }))
+    .sort((a, b) => a.ms - b.ms || a.order - b.order)
+    .map((x) => x.round);
+  const total = ordered.length;
+  const size = Math.max(1, Math.min(total || 1, Number(windowSize) || TIMELINE_WINDOW));
+  const maxStart = Math.max(0, total - size);
+  const totalPages = Math.max(1, Math.ceil(total / size));
+  let start;
+  if (offset != null && Number.isFinite(Number(offset))) {
+    start = Math.max(0, Math.min(maxStart, Math.round(Number(offset))));
+  } else if (page != null && Number.isFinite(Number(page))) {
+    const curPage = Math.max(1, Math.min(totalPages, Math.round(Number(page))));
+    start = Math.min(maxStart, (curPage - 1) * size);
+  } else {
+    start = maxStart;
+  }
+  const items = ordered.slice(start, start + size);
+  const curPage = total ? Math.min(totalPages, Math.floor(start / size) + 1) : 1;
+  return {
+    ordered,
+    items,
+    start,
+    end: start + items.length,
+    maxStart,
+    windowSize: size,
+    page: curPage,
+    totalPages,
+    total,
+    rangeStart: total ? start + 1 : 0,
+    rangeEnd: start + items.length,
+    isLatestWindow: start + items.length >= total,
+  };
+}
 
 function roundDeltaSummary(round) {
   const b = round?.sides?.before;
@@ -262,7 +365,51 @@ function timelineModelTag(round) {
   return (Array.isArray(round?.models) ? round.models : []).filter(Boolean).join("+");
 }
 
-export function timelinePlotHTML(model, emptyLabel = "") {
+function timelineCardBodyHTML(round, i = 0, { preciseTime = false } = {}) {
+  const name = roundName(round, i);
+  const { title, note } = splitRoundTitle(name);
+  const date = preciseTime ? (roundShortTime(round) || roundDate(round)) : roundDate(round);
+  const tag = timelineModelTag(round);
+  const inProgress = Boolean(round?.in_progress);
+  const qText = roundProgressText(round);
+  const qCount = Number(round?.common?.total) || (Array.isArray(round?.pairs) ? round.pairs.length : 0) || Number(round?.targets) || 0;
+  const stat = roundDeltaSummary(round);
+  const metricHTML = stat
+    ? (stat.ready
+      ? `<span class="compare-tl-metric">
+          <b class="compare-tl-pct num ${stat.tone}">${esc(stat.pctText)}</b>
+          <span class="compare-tl-io num">${fmt(stat.bHits)} → ${fmt(stat.aHits)}</span>
+        </span>`
+      : `<span class="compare-tl-metric">
+          <b class="compare-tl-pct num">${stat.pctPrefix ? `<small class="compare-tl-pct-k">${esc(stat.pctPrefix)}</small> ` : ""}${esc(stat.pctText)}</b>
+          ${stat.subText ? `<span class="compare-tl-io num">${esc(stat.subText)}</span>` : ""}
+        </span>`)
+    : "";
+  const footHTML = (date || qText || qCount)
+    ? `<span class="compare-tl-foot num">${date ? `<span class="compare-tl-date">${esc(date)}</span>` : ""}${qText ? `<span class="compare-tl-qcount">${esc(qText)}</span>` : (qCount ? `<span class="compare-tl-qcount">${fmt(qCount)} 题</span>` : "")}</span>`
+    : "";
+  const badges = `${inProgress ? `<span class="compare-tl-status">评测中</span>` : ""}${tag ? `<span class="compare-tl-model">${esc(tag)}</span>` : ""}`;
+  return {
+    name,
+    tag,
+    inProgress,
+    stat,
+    date,
+    qText,
+    qCount,
+    bodyHTML: `<span class="compare-tl-body">
+      <span class="compare-tl-top">
+        <span class="compare-tl-name">${esc(title)}</span>
+        ${badges ? `<span class="compare-tl-badges">${badges}</span>` : ""}
+      </span>
+      ${note ? `<span class="compare-tl-note">${esc(note)}</span>` : ""}
+      ${metricHTML}
+      ${footHTML}
+    </span>`,
+  };
+}
+
+export function timelinePlotHTML(model, emptyLabel = "", { preciseTime = false, isLatestWindow = true, highlightId = "" } = {}) {
   const ticks = model.months.map((month, i) => `<span class="compare-tl-tick" style="--x:${month.x.toFixed(3)}%;--i:${i}" aria-hidden="true"><i></i><b${month.label ? "" : " hidden"}>${esc(month.label || "")}</b></span>`).join("");
   if (!model.nodes.length) {
     return `<span class="compare-tl-axis" aria-hidden="true"></span>
@@ -272,42 +419,14 @@ export function timelinePlotHTML(model, emptyLabel = "") {
   const lastIdx = model.nodes.length - 1;
   const nodes = model.nodes.map((node, i) => {
     const round = node.round;
-    const name = roundName(round, i);
-    const { title, note } = splitRoundTitle(name);
-    const date = roundDate(round);
-    const tag = timelineModelTag(round);
-    const inProgress = Boolean(round?.in_progress);
-    const qCount = Number(round?.common?.total) || (Array.isArray(round?.pairs) ? round.pairs.length : 0) || Number(round?.targets) || 0;
-    const stat = roundDeltaSummary(round);
-    const isLatest = i === lastIdx;
-    const metricHTML = stat
-      ? (stat.ready
-        ? `<span class="compare-tl-metric">
-            <b class="compare-tl-pct num ${stat.tone}">${esc(stat.pctText)}</b>
-            <span class="compare-tl-io num">${fmt(stat.bHits)} → ${fmt(stat.aHits)}</span>
-          </span>`
-        : `<span class="compare-tl-metric">
-            <b class="compare-tl-pct num">${stat.pctPrefix ? `<small class="compare-tl-pct-k">${esc(stat.pctPrefix)}</small> ` : ""}${esc(stat.pctText)}</b>
-            ${stat.subText ? `<span class="compare-tl-io num">${esc(stat.subText)}</span>` : ""}
-          </span>`)
-      : "";
-    const footHTML = (date || qCount)
-      ? `<span class="compare-tl-foot num">${date ? `<span class="compare-tl-date">${esc(date)}</span>` : ""}${qCount ? `<span class="compare-tl-qcount">${fmt(qCount)} 题</span>` : ""}</span>`
-      : "";
-    const tipBase = round?.title && round.title !== name ? round.title : name;
-    const tip = `${tipBase}${tag ? ` · ${tag}` : ""}${inProgress ? " · 评测中" : ""}`;
-    const aria = [name, tag, inProgress ? "评测中" : "", stat?.ready ? `${stat.pctText}（${fmt(stat.bHits)} → ${fmt(stat.aHits)}）` : (stat?.ariaText || stat?.pctText || ""), date, qCount ? `${fmt(qCount)} 题` : ""].filter(Boolean).join("，");
-    const badges = `${inProgress ? `<span class="compare-tl-status">评测中</span>` : ""}${tag ? `<span class="compare-tl-model">${esc(tag)}</span>` : ""}`;
-    return `<button type="button" class="compare-tl-node${isLatest ? " is-latest" : ""}${inProgress ? " is-running" : ""}" data-round="${esc(round.id)}" data-side="${node.side}" style="--x:${node.x.toFixed(3)}%;--i:${i};--dir:${node.side === "up" ? -1 : 1}" title="${esc(tip)}" aria-label="${esc(aria)}">
-      <span class="compare-tl-body">
-        <span class="compare-tl-top">
-          <span class="compare-tl-name">${esc(title)}</span>
-          ${badges ? `<span class="compare-tl-badges">${badges}</span>` : ""}
-        </span>
-        ${note ? `<span class="compare-tl-note">${esc(note)}</span>` : ""}
-        ${metricHTML}
-        ${footHTML}
-      </span>
+    const card = timelineCardBodyHTML(round, i, { preciseTime });
+    const isLatest = isLatestWindow && i === lastIdx;
+    const isFocused = highlightId && String(round.id) === String(highlightId);
+    const tipBase = round?.title && round.title !== card.name ? round.title : card.name;
+    const tip = `${tipBase}${card.tag ? ` · ${card.tag}` : ""}${card.inProgress ? " · 评测中" : ""}`;
+    const aria = [card.name, card.tag, card.inProgress ? "评测中" : "", card.stat?.ready ? `${card.stat.pctText}（${fmt(card.stat.bHits)} → ${fmt(card.stat.aHits)}）` : (card.stat?.ariaText || card.stat?.pctText || ""), card.date, card.qText || (card.qCount ? `${fmt(card.qCount)} 题` : "")].filter(Boolean).join("，");
+    return `<button type="button" class="compare-tl-node${isLatest ? " is-latest" : ""}${card.inProgress ? " is-running" : ""}${isFocused ? " is-focused" : ""}" data-round="${esc(round.id)}" data-side="${node.side}" style="--x:${node.x.toFixed(3)}%;--i:${i};--dir:${node.side === "up" ? -1 : 1}" title="${esc(tip)}" aria-label="${esc(aria)}">
+      ${card.bodyHTML}
       <span class="compare-tl-stem" aria-hidden="true"></span>
       <span class="compare-tl-dot" aria-hidden="true"></span>
     </button>`;
@@ -316,7 +435,12 @@ export function timelinePlotHTML(model, emptyLabel = "") {
     ? `<span class="compare-tl-guide" style="--x:${model.nodes[0].x.toFixed(3)}%" aria-hidden="true"></span>`
     : "";
   const spanBar = model.nodes.length >= 2
-    ? `<span class="compare-tl-span" style="--x0:${model.nodes[0].x.toFixed(3)}%;--x1:${model.nodes[lastIdx].x.toFixed(3)}%" aria-hidden="true"></span>`
+    ? (() => {
+        const xs = model.nodes.map((n) => n.x);
+        const x0 = Math.min(...xs);
+        const x1 = Math.max(...xs);
+        return `<span class="compare-tl-span" style="--x0:${x0.toFixed(3)}%;--x1:${x1.toFixed(3)}%" aria-hidden="true"></span>`;
+      })()
     : "";
   return `<span class="compare-tl-axis" aria-hidden="true"></span>${spanBar}${guide}
     <div class="compare-tl-ruler" aria-hidden="true">${ticks}</div>
@@ -334,22 +458,297 @@ function positionTimeline(root, model) {
   if (guide && model.nodes.length === 1) guide.style.setProperty("--x", `${model.nodes[0].x.toFixed(3)}%`);
   const spanBar = $(".compare-tl-span", plot);
   if (spanBar && model.nodes.length >= 2) {
-    spanBar.style.setProperty("--x0", `${model.nodes[0].x.toFixed(3)}%`);
-    spanBar.style.setProperty("--x1", `${model.nodes[model.nodes.length - 1].x.toFixed(3)}%`);
+    const xs = model.nodes.map((n) => n.x);
+    spanBar.style.setProperty("--x0", `${Math.min(...xs).toFixed(3)}%`);
+    spanBar.style.setProperty("--x1", `${Math.max(...xs).toFixed(3)}%`);
   }
-  $$(".compare-tl-tick", plot).forEach((el, i) => {
-    const month = model.months[i];
-    const label = el.lastElementChild;
-    if (!month || !label) return;
-    el.style.setProperty("--x", `${month.x.toFixed(3)}%`);
-    label.textContent = month.label || "";
-    label.hidden = !month.label;
-  });
+  const ruler = $(".compare-tl-ruler", plot);
+  const existingTicks = $$(".compare-tl-tick", plot);
+  if (ruler && existingTicks.length !== model.months.length) {
+    ruler.innerHTML = model.months.map((month, i) => `<span class="compare-tl-tick" style="--x:${month.x.toFixed(3)}%;--i:${i}" aria-hidden="true"><i></i><b${month.label ? "" : " hidden"}>${esc(month.label || "")}</b></span>`).join("");
+  } else {
+    existingTicks.forEach((el, i) => {
+      const month = model.months[i];
+      const label = el.lastElementChild;
+      if (!month || !label) return;
+      el.style.setProperty("--x", `${month.x.toFixed(3)}%`);
+      label.textContent = month.label || "";
+      label.hidden = !month.label;
+    });
+  }
 }
 
 let pickerRO = null;
 function stopPickerObserver() {
   if (pickerRO) { pickerRO.disconnect(); pickerRO = null; }
+}
+
+const PICKER_STATE = new Map();
+
+function pickerStateFor(key) {
+  if (!PICKER_STATE.has(key)) {
+    PICKER_STATE.set(key, {
+      q: "",
+      status: "__all__",
+      model: "__all__",
+      zoom: "local",
+      windowSize: TIMELINE_WINDOW,
+      offset: null,
+      highlightId: "",
+    });
+  }
+  return PICKER_STATE.get(key);
+}
+
+export function roundShortTime(round) {
+  for (const raw of [round?.created_at, round?.generated_at]) {
+    const s = String(raw || "").trim();
+    if (!s) continue;
+    if (/[T\s]\d{2}:\d{2}/.test(s)) {
+      const d = new Date(s);
+      if (!Number.isNaN(d.getTime())) {
+        const mm = String(d.getMonth() + 1).padStart(2, "0");
+        const dd = String(d.getDate()).padStart(2, "0");
+        const hh = String(d.getHours()).padStart(2, "0");
+        const mi = String(d.getMinutes()).padStart(2, "0");
+        return `${mm}-${dd} ${hh}:${mi}`;
+      }
+    }
+  }
+  return roundDate(round);
+}
+
+export function roundCandidateSummary(round) {
+  let labels = [];
+  if (Array.isArray(round?.eval_candidates) && round.eval_candidates.length) {
+    labels = round.eval_candidates.map((c) => String(c?.label || c?.description || c?.key || "").trim()).filter(Boolean);
+  } else if (Array.isArray(round?.candidates) && round.candidates.length) {
+    labels = round.candidates
+      .filter((c) => c && c.source_mode !== "answer_only")
+      .map((c) => String(c.description || c.label || c.key || "").trim())
+      .filter(Boolean);
+  } else {
+    labels = [round?.before_label, round?.after_label].map((x) => String(x || "").trim()).filter(Boolean);
+  }
+  if (!labels.length) return "";
+  if (labels.length === 1) return labels[0];
+  if (labels.length === 2) return `${labels[0]} vs ${labels[1]}`;
+  return `${labels[0]} / ${labels[1]} +${labels.length - 2}`;
+}
+
+function roundProgressText(round) {
+  const evalCnt = Number(round?.common?.total)
+    || Number(round?.sides?.before?.traces)
+    || (Array.isArray(round?.pairs) ? round.pairs.length : 0);
+  const targetCnt = Number(round?.targets) || Number(round?.fixed?.total) || evalCnt;
+  if (round?.in_progress && targetCnt > 0 && evalCnt < targetCnt) {
+    return `${fmt(evalCnt)}/${fmt(targetCnt)} 题`;
+  }
+  const count = evalCnt || targetCnt;
+  return count ? `${fmt(count)} 题` : "";
+}
+
+export function filterTimelineRounds(rounds, { q = "", status = "__all__", model = "__all__" } = {}) {
+  const needle = String(q || "").trim().toLowerCase();
+  return (Array.isArray(rounds) ? rounds : []).filter((round) => {
+    if (status === "running" && !round?.in_progress) return false;
+    if (status === "done" && round?.in_progress) return false;
+    if (model && model !== "__all__") {
+      const tag = timelineModelTag(round).toLowerCase();
+      const models = (Array.isArray(round?.models) ? round.models : []).map((m) => String(m || "").toLowerCase());
+      if (tag !== model.toLowerCase() && !models.includes(model.toLowerCase())) return false;
+    }
+    if (needle) {
+      const hay = [
+        round?.id,
+        round?.label,
+        round?.title,
+        round?.version,
+        roundDate(round),
+        roundCandidateSummary(round),
+        timelineModelTag(round),
+      ].filter(Boolean).join(" ").toLowerCase();
+      if (!hay.includes(needle)) return false;
+    }
+    return true;
+  });
+}
+
+function roundOverviewScore(round) {
+  const stat = roundDeltaSummary(round);
+  if (!stat) return { score: 0.48, tone: "is-flat", shortStat: "" };
+  if (stat.ready && stat.bHits > 0) {
+    const pctDelta = ((stat.aHits - stat.bHits) / stat.bHits) * 100;
+    const score = Math.max(0.12, Math.min(0.88, 0.5 - pctDelta / 90));
+    return { score, tone: stat.tone, shortStat: stat.pctText };
+  }
+  const b = round?.sides?.before;
+  const traces = Number(b?.traces) || 0;
+  const probTraces = b?.problem_traces != null ? Number(b.problem_traces) : null;
+  if (traces > 0 && probTraces != null) {
+    const passRatio = Math.max(0, Math.min(1, (traces - probTraces) / traces));
+    return { score: 0.1 + passRatio * 0.8, tone: passRatio >= 0.5 ? "is-better" : "is-flat", shortStat: `${fmt(passRatio * 100, 0)}%` };
+  }
+  return { score: 0.45, tone: stat.tone || "is-flat", shortStat: stat.pctText || "" };
+}
+
+/* Panoramic overview model: maps EVERY round in the track onto one full-range trend timeline
+   without card collisions, keeping exact chronological placement & adaptive ruler ticks. */
+export function timelineOverviewModel(rounds, width = 1200, fallbackRounds = [], { adaptive = false } = {}) {
+  const base = timelineModel(rounds, width, fallbackRounds, { adaptive });
+  if (!base.nodes.length) return { nodes: [], months: base.months, scale: base.scale || "month" };
+  const ordered = (Array.isArray(rounds) ? rounds : [])
+    .map((round, order) => ({ round, order, ms: roundAxisTime(round, adaptive).ms ?? 0 }))
+    .sort((a, b) => a.ms - b.ms || a.order - b.order);
+  const n = ordered.length;
+  const minT = ordered[0].ms;
+  const maxT = ordered[n - 1].ms;
+  const span = maxT - minT;
+  const lo = 6;
+  const hi = 94;
+  const pts = ordered.map((item, i) => {
+    const rawX = span > 0 ? lo + ((item.ms - minT) / span) * (hi - lo) : (n === 1 ? 50 : lo + (i / (n - 1)) * (hi - lo));
+    const { score, tone, shortStat } = roundOverviewScore(item.round);
+    const y = 62 - score * 40; // 22% (high) .. 62% (low), safely above 76% axis
+    return {
+      round: item.round,
+      index: i,
+      time: item.ms,
+      x: rawX,
+      y,
+      tone,
+      shortStat,
+    };
+  });
+  // Separate tied/near-identical timestamps gently so every dot remains individually clickable.
+  const minSep = Math.min(2.4, (hi - lo) / Math.max(1, n - 1));
+  if (n >= 2) {
+    let prev = -Infinity;
+    pts.forEach((p) => { p.x = Math.max(lo, p.x, prev + minSep); prev = p.x; });
+    const over = pts[n - 1].x - hi;
+    if (over > 0) {
+      pts.forEach((p) => { p.x -= over; });
+      prev = -Infinity;
+      pts.forEach((p) => { p.x = Math.max(lo, p.x, prev + minSep); prev = p.x; });
+    }
+    if (pts[n - 1].x > hi + 0.01) {
+      const step = (hi - lo) / (n - 1);
+      pts.forEach((p, i) => { p.x = lo + step * i; });
+    }
+  }
+  return { nodes: pts, months: base.months, scale: base.scale || "month" };
+}
+
+export function timelineOverviewHTML(model, emptyLabel = "", { preciseTime = false } = {}) {
+  const ticks = model.months.map((month, i) => `<span class="compare-tl-tick" style="--x:${month.x.toFixed(3)}%;--i:${i}" aria-hidden="true"><i></i><b${month.label ? "" : " hidden"}>${esc(month.label || "")}</b></span>`).join("");
+  if (!model.nodes.length) {
+    return `<span class="compare-tl-axis" aria-hidden="true"></span>
+      <div class="compare-tl-ruler" aria-hidden="true">${ticks}</div>
+      <div class="compare-tl-empty-badge">${esc(emptyLabel || "暂无轮次")}</div>`;
+  }
+  const n = model.nodes.length;
+  const x0 = model.nodes[0].x;
+  const x1 = model.nodes[n - 1].x;
+  const axisY = 76; // matches CSS --axis: 76% in .is-overview
+  const svgW = 1000;
+  const svgH = 220;
+  const sx = (p) => (p.x / 100) * svgW;
+  const sy = (p) => (p.y / 100) * svgH;
+  const ay = (axisY / 100) * svgH;
+  const polyPts = model.nodes.map((p) => `${sx(p).toFixed(1)},${sy(p).toFixed(1)}`).join(" ");
+  const areaPath = n >= 2
+    ? `M${sx(model.nodes[0]).toFixed(1)},${ay.toFixed(1)} ${model.nodes.map((p) => `L${sx(p).toFixed(1)},${sy(p).toFixed(1)}`).join(" ")} L${sx(model.nodes[n - 1]).toFixed(1)},${ay.toFixed(1)} Z`
+    : "";
+  const stems = model.nodes.map((p, i) => `<line class="compare-tl-ov-stem${p.round?.in_progress ? " is-run" : ""}" style="--i:${i}" x1="${sx(p).toFixed(1)}" x2="${sx(p).toFixed(1)}" y1="${sy(p).toFixed(1)}" y2="${ay.toFixed(1)}"/>`).join("");
+
+  // Pick up to 4 well-spaced anchor labels (first, latest, plus standout interior nodes)
+  const labeled = new Set();
+  const labelXs = [];
+  const tryLabel = (idx) => {
+    const p = model.nodes[idx];
+    if (!p || labeled.has(idx)) return;
+    if (labelXs.some((lx) => Math.abs(lx - p.x) < 15)) return;
+    labeled.add(idx);
+    labelXs.push(p.x);
+  };
+  tryLabel(n - 1);
+  tryLabel(0);
+  // Best & running interior highlights
+  let bestIdx = -1;
+  let bestY = Infinity;
+  model.nodes.forEach((p, i) => {
+    if (p.y < bestY) { bestY = p.y; bestIdx = i; }
+  });
+  if (bestIdx >= 0) tryLabel(bestIdx);
+  for (let i = n - 2; i >= 1 && labeled.size < 4; i -= 1) {
+    if (model.nodes[i].round?.in_progress) tryLabel(i);
+  }
+  for (let i = Math.floor(n / 2); i < n - 1 && labeled.size < 4; i += 1) tryLabel(i);
+
+  const dots = model.nodes.map((p, i) => {
+    const r = p.round;
+    const isLatest = i === n - 1;
+    const isRun = Boolean(r?.in_progress);
+    const { title } = splitRoundTitle(roundName(r, i));
+    const shortName = title.length > 12 ? `${title.slice(0, 11)}…` : title;
+    const lblHTML = labeled.has(i)
+      ? `<span class="compare-tl-ov-lbl${isLatest ? " is-latest" : ""}">${esc(shortName)}${p.shortStat ? ` <b class="num">${esc(p.shortStat)}</b>` : ""}</span>`
+      : "";
+    return `<button type="button" class="compare-tl-ov-dot ${p.tone}${isRun ? " is-running" : ""}${isLatest ? " is-latest" : ""}" data-ov-idx="${i}" data-ov-round="${esc(r.id)}" style="--x:${p.x.toFixed(3)}%;--y:${p.y.toFixed(3)}%;--i:${i}" aria-label="${esc(roundName(r, i))}，点击放大查看局部">
+      <span class="compare-tl-ov-ring" aria-hidden="true"></span>
+      ${lblHTML}
+    </button>`;
+  }).join("");
+
+  return `<span class="compare-tl-axis" aria-hidden="true"></span>
+    <span class="compare-tl-span" style="--x0:${x0.toFixed(3)}%;--x1:${x1.toFixed(3)}%" aria-hidden="true"></span>
+    <svg class="compare-tl-ov-svg" viewBox="0 0 ${svgW} ${svgH}" preserveAspectRatio="none" aria-hidden="true">
+      <line class="compare-tl-ov-mid" x1="40" x2="${svgW - 40}" y1="${(0.42 * svgH).toFixed(1)}" y2="${(0.42 * svgH).toFixed(1)}"/>
+      ${areaPath ? `<path class="compare-tl-ov-area" d="${areaPath}"/>` : ""}
+      ${stems}
+      ${n >= 2 ? `<polyline class="compare-tl-ov-line" pathLength="100" points="${polyPts}"/>` : ""}
+    </svg>
+    <div class="compare-tl-ruler" aria-hidden="true">${ticks}</div>
+    <div class="compare-tl-ov-nodes">${dots}</div>
+    <div class="compare-tl-ov-pop" data-ov-pop aria-hidden="true"></div>`;
+}
+
+export function timelineZoomBarHTML({ zoom = "local", total = 0 } = {}) {
+  if (total < 2) return "";
+  return `<div class="seg compare-tl-win" data-tl-zoomseg role="group" aria-label="时间轴视图">
+    <span class="seg-knob" aria-hidden="true"></span>
+    <button type="button" data-value="overview" aria-pressed="${zoom === "overview" ? "true" : "false"}">全览</button>
+    <button type="button" data-value="local" aria-pressed="${zoom === "local" ? "true" : "false"}">局部</button>
+  </div>`;
+}
+
+export function timelineBrushHTML(win, { preciseTime = false } = {}) {
+  if (!win || win.total <= win.windowSize) return "";
+  const n = win.total;
+  const firstLbl = preciseTime ? roundShortTime(win.ordered[0]) : roundDate(win.ordered[0]);
+  const lastLbl = preciseTime ? roundShortTime(win.ordered[n - 1]) : roundDate(win.ordered[n - 1]);
+  const dots = win.ordered.map((r, i) => {
+    const pctPos = n > 1 ? 3 + (i / (n - 1)) * 94 : 50;
+    const inWin = i >= win.start && i < win.end;
+    const isLatest = i === n - 1;
+    const isRun = Boolean(r?.in_progress);
+    return `<i class="compare-tl-bdot${inWin ? " is-in" : ""}${isRun ? " is-run" : ""}${isLatest ? " is-latest" : ""}" style="--bx:${pctPos.toFixed(2)}%"></i>`;
+  }).join("");
+  const startPct = (win.start / n) * 100;
+  const widthPct = Math.max(12, (win.items.length / n) * 100);
+  const clampedLeft = Math.min(100 - widthPct, startPct);
+  return `<div class="compare-tl-brush" data-brush-total="${n}" data-brush-win="${win.windowSize}" data-brush-start="${win.start}">
+    <span class="compare-tl-bdate num">${esc(firstLbl)}</span>
+    <div class="compare-tl-btrack" data-tl-btrack role="slider" tabindex="0" aria-label="拖拽调整局部时间窗" aria-valuemin="1" aria-valuemax="${n}" aria-valuenow="${win.rangeStart}" aria-valuetext="第 ${win.rangeStart} 至 ${win.rangeEnd} 期，共 ${n} 期">
+      <div class="compare-tl-bdots" aria-hidden="true">${dots}</div>
+      <div class="compare-tl-lens" data-tl-lens style="left:${clampedLeft.toFixed(2)}%;width:${widthPct.toFixed(2)}%">
+        <span class="compare-tl-lgrip" aria-hidden="true"></span>
+        <span class="compare-tl-llbl num">${win.rangeStart}–${win.rangeEnd} / ${fmt(n)}</span>
+        <span class="compare-tl-lgrip" aria-hidden="true"></span>
+      </div>
+    </div>
+    <span class="compare-tl-bdate num">${esc(lastLbl)}</span>
+  </div>`;
 }
 
 function testsetPicker(root, ctx, rounds, { toAb = false, evalTypes = null } = {}) {
@@ -365,24 +764,353 @@ function testsetPicker(root, ctx, rounds, { toAb = false, evalTypes = null } = {
   }
   const tracks = groupRoundsByTrack(list, evalTypes);
   const still = !!ctx?.refresh;
-  root.innerHTML = `<div class="compare-tl-stack">${tracks.map((tr) =>
-    timelineShell(tr.label, tr.key, tr.rounds.length, tr.rounds.length === 1, still)
-  ).join("")}</div>`;
+
+  const trackShellHTML = (tr) => {
+    const state = pickerStateFor(`${ctx?.product || "default"}:${tr.key}`);
+    const filtered = filterTimelineRounds(tr.rounds, state);
+    const count = tr.rounds.length;
+    const models = Array.from(new Set(tr.rounds.map(timelineModelTag).filter(Boolean))).sort();
+    const modelPills = models.length >= 2
+      ? [["__all__", "全模型"], ...models.map((m) => [m, m])].map(([k, lbl]) => `<button type="button" class="compare-tl-fpill${state.model === k ? " is-active" : ""}" data-tl-model="${esc(k)}">${esc(lbl)}</button>`).join("")
+      : "";
+    const searchBox = count > TIMELINE_WINDOW
+      ? `<input type="search" class="compare-tl-search" data-tl-search value="${esc(state.q)}" placeholder="搜索版本" autocomplete="off" aria-label="搜索${esc(tr.label)}">`
+      : "";
+    const hasFilters = Boolean(searchBox || modelPills);
+    return `<section class="compare-tl${filtered.length === 1 ? " is-single" : ""}${!filtered.length ? " is-empty-track" : ""}${still ? " is-still" : ""}" data-track="${esc(tr.key)}" aria-label="${esc(tr.label)}时间轴">
+      <header class="card-head compare-tl-head">
+        <h2>${esc(tr.label)}</h2>
+        <span class="compare-tl-total num" data-tl-total>${fmt(count)} 期</span>
+        <div class="compare-tl-controls">
+          ${hasFilters ? `<div class="compare-tl-filters">${searchBox}${modelPills}</div>` : ""}
+          <div class="compare-tl-winhost" data-tl-win>${timelineZoomBarHTML({ zoom: state.zoom, total: filtered.length })}</div>
+        </div>
+      </header>
+      <div class="compare-tl-plot"></div>
+      <div class="compare-tl-brushhost" data-tl-brush></div>
+    </section>`;
+  };
+
+  root.innerHTML = `<div class="compare-tl-stack">${tracks.map(trackShellHTML).join("")}</div>`;
 
   const stack = $(".compare-tl-stack", root);
   const trackedPlots = [];
+
+  const bindZoomSeg = (entry) => {
+    const segEl = $("[data-tl-zoomseg]", entry.section);
+    if (!segEl) { entry.zoomSeg = null; return; }
+    const state = pickerStateFor(`${ctx?.product || "default"}:${entry.tr.key}`);
+    entry.zoomSeg = segmented(segEl, (nextMode) => {
+      const mode = nextMode === "overview" ? "overview" : "local";
+      if (mode !== state.zoom) {
+        transitionZoom(entry, mode, { originX: 50 });
+      }
+    });
+    entry.zoomSeg.set(state.zoom === "overview" ? "overview" : "local", { silent: true });
+  };
+
+  const paintTrack = (entry, { animate = true, morphDir = "" } = {}) => {
+    const { section, plot, tr } = entry;
+    const state = pickerStateFor(`${ctx?.product || "default"}:${tr.key}`);
+    const filtered = filterTimelineRounds(tr.rounds, state);
+    if (filtered.length < 2 && state.zoom === "overview") state.zoom = "local";
+    const isOverview = state.zoom === "overview" && filtered.length >= 2;
+    const usePreciseTime = tr.key !== "rsi";
+    const win = sliceTimelineWindow(filtered, {
+      offset: state.offset,
+      windowSize: TIMELINE_WINDOW,
+      adaptive: true,
+    });
+    if (state.offset != null) state.offset = win.start;
+    entry.visibleRounds = isOverview ? win.ordered : win.items;
+    entry.filtered = filtered;
+    entry.win = win;
+    entry.isOverview = isOverview;
+
+    section.classList.toggle("is-single", !isOverview && win.items.length === 1);
+    section.classList.toggle("is-empty-track", filtered.length === 0);
+    section.classList.toggle("is-overview", isOverview);
+    section.classList.toggle("is-still", !animate && !morphDir);
+    section.classList.remove("is-morph-in", "is-morph-out");
+    if (morphDir === "in") section.classList.add("is-morph-in");
+    else if (morphDir === "out") section.classList.add("is-morph-out");
+
+    const hasFilter = Boolean(state.q || state.model !== "__all__");
+    const emptyMsg = hasFilter ? "没有匹配的评测轮次" : `暂无${tr.label}轮次`;
+    const width = plot.clientWidth || 1200;
+
+    if (isOverview) {
+      const ovModel = timelineOverviewModel(filtered, width, list, { adaptive: true });
+      entry.ovModel = ovModel;
+      plot.innerHTML = timelineOverviewHTML(ovModel, emptyMsg, { preciseTime: usePreciseTime });
+    } else {
+      entry.ovModel = null;
+      const model = timelineModel(win.items, width, list, { adaptive: true });
+      plot.innerHTML = timelinePlotHTML(model, emptyMsg, {
+        preciseTime: usePreciseTime,
+        isLatestWindow: win.isLatestWindow,
+        highlightId: state.highlightId,
+      });
+    }
+
+    const winHost = $("[data-tl-win]", section);
+    if (winHost) {
+      const shouldShow = filtered.length >= 2;
+      const hasSeg = Boolean($("[data-tl-zoomseg]", winHost));
+      if (shouldShow && !hasSeg) {
+        winHost.innerHTML = timelineZoomBarHTML({ zoom: isOverview ? "overview" : "local", total: filtered.length });
+        bindZoomSeg(entry);
+      } else if (!shouldShow && hasSeg) {
+        winHost.innerHTML = "";
+        entry.zoomSeg = null;
+      } else if (shouldShow && entry.zoomSeg) {
+        entry.zoomSeg.set(isOverview ? "overview" : "local", { silent: true });
+      }
+    }
+    const brushHost = $("[data-tl-brush]", section);
+    if (brushHost) {
+      const brushHTML = isOverview ? "" : timelineBrushHTML(win, { preciseTime: usePreciseTime });
+      brushHost.innerHTML = brushHTML;
+      brushHost.classList.toggle("is-collapsed", !brushHTML);
+    }
+    const totalEl = $("[data-tl-total]", section);
+    if (totalEl) {
+      totalEl.textContent = filtered.length !== tr.rounds.length
+        ? `${fmt(filtered.length)} / ${fmt(tr.rounds.length)} 期`
+        : `${fmt(tr.rounds.length)} 期`;
+    }
+    $$("[data-tl-model]", section).forEach((b) => b.classList.toggle("is-active", b.dataset.tlModel === state.model));
+  };
+
+  /* Choreographed Stageshow zoom morph between 全览 (overview) and 局部 (local) anchored at originX. */
+  const transitionZoom = (entry, nextMode, { originX = 50, nextOffset = undefined, highlightId = "" } = {}) => {
+    const state = pickerStateFor(`${ctx?.product || "default"}:${entry.tr.key}`);
+    const apply = () => {
+      state.zoom = nextMode;
+      if (nextOffset !== undefined) state.offset = nextOffset;
+      state.highlightId = highlightId;
+      entry.zoomSeg?.set(nextMode, { silent: true });
+      paintTrack(entry, { animate: false, morphDir: nextMode === "local" ? "in" : "out" });
+    };
+    const plot = entry.plot;
+    if (REDUCED || typeof plot.animate !== "function") {
+      apply();
+      return;
+    }
+    if (entry.morphAnim) {
+      try { entry.morphAnim.cancel(); } catch (_) {}
+      entry.morphAnim = null;
+    }
+    const zoomingIn = nextMode === "local";
+    plot.style.transformOrigin = `${originX.toFixed(1)}% 52%`;
+    const outAnim = plot.animate(
+      [
+        { opacity: 1, transform: "scale(1)" },
+        { opacity: 0, transform: zoomingIn ? "scale(1.035, 1.015)" : "scale(0.955, 0.98)" },
+      ],
+      { duration: 150, easing: "cubic-bezier(0.45, 0, 0.1, 1)", fill: "forwards" },
+    );
+    entry.morphAnim = outAnim;
+    outAnim.finished.then(() => {
+      outAnim.cancel();
+      apply();
+      const inAnim = plot.animate(
+        [
+          { opacity: 0, transform: zoomingIn ? "scale(0.96, 0.985)" : "scale(1.03, 1.015)" },
+          { opacity: 1, transform: "scale(1)" },
+        ],
+        { duration: 280, easing: "cubic-bezier(0.25, 0.8, 0.25, 1)" },
+      );
+      entry.morphAnim = inAnim;
+      return inAnim.finished;
+    }).catch(() => {}).finally(() => {
+      if (entry.morphAnim) entry.morphAnim = null;
+      plot.style.transformOrigin = "";
+    });
+  };
+
   tracks.forEach((tr) => {
     const section = stack.querySelector(`.compare-tl[data-track="${tr.key}"]`);
     const plot = section ? $(".compare-tl-plot", section) : null;
     if (!section || !plot) return;
-    plot.innerHTML = timelinePlotHTML(
-      timelineModel(tr.rounds, plot.clientWidth || 1200, list),
-      `暂无${tr.label}轮次`,
-    );
-    trackedPlots.push({ section, plot, rounds: tr.rounds });
+    const entry = { section, plot, tr, visibleRounds: [], filtered: [], win: null, isOverview: false, ovModel: null, zoomSeg: null, morphAnim: null };
+    bindZoomSeg(entry);
+    paintTrack(entry, { animate: !still });
+    trackedPlots.push(entry);
+
+    const state = pickerStateFor(`${ctx?.product || "default"}:${tr.key}`);
+    let timer = 0;
+    const searchEl = $("[data-tl-search]", section);
+    searchEl?.addEventListener("input", () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        state.q = searchEl.value.trim();
+        state.offset = null;
+        state.highlightId = "";
+        paintTrack(entry, { animate: false });
+      }, 120);
+    });
+
+    // Overview dot hover preview card (kept mounted for smooth Stageshow glide, never pops)
+    let ovPopTimer = 0;
+    const showOvPop = (dotBtn) => {
+      clearTimeout(ovPopTimer);
+      const pop = $("[data-ov-pop]", plot);
+      if (!pop || !entry.ovModel) return;
+      const idx = Number(dotBtn.dataset.ovIdx);
+      const node = entry.ovModel.nodes[idx];
+      if (!node) return;
+      const card = timelineCardBodyHTML(node.round, idx, { preciseTime: tr.key !== "rsi" });
+      pop.innerHTML = card.bodyHTML;
+      const clampedX = Math.max(14, Math.min(86, node.x));
+      pop.style.left = `${clampedX.toFixed(2)}%`;
+      pop.classList.toggle("is-below", node.y < 32);
+      pop.style.top = node.y < 32 ? `${Math.min(68, node.y + 8).toFixed(1)}%` : `${Math.max(4, node.y - 6).toFixed(1)}%`;
+      pop.setAttribute("aria-hidden", "false");
+      pop.classList.add("is-on");
+    };
+    const hideOvPop = (immediate = false) => {
+      clearTimeout(ovPopTimer);
+      const drop = () => {
+        const pop = $("[data-ov-pop]", plot);
+        if (pop) {
+          pop.classList.remove("is-on");
+          pop.setAttribute("aria-hidden", "true");
+        }
+      };
+      if (immediate) drop();
+      else ovPopTimer = setTimeout(drop, 90);
+    };
+    plot.addEventListener("pointerover", (e) => {
+      const dot = e.target.closest("[data-ov-idx]");
+      if (dot) showOvPop(dot);
+    });
+    plot.addEventListener("pointerout", (e) => {
+      const dot = e.target.closest("[data-ov-idx]");
+      if (!dot) return;
+      if (e.relatedTarget && dot.contains(e.relatedTarget)) return;
+      hideOvPop(false);
+    });
+    plot.addEventListener("pointerleave", () => hideOvPop(true));
+    plot.addEventListener("focusin", (e) => {
+      const dot = e.target.closest("[data-ov-idx]");
+      if (dot) showOvPop(dot);
+    });
+    plot.addEventListener("focusout", (e) => {
+      if (e.target.closest("[data-ov-idx]")) hideOvPop(true);
+    });
+
+    // Brush lens drag + track click scrubbing (capture on persistent section so redraws never drop drag)
+    let drag = null;
+    section.addEventListener("pointerdown", (event) => {
+      const trackEl = event.target.closest("[data-tl-btrack]");
+      if (!trackEl || !entry.win) return;
+      const rect = trackEl.getBoundingClientRect();
+      if (!rect.width) return;
+      const { total, windowSize, start, maxStart } = entry.win;
+      if (maxStart <= 0) return;
+      const lensEl = event.target.closest("[data-tl-lens]");
+      if (lensEl) {
+        drag = {
+          pointerId: event.pointerId,
+          startX: event.clientX,
+          origStart: start,
+          trackW: rect.width,
+          total,
+          maxStart,
+        };
+        section.classList.add("is-scrubbing");
+        section.setPointerCapture?.(event.pointerId);
+        event.preventDefault();
+      } else {
+        const frac = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
+        const centerIdx = Math.round(frac * (total - 1));
+        const nextStart = Math.max(0, Math.min(maxStart, centerIdx - Math.floor(windowSize / 2)));
+        if (nextStart !== start) {
+          state.offset = nextStart;
+          state.highlightId = "";
+          paintTrack(entry, { animate: false });
+        }
+      }
+    });
+    section.addEventListener("pointermove", (event) => {
+      if (!drag || event.pointerId !== drag.pointerId) return;
+      const dx = event.clientX - drag.startX;
+      const deltaItems = Math.round((dx / drag.trackW) * drag.total);
+      const nextStart = Math.max(0, Math.min(drag.maxStart, drag.origStart + deltaItems));
+      if (nextStart !== (entry.win?.start ?? -1)) {
+        state.offset = nextStart;
+        state.highlightId = "";
+        paintTrack(entry, { animate: false });
+      }
+    });
+    const endDrag = (event) => {
+      if (!drag || event.pointerId !== drag.pointerId) return;
+      section.classList.remove("is-scrubbing");
+      section.releasePointerCapture?.(event.pointerId);
+      drag = null;
+    };
+    section.addEventListener("pointerup", endDrag);
+    section.addEventListener("pointercancel", endDrag);
+
+    // Gentle horizontal wheel pan over local plot (never hijacks browser pinch zoom)
+    let wheelCarry = 0;
+    plot.addEventListener("wheel", (event) => {
+      if (event.ctrlKey || event.metaKey) return;
+      if (!entry.isOverview && entry.win && entry.win.maxStart > 0 && Math.abs(event.deltaX) > Math.abs(event.deltaY) && Math.abs(event.deltaX) > 4) {
+        event.preventDefault();
+        wheelCarry += event.deltaX;
+        if (Math.abs(wheelCarry) >= 44) {
+          const step = wheelCarry > 0 ? 1 : -1;
+          wheelCarry = 0;
+          const nextStart = Math.max(0, Math.min(entry.win.maxStart, entry.win.start + step));
+          if (nextStart !== entry.win.start) {
+            state.offset = nextStart;
+            state.highlightId = "";
+            paintTrack(entry, { animate: false });
+          }
+        }
+      }
+    }, { passive: false });
+
+    section.addEventListener("click", (event) => {
+      const ovDot = event.target.closest("[data-ov-idx]");
+      if (ovDot && entry.ovModel) {
+        event.stopPropagation();
+        const idx = Number(ovDot.dataset.ovIdx);
+        const node = entry.ovModel.nodes[idx];
+        const total = entry.filtered.length;
+        const nextOffset = Math.max(0, Math.min(Math.max(0, total - TIMELINE_WINDOW), idx - Math.floor(TIMELINE_WINDOW / 2)));
+        transitionZoom(entry, "local", {
+          originX: node?.x ?? 50,
+          nextOffset,
+          highlightId: node?.round?.id ? String(node.round.id) : "",
+        });
+        return;
+      }
+      const mBtn = event.target.closest("[data-tl-model]");
+      if (mBtn) {
+        state.model = mBtn.dataset.tlModel || "__all__";
+        state.offset = null;
+        state.highlightId = "";
+        paintTrack(entry, { animate: false });
+      }
+    });
     section.addEventListener("keydown", (event) => {
+      if (event.target.closest("[data-tl-btrack]") && entry.win && entry.win.maxStart > 0) {
+        if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+          event.preventDefault();
+          const nextStart = Math.max(0, Math.min(entry.win.maxStart, entry.win.start + (event.key === "ArrowRight" ? 1 : -1)));
+          if (nextStart !== entry.win.start) {
+            state.offset = nextStart;
+            state.highlightId = "";
+            paintTrack(entry, { animate: false });
+          }
+          return;
+        }
+      }
       if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
-      const nodes = $$(".compare-tl-node", section);
+      const nodes = $$(".compare-tl-node, .compare-tl-ov-dot", section);
       const idx = nodes.indexOf(document.activeElement);
       if (idx < 0 || nodes.length < 2) return;
       event.preventDefault();
@@ -399,8 +1127,12 @@ function testsetPicker(root, ctx, rounds, { toAb = false, evalTypes = null } = {
   if (trackedPlots.length) {
     pickerRO = new ResizeObserver(() => {
       if (!C.root || C.root !== root) return;
-      trackedPlots.forEach(({ section, plot, rounds: trRounds }) => {
-        positionTimeline(section, timelineModel(trRounds, plot.clientWidth || 1200, list));
+      trackedPlots.forEach((entry) => {
+        if (entry.isOverview) {
+          paintTrack(entry, { animate: false });
+        } else {
+          positionTimeline(entry.section, timelineModel(entry.visibleRounds, entry.plot.clientWidth || 1200, list, { adaptive: true }));
+        }
       });
     });
     trackedPlots.forEach(({ plot }) => pickerRO.observe(plot));

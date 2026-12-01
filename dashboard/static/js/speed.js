@@ -1,5 +1,5 @@
 /* 评测速度: live AIME throughput, overview concentric rings, native horizontal pipeline, gateway telemetry & 3D flip internal_eval view. */
-import { $, esc, fmt, pct, segmented, showTip, hideTip, bindTips, getJSON, REDUCED } from "./core.js";
+import { $, esc, fmt, pct, segmented, showTip, hideTip, bindTips, getJSON, REDUCED, uiScale } from "./core.js";
 import { fxDiagramHTML, mountFxDiagram } from "./system.js";
 import {
   internalShellHTML,
@@ -273,21 +273,49 @@ export function shellHTML(tax = null, pd = null) {
             <em class="sp-ring-cl num" id="spRingClPct">聚类 —</em>
           </div>
         </div>
-        <div class="sp-ov">
-          <div class="sp-ov-stat" style="--c:var(--t2)">
-            <span class="sp-ov-lbl">评测输入</span>
-            <div class="sp-ov-val"><span class="big num" id="spInputTraces">—</span><span class="unit">trace</span></div>
-            <span class="sp-ov-sub"><b class="num" id="spInputSessions">—</b> session</span>
+        <div class="sp-ov-body">
+          <div class="sp-ov">
+            <div class="sp-ov-stat" style="--c:var(--t2)">
+              <span class="sp-ov-lbl">评测输入</span>
+              <div class="sp-ov-val"><span class="big num" id="spInputTraces">—</span><span class="unit">trace</span></div>
+              <span class="sp-ov-sub"><b class="num" id="spInputSessions">—</b> session</span>
+            </div>
+            <div class="sp-ov-stat" style="--c:var(--accent)">
+              <span class="sp-ov-lbl">已完成评测</span>
+              <div class="sp-ov-val"><span class="big num" id="spAttrTraces">—</span><span class="unit">trace</span></div>
+              <span class="sp-ov-sub" id="spAttrPct">—</span>
+            </div>
+            <div class="sp-ov-stat" style="--c:var(--loc-ulq)">
+              <span class="sp-ov-lbl">已聚类</span>
+              <div class="sp-ov-val"><span class="big num" id="spClusterTraces">—</span><span class="unit">trace</span></div>
+              <span class="sp-ov-sub" id="spClusterPct">—</span>
+            </div>
           </div>
-          <div class="sp-ov-stat" style="--c:var(--accent)">
-            <span class="sp-ov-lbl">已完成评测</span>
-            <div class="sp-ov-val"><span class="big num" id="spAttrTraces">—</span><span class="unit">trace</span></div>
-            <span class="sp-ov-sub" id="spAttrPct">—</span>
-          </div>
-          <div class="sp-ov-stat" style="--c:var(--loc-ulq)">
-            <span class="sp-ov-lbl">已聚类</span>
-            <div class="sp-ov-val"><span class="big num" id="spClusterTraces">—</span><span class="unit">trace</span></div>
-            <span class="sp-ov-sub" id="spClusterPct">—</span>
+          <div class="sp-ov-rates">
+            <div class="sp-rate-item is-rate-attr">
+              <span class="sp-rate-lbl" id="spRateTitle1">归因速率</span>
+              <div class="sp-rate"><b class="mid num" id="spAttrRate">—</b><span class="unit">trace/分</span></div>
+              <span class="sp-rate-sub" id="spPartsAttrSub">在途 —</span>
+            </div>
+            <div class="sp-rate-item is-rate-comp" id="spRateCard2">
+              <span class="sp-rate-lbl" id="spRateTitle2">压缩速率</span>
+              <div class="sp-rate"><b class="mid num" id="spCompactRate">—</b><span class="unit">trace/分</span></div>
+              <span class="sp-rate-sub" id="spPartsCompactSub">在途 —</span>
+            </div>
+            <div class="sp-rate-item is-rate-rpm" id="spRateCardGw">
+              <div class="sp-rate-lbl-row">
+                <span class="sp-rate-lbl">网关 RPM</span>
+                <span class="sp-util-pill num" id="spTopGwUtil">—</span>
+              </div>
+              <div class="sp-rate"><b class="mid num" id="spTopGwRpm">—</b><span class="unit">RPM</span></div>
+              <div class="sp-gw-meter sp-rate-meter" id="spTopGwMeter" hidden><i id="spTopGwMeterFill" style="width:0%"></i></div>
+              <span class="sp-rate-sub num" id="spTopGwSub">配额 —</span>
+            </div>
+            <div class="sp-rate-item">
+              <span class="sp-rate-lbl">预计完成</span>
+              <div class="sp-rate"><b class="mid num" id="spEta">—</b></div>
+              <span class="sp-rate-sub is-dup-sub" id="spEtaSub">剩余 —</span>
+            </div>
           </div>
         </div>
       </div>
@@ -298,35 +326,7 @@ export function shellHTML(tax = null, pd = null) {
       <div id="spFxHost">${fxDiagramHTML(tax, pd, { horizontal: true, showMatrix: false, showControls: false, showLabels: false, showPool: true, idPrefix: "spfx", treeW: HORIZ_TREE_W, treeH: HORIZ_TREE_H })}</div>
     </article>
 
-    <article class="card sp-rate-card is-rate-attr" style="--span:3">
-      <header class="card-head"><h2 id="spRateTitle1">归因速率</h2></header>
-      <div class="sp-rate"><span class="big num" id="spAttrRate">—</span><span class="unit">trace/分钟</span></div>
-      <p class="sp-rate-sub" id="spPartsAttrSub">在途 —</p>
-    </article>
-
-    <article class="card sp-rate-card is-rate-comp" id="spRateCard2" style="--span:3">
-      <header class="card-head"><h2 id="spRateTitle2">压缩速率</h2></header>
-      <div class="sp-rate"><span class="big num" id="spCompactRate">—</span><span class="unit">trace/分钟</span></div>
-      <p class="sp-rate-sub" id="spPartsCompactSub">在途 —</p>
-    </article>
-
-    <article class="card sp-rate-card is-rate-rpm" id="spRateCardGw" style="--span:3">
-      <header class="card-head">
-        <h2>网关 RPM</h2>
-        <span class="sp-util-pill num" id="spTopGwUtil">—</span>
-      </header>
-      <div class="sp-rate"><span class="big num" id="spTopGwRpm">—</span><span class="unit">RPM</span></div>
-      <div class="sp-gw-meter sp-rate-meter" id="spTopGwMeter"><i id="spTopGwMeterFill" style="width:0%"></i></div>
-      <p class="sp-rate-sub num" id="spTopGwSub">配额 —</p>
-    </article>
-
-    <article class="card sp-rate-card" style="--span:3">
-      <header class="card-head"><h2>预计完成</h2></header>
-      <div class="sp-rate"><span class="big num" id="spEta">—</span></div>
-      <p class="sp-rate-sub" id="spEtaSub">剩余 —</p>
-    </article>
-
-    <article class="card" style="--span:12">
+    <article class="card sp-chart-card" style="--span:6">
       <header class="card-head">
         <h2>速度趋势</h2>
         <div class="sp-legend" id="spChartLegend"></div>
@@ -348,12 +348,12 @@ export function shellHTML(tax = null, pd = null) {
         </div>
       </header>
       <div class="sp-chart-wrap" id="spChartWrap">
-        <svg class="sp-chart" id="spChart" viewBox="0 0 960 256" role="img" aria-label="评测与聚类速度实时趋势">
+        <svg class="sp-chart" id="spChart" viewBox="0 0 960 204" role="img" aria-label="评测与聚类速度实时趋势">
           <g class="sp-grid" id="spGrid"></g>
           <path class="sp-area sp-area-attr" id="spArea1" d=""></path>
           <path class="sp-area sp-area-comp" id="spArea2" d=""></path>
           <line class="sp-line sp-line-quota" id="spQuotaLine" x1="0" x2="0" y1="0" y2="0" visibility="hidden"></line>
-          <line class="sp-hover-line" id="spHoverLine" x1="0" x2="0" y1="18" y2="224" visibility="hidden"></line>
+          <line class="sp-hover-line" id="spHoverLine" x1="0" x2="0" y1="18" y2="172" visibility="hidden"></line>
           <path class="sp-line sp-line-attr" id="spLine1" d=""></path>
           <path class="sp-line sp-line-comp" id="spLine2" d=""></path>
           <g class="sp-axis" id="spAxis"></g>
@@ -363,31 +363,31 @@ export function shellHTML(tax = null, pd = null) {
       </div>
     </article>
 
-    <article class="card" style="--span:12">
+    <article class="card sp-sched-card" style="--span:6">
       <header class="card-head">
         <h2 id="spSchedTitle">网关与实时调度</h2>
         <span class="sp-conn is-quiet end" id="spGwSummary">—</span>
       </header>
-      <div class="sp-gw-kpis">
-        <div class="sp-gw-kpi">
+      <div class="sp-gw-strip">
+        <div class="sp-gw-item is-dup-rpm">
           <span class="sp-gw-kpi-label" id="spKpiLbl1">网关 RPM</span>
-          <div class="sp-gw-kpi-val"><b class="mid num" id="spGwRpm">—</b><span class="unit" id="spKpiUnit1">RPM</span></div>
+          <div class="sp-gw-kpi-val"><b class="num" id="spGwRpm">—</b><span class="unit" id="spKpiUnit1">RPM</span></div>
           <div class="sp-gw-meter" id="spGwMeter"><i id="spGwMeterFill" style="width:0%"></i></div>
           <span class="sp-gw-kpi-sub" id="spGwRpmSub">配额 —</span>
         </div>
-        <div class="sp-gw-kpi">
+        <div class="sp-gw-item">
           <span class="sp-gw-kpi-label" id="spKpiLbl2">在途吞吐</span>
-          <div class="sp-gw-kpi-val"><b class="mid num" id="spGwPartsAttr">—</b><span class="sp-slash" id="spKpiSlash2">/</span><b class="mid num" id="spGwPartsComp">—</b><span class="unit" id="spKpiUnit2">条/分</span></div>
+          <div class="sp-gw-kpi-val"><b class="num" id="spGwPartsAttr">—</b><span class="sp-slash" id="spKpiSlash2">/</span><b class="num" id="spGwPartsComp">—</b><span class="unit" id="spKpiUnit2">条/分</span></div>
           <span class="sp-gw-kpi-sub" id="spGwPartsSub">写入流 —</span>
         </div>
-        <div class="sp-gw-kpi">
+        <div class="sp-gw-item">
           <span class="sp-gw-kpi-label" id="spKpiLbl3">并发预算</span>
-          <div class="sp-gw-kpi-val"><b class="mid num" id="spGwPermits">—</b><span class="unit" id="spKpiUnit3">许可</span></div>
+          <div class="sp-gw-kpi-val"><b class="num" id="spGwPermits">—</b><span class="unit" id="spKpiUnit3">许可</span></div>
           <span class="sp-gw-kpi-sub" id="spGwControlSub">—</span>
         </div>
-        <div class="sp-gw-kpi">
+        <div class="sp-gw-item">
           <span class="sp-gw-kpi-label" id="spKpiLbl4">网关延迟</span>
-          <div class="sp-gw-kpi-val"><b class="mid num" id="spGwLatency">—</b><span class="unit" id="spKpiUnit4">ms</span></div>
+          <div class="sp-gw-kpi-val"><b class="num" id="spGwLatency">—</b><span class="unit" id="spKpiUnit4">ms</span></div>
           <span class="sp-gw-kpi-sub" id="spGwProbeSub">—</span>
         </div>
       </div>
@@ -395,20 +395,19 @@ export function shellHTML(tax = null, pd = null) {
         <table>
           <thead id="spGwThead">
             <tr>
-              <th>网关 / 渠道</th><th>状态</th><th>模型</th>
-              <th class="num">实时 RPM / 配额</th><th class="num">利用率</th><th class="num">并发许可</th>
-              <th class="num">探活延迟</th><th class="num">最近活跃</th>
+              <th>网关</th><th>状态</th><th>模型</th>
+              <th class="num">RPM / 利用率</th><th class="num">延迟 · 活跃</th>
             </tr>
           </thead>
-          <tbody id="spGateways"><tr><td colspan="8" class="empty">读取中…</td></tr></tbody>
+          <tbody id="spGateways"><tr><td colspan="5" class="empty">读取中…</td></tr></tbody>
         </table>
       </div>
       <div class="md-table sp-table sp-workers-wrap" id="spWorkersWrap" hidden>
         <table>
           <thead>
             <tr>
-              <th>执行 Worker</th><th>状态</th><th>模型</th>
-              <th class="num">持有租约</th><th class="num">过期租约</th><th class="num">最近活跃</th>
+              <th>Worker</th><th>状态</th><th>模型</th>
+              <th class="num">租约</th><th class="num">活跃</th>
             </tr>
           </thead>
           <tbody id="spWorkers"></tbody>
@@ -553,22 +552,14 @@ function gatewayRowsHTML(items) {
       : (item.rpm != null && item.rpm_limit ? Math.max(0, Number(item.rpm) / Number(item.rpm_limit)) : null);
     const barW = itemUtil != null ? Math.min(100, itemUtil * 100).toFixed(1) : "0";
     const utilTone = itemUtil != null && itemUtil >= 0.98 ? " is-full" : (itemUtil != null && itemUtil >= 0.85 ? " is-hot" : "");
-    const utilCell = itemUtil != null
-      ? `<span class="sp-util-cell${utilTone}"><span class="sp-util-bar"><i style="width:${barW}%"></i></span><b class="num">${esc(utilPctText(itemUtil))}</b></span>`
-      : "—";
-    const permitCell = item.permits != null
-      ? `${num(item.permits)}${item.concurrency != null ? `<span class="faint"> / ${num(item.concurrency)}</span>` : ""}`
-      : "—";
-    const latCell = item.latency_ms != null ? `${fmt(item.latency_ms, 1)} ms` : "—";
+    const latCell = item.latency_ms != null ? `${fmt(item.latency_ms, 0)}ms` : "—";
+    const utilText = itemUtil != null ? utilPctText(itemUtil) : "—";
     return `<tr>
       <td><span class="sp-gw-name" title="${esc(urlTitle)}">${esc(item.name)}</span></td>
       <td><span class="sp-badge ${cls}"><i></i>${esc(statusText)}</span></td>
       <td><span class="sp-chip">${esc(modelsText)}</span></td>
-      <td class="num">${rpmCell}</td>
-      <td class="num">${utilCell}</td>
-      <td class="num">${permitCell}</td>
-      <td class="num">${latCell}</td>
-      <td class="num">${esc(agoLabel(item.active_ago_s))}</td>
+      <td class="num"><span class="sp-util-cell${utilTone}"><span class="sp-gw-rpm-txt">${rpmCell}</span><span class="sp-util-bar"><i style="width:${barW}%"></i></span><b class="num">${esc(utilText)}</b></span></td>
+      <td class="num">${latCell} <span class="faint">· ${esc(agoLabel(item.active_ago_s))}</span></td>
     </tr>`;
   }).join("");
 }
@@ -674,9 +665,8 @@ function renderPgSchedule(root, data) {
   if (gwWrap) gwWrap.hidden = items.length === 0;
   if (items.length) {
     setHTML(root, "spGwThead", `<tr>
-      <th>网关 / 渠道</th><th>状态</th><th>模型</th>
-      <th class="num">实时 RPM / 配额</th><th class="num">利用率</th><th class="num">并发许可</th>
-      <th class="num">探活延迟</th><th class="num">最近活跃</th>
+      <th>网关</th><th>状态</th><th>模型</th>
+      <th class="num">RPM / 利用率</th><th class="num">延迟 · 活跃</th>
     </tr>`);
     setHTML(root, "spGateways", gatewayRowsHTML(items));
   }
@@ -684,14 +674,19 @@ function renderPgSchedule(root, data) {
   const workersWrap = $("#spWorkersWrap", root);
   if (workersWrap) workersWrap.hidden = workers.length === 0;
   if (workers.length) {
-    const rowsHTML = workers.map((w) => {
+    const sortedWorkers = workers.slice().sort((a, b) => (
+      (Number(b.expired) || 0) - (Number(a.expired) || 0)
+      || (Number(b.claimed) || 0) - (Number(a.claimed) || 0)
+      || String(a.worker || "").localeCompare(String(b.worker || ""))
+    ));
+    const rowsHTML = sortedWorkers.map((w) => {
       const ok = (w.claimed || 0) > (w.expired || 0);
+      const exp = Number(w.expired) || 0;
       return `<tr>
-        <td><span class="sp-gw-name">${esc(w.worker)}</span></td>
+        <td><span class="sp-gw-name" title="${esc(w.worker)}">${esc(w.worker)}</span></td>
         <td><span class="sp-badge ${ok ? "is-ok" : "is-warn"}"><i></i>${ok ? "执行中" : "租约过期"}</span></td>
-        <td><span class="sp-chip">${esc(w.model)}</span></td>
-        <td class="num">${num(w.claimed)} trace</td>
-        <td class="num">${num(w.expired)}</td>
+        <td><span class="sp-chip" title="${esc(w.model)}">${esc(w.model)}</span></td>
+        <td class="num">${num(w.claimed)}${exp > 0 ? `<span class="faint"> / 过期 ${num(exp)}</span>` : ""}</td>
         <td class="num">${esc(agoLabel(w.age_s))}</td>
       </tr>`;
     }).join("");
@@ -760,12 +755,11 @@ function renderGateways(root, gw) {
     : repLabel);
 
   setHTML(root, "spGwThead", `<tr>
-    <th>网关 / 渠道</th><th>状态</th><th>模型</th>
-    <th class="num">实时 RPM / 配额</th><th class="num">利用率</th><th class="num">并发许可</th>
-    <th class="num">探活延迟</th><th class="num">最近活跃</th>
+    <th>网关</th><th>状态</th><th>模型</th>
+    <th class="num">RPM / 利用率</th><th class="num">延迟 · 活跃</th>
   </tr>`);
   if (!items.length) {
-    setHTML(root, "spGateways", `<tr><td colspan="8" class="empty">未配置网关</td></tr>`);
+    setHTML(root, "spGateways", `<tr><td colspan="5" class="empty">未配置网关</td></tr>`);
     return;
   }
   setHTML(root, "spGateways", gatewayRowsHTML(items));
@@ -1345,11 +1339,15 @@ function drawChart(root) {
   grid.replaceChildren();
   axis.replaceChildren();
   pointLayer.replaceChildren();
+  const s = uiScale();
   const rect = chart.getBoundingClientRect();
-  const W = Math.max(320, Math.round(rect.width || 960));
-  const H = Math.max(200, Math.round(rect.height || 256));
+  const W = Math.max(Math.round(320 * s), Math.round(rect.width || 960 * s));
+  const H = Math.max(Math.round(160 * s), Math.round(rect.height || 204 * s));
   chart.setAttribute("viewBox", `0 0 ${W} ${H}`);
-  const { L, R, T, B } = CHART_PAD;
+  const L = Math.round(CHART_PAD.L * s);
+  const R = Math.round(CHART_PAD.R * s);
+  const T = Math.round(CHART_PAD.T * s);
+  const B = Math.round(CHART_PAD.B * s);
   if (hoverLine) {
     hoverLine.setAttribute("y1", T);
     hoverLine.setAttribute("y2", H - B);
@@ -1499,8 +1497,10 @@ function handleChartMove(event, root) {
   const chart = $("#spChart", root);
   if (!chart) return;
   const cr = chart.getBoundingClientRect();
-  const W = Math.max(320, Math.round(cr.width || 960));
-  const { L, R } = CHART_PAD;
+  const s = uiScale();
+  const W = Math.max(Math.round(320 * s), Math.round(cr.width || 960 * s));
+  const L = Math.round(CHART_PAD.L * s);
+  const R = Math.round(CHART_PAD.R * s);
   const px = event.clientX - cr.left;
   const plot = W - L - R;
   if (px < L || px > W - R) {

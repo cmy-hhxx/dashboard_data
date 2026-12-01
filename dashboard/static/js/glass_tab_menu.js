@@ -1,5 +1,12 @@
 /* Frosted glass tab bar + morphing "+" overflow menu (inspired by glass-tab-menu). */
-import { $, $$, REDUCED } from "./core.js";
+import { $, $$, REDUCED, uiScale } from "./core.js";
+
+const cssLen = (raw, fallback) => {
+  const s = String(raw || "").trim();
+  const n = parseFloat(s);
+  if (!Number.isFinite(n)) return fallback;
+  return s.endsWith("rem") ? n * 16 * uiScale() : n;
+};
 
 const clamp = (v, lo = 0, hi = 1) => Math.min(hi, Math.max(lo, v));
 const smooth = (a, b, x) => {
@@ -53,11 +60,14 @@ export function glassTabMenu(cluster, onPick) {
 
   const measure = () => {
     const cs = getComputedStyle(cluster);
-    baseH = parseFloat(cs.getPropertyValue("--vs-h")) || 40;
-    baseW = parseFloat(cs.getPropertyValue("--vs-w")) || 344;
-    menuW = parseFloat(cs.getPropertyValue("--vs-menu-w")) || baseW;
-    menuH = parseFloat(cs.getPropertyValue("--vs-menu-h")) || 184;
-    if (tabBtns[0]) tabW = tabBtns[0].offsetWidth || (baseW - 8) / Math.max(1, tabBtns.length);
+    const s = uiScale();
+    const gap = cssLen(cs.getPropertyValue("--vs-gap"), 8 * s);
+    baseH = cluster.offsetHeight || cssLen(cs.getPropertyValue("--vs-h"), 40 * s);
+    const derivedW = cluster.offsetWidth > baseH + gap ? cluster.offsetWidth - baseH - gap : 0;
+    baseW = derivedW || cssLen(cs.getPropertyValue("--vs-w"), 344 * s);
+    menuW = cssLen(cs.getPropertyValue("--vs-menu-w"), baseW);
+    menuH = cssLen(cs.getPropertyValue("--vs-menu-h"), 184 * s);
+    if (tabBtns[0]) tabW = tabBtns[0].offsetWidth || (baseW - 8 * s) / Math.max(1, tabBtns.length);
   };
 
   const draw = () => {

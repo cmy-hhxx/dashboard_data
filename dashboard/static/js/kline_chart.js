@@ -4,7 +4,7 @@
    基于 TradingView 的 lightweight-charts（Apache-2.0，vendor 在 static/vendor）；不自绘 Canvas。
    数据口径由调用方给全量 rows；这里只负责聚合和绘制，不做任何筛选。 */
 import { createChart, CandlestickSeries, HistogramSeries, AreaSeries, ColorType } from "../vendor/lightweight-charts.production.js";
-import { esc, fmt, hideTip } from "./core.js";
+import { esc, fmt, hideTip, uiScale } from "./core.js";
 import { KLINE_PERIODS, PERIOD_NAME, buildCandles } from "./kline_data.js";
 
 export { KLINE_PERIODS } from "./kline_data.js";
@@ -242,7 +242,9 @@ export function createKlineChart(host, spec = {}) {
   const rows = Array.isArray(spec.rows) ? spec.rows : [];
   const period = PERIOD_NAME[spec.period] ? spec.period : "day";
   const compact = spec.compact === true;
-  const height = Math.max(compact ? 64 : 120, Number(spec.height) || host.clientHeight || 240);
+  const s = uiScale();
+  const rawH = Number(spec.height);
+  const height = Math.max(Math.round((compact ? 64 : 120) * s), rawH ? Math.round(rawH * s) : (host.clientHeight || Math.round(240 * s)));
   const valueText = typeof spec.valueFormat === "function" ? spec.valueFormat : null;
   const empty = spec.emptyText || "暂无趋势数据";
   host.className = `${host.className.replace(/\s*kl-host/g, "")} kl-host`;
@@ -280,7 +282,7 @@ export function createKlineChart(host, spec = {}) {
     layout: {
       background: { type: ColorType.Solid, color: "transparent" },
       textColor: colors.text,
-      fontSize: 11,
+      fontSize: Math.max(9, Math.round(11 * s)),
       fontFamily: getComputedStyle(document.body).fontFamily,
       attributionLogo: false,
     },
@@ -445,7 +447,8 @@ export function mountKlineWhenVisible(host, spec) {
     build();
     return { destroy: () => chart?.destroy() };
   }
-  host.style.height = `${Math.max(64, Number(spec.height) || 112)}px`;
+  const s = uiScale();
+  host.style.height = `${Math.max(Math.round(64 * s), Math.round((Number(spec.height) || 112) * s))}px`;
   const seen = new IntersectionObserver((entries) => {
     if (entries.some((entry) => entry.isIntersecting)) {
       seen.disconnect();
@@ -470,7 +473,9 @@ export function createTrendChart(host, spec = {}) {
     .filter((p) => p && p.time != null && Number.isFinite(Number(p.value)))
     .map((p) => ({ time: String(p.time), value: Number(p.value) }))
     .sort((a, b) => a.time.localeCompare(b.time));
-  const height = Math.max(220, Number(spec.height) || host.clientHeight || 300);
+  const s = uiScale();
+  const rawH = Number(spec.height);
+  const height = Math.max(Math.round(220 * s), rawH ? Math.round(rawH * s) : (host.clientHeight || Math.round(300 * s)));
   const empty = spec.emptyText || "暂无趋势数据";
   host.className = `${host.className.replace(/\s*kl-host/g, "")} kl-host kl-trend`;
   host.innerHTML = "";
@@ -507,7 +512,7 @@ export function createTrendChart(host, spec = {}) {
     layout: {
       background: { type: ColorType.Solid, color: "transparent" },
       textColor: colors.text,
-      fontSize: 11,
+      fontSize: Math.max(9, Math.round(11 * s)),
       fontFamily: getComputedStyle(document.body).fontFamily,
       attributionLogo: false,
     },

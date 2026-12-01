@@ -831,8 +831,9 @@ class SpeedMonitorTests(unittest.TestCase):
                     ]
                 elif "date_trunc('minute', cc.updated_at)" in s:
                     self._rows = [
-                        {"b_s": cur_min - 120, "eval_type": "internal_eval", "ready_cnt": 12, "err_cnt": 1},
-                        {"b_s": cur_min - 60, "eval_type": "internal_eval", "ready_cnt": 13, "err_cnt": 1},
+                        {"b_s": cur_min - 120, "eval_type": "internal_eval", "round_key": "run_live_001", "run_title": "ckpt_800", "run_status": "evaluating", "ready_cnt": 12, "err_cnt": 1},
+                        {"b_s": cur_min - 60, "eval_type": "internal_eval", "round_key": "run_live_001", "run_title": "ckpt_800", "run_status": "evaluating", "ready_cnt": 13, "err_cnt": 1},
+                        {"b_s": cur_min - 120, "eval_type": "rsi", "round_key": "run_done_000", "run_title": "v1130", "run_status": "succeeded", "ready_cnt": 8, "err_cnt": 0},
                     ]
                 elif "finished_runs" in s:
                     self._rows = [
@@ -899,6 +900,11 @@ class SpeedMonitorTests(unittest.TestCase):
         q_run = data["queued_runs"][0]
         self.assertEqual(q_run["queue_position"], 1)
         self.assertIn("internal_eval", data["series_by_type"])
+        self.assertEqual(len(data["series_by_run"]), 2)
+        self.assertEqual(data["series_by_run"][0]["round_key"], "run_live_001")
+        self.assertTrue(data["series_by_run"][0]["is_active"])
+        self.assertEqual(len(data["series_by_run"][0]["points"]), 2)
+        self.assertEqual(data["series_by_run"][1]["round_key"], "run_done_000")
         self.assertEqual(data["summary"]["finished_runs_7d"], 4)
         self.assertEqual(data["summary"]["ready_cases_7d"], 400)
         self.assertEqual(data["summary"]["success_rate_7d"], 1.0)

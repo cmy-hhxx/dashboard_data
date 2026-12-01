@@ -3014,12 +3014,15 @@ def _pg_internal_payload() -> dict:
                     )
                     event_rows = cur.fetchall()
 
-                # 48h minute-bucket live evaluation throughput (exclude zero-copy slice clones)
+                # 48h minute-bucket live evaluation throughput by task (exclude zero-copy slice clones)
                 cur.execute(
                     f"""
                     SELECT
                         FLOOR(EXTRACT(EPOCH FROM date_trunc('minute', cc.updated_at)))::BIGINT AS b_s,
                         {et_expr} AS eval_type,
+                        r.round_key,
+                        COALESCE(NULLIF(r.title, ''), NULLIF(r.version_tag, ''), r.round_key) AS run_title,
+                        r.status AS run_status,
                         COUNT(*) FILTER (WHERE cc.status = 'ready')::BIGINT AS ready_cnt,
                         COUNT(*) FILTER (WHERE cc.status IN ('failed', 'rejected'))::BIGINT AS err_cnt
                     FROM public.ab_candidate_cases cc
@@ -3028,7 +3031,7 @@ def _pg_internal_payload() -> dict:
                     WHERE c.source_mode <> 'slice'
                       AND cc.status IN ('ready', 'failed', 'rejected')
                       AND cc.updated_at >= now() - interval '48 hours'
-                    GROUP BY 1, 2
+                    GROUP BY 1, 2, 3, 4, 5
                     ORDER BY 1 ASC
                     """
                 )
@@ -3086,6 +3089,7 @@ def _pg_internal_payload() -> dict:
             "eval_types": [],
             "series": [],
             "series_by_type": {},
+            "series_by_run": [],
         }
 
     cands_by_round: dict[int, list[dict]] = collections.defaultdict(list)
@@ -3392,9 +3396,19 @@ def _pg_internal_payload() -> dict:
         reverse=True,
     )
 
-    # Build 48h series (total + per eval_type)
+    # Build 48h series (total, per eval_type, and per task/round)
     tot_buckets: dict[int, list[int]] = {}
     type_buckets: dict[str, dict[int, list[int]]] = collections.defaultdict(dict)
+    run_buckets: dict[str, dict[int, list[int]]] = collections.defaultdict(dict)
+    run_meta: dict[str, dict] = {}
+    for r in active_runs + queued_runs + history_runs:
+        run_meta[r["round_key"]] = {
+            "round_key": r["round_key"],
+            "title": r["title"],
+            "eval_type": r["eval_type"],
+            "status": r["status"],
+            "is_active": r["status"] in _IE_RUNNING_STATUSES,
+        }
     for br in bucket_rows:
         ts = int(br["b_s"])
         et = str(br.get("eval_type") or "rsi").strip() or "rsi"
@@ -3414,12 +3428,48 @@ def _pg_internal_payload() -> dict:
         else:
             trec[0] += rc
             trec[1] += ec
+        rk = str(br.get("round_key") or "").strip()
+        if rk:
+            if rk not in run_meta:
+                r_st = str(br.get("run_status") or "")
+                run_meta[rk] = {
+                    "round_key": rk,
+                    "title": str(br.get("run_title") or rk),
+                    "eval_type": et,
+                    "status": r_st,
+                    "is_active": r_st in _IE_RUNNING_STATUSES,
+                }
+            rrec = run_buckets[rk].get(ts)
+            if rrec is None:
+                run_buckets[rk][ts] = [rc, ec]
+            else:
+                rrec[0] += rc
+                rrec[1] += ec
 
     series = [[ts, v[0], v[1]] for ts, v in sorted(tot_buckets.items())]
     series_by_type = {
         et: [[ts, v[0], v[1]] for ts, v in sorted(bmap.items())]
         for et, bmap in type_buckets.items()
     }
+    series_by_run: list[dict] = []
+    for rk, bmap in run_buckets.items():
+        pts = [[ts, v[0], v[1]] for ts, v in sorted(bmap.items())]
+        meta = run_meta.get(rk) or {"round_key": rk, "title": rk, "eval_type": "rsi", "status": "", "is_active": False}
+        last_ts = pts[-1][0] if pts else 0
+        series_by_run.append({
+            "round_key": rk,
+            "title": meta["title"],
+            "eval_type": meta["eval_type"],
+            "status": meta["status"],
+            "is_active": bool(meta["is_active"]),
+            "last_ts": last_ts,
+            "points": pts,
+        })
+    series_by_run.sort(key=lambda x: (1 if x["is_active"] else 0, x["last_ts"]), reverse=True)
+    series_by_run = [
+        {k: v for k, v in item.items() if k != "last_ts"}
+        for item in series_by_run[:30]
+    ]
 
     # Rolling 5m / 1h / 24h throughput from 48h series
     win_start_ts = (int(now) // 60 - 4) * 60
@@ -3525,6 +3575,7 @@ def _pg_internal_payload() -> dict:
         "history_runs": history_runs,
         "series": series,
         "series_by_type": series_by_type,
+        "series_by_run": series_by_run,
     }
     with _PG_INTERNAL_CACHE_LOCK:
         _PG_INTERNAL_CACHE["ts"] = now

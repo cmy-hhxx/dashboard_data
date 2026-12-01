@@ -3,7 +3,7 @@
    galaxies are shelf-packed by size so every label has its own room. Stars spiral out of their
    core on entry, a sparse few twinkle afterwards, and the loop sleeps while the map is off screen,
    the tab is hidden or motion is reduced. Hover names a case, click hands it to `onPick`. */
-import { esc, showTip, hideTip, REDUCED } from "./core.js";
+import { esc, showTip, hideTip, REDUCED, uiScale } from "./core.js";
 
 const GOLDEN = Math.PI * (3 - Math.sqrt(5));
 const MAX_GROUPS = 12;
@@ -92,7 +92,8 @@ export function galaxy(host, groups, { onPick = null, tip = null, focus = null, 
     canvas.width = Math.round(W * dpr);
     canvas.height = Math.round(H * dpr);
     // Unit space: a galaxy of N stars has diameter 2√N; its label is measured in pixels.
-    ctx2d.font = `500 11.5px ${colors.font}`;
+    const sc = uiScale();
+    ctx2d.font = `500 ${(11.5 * sc).toFixed(1)}px ${colors.font}`;
     const cells = folded.map((g) => ({
       g, d: 2 * (Math.sqrt(g.items.length) * 1.02 + 0.9),
       label: ctx2d.measureText(label(g)).width + 5 + ctx2d.measureText(String(g.items.length)).width,
@@ -212,24 +213,28 @@ export function galaxy(host, groups, { onPick = null, tip = null, focus = null, 
     }
     // Labels: name in ink, count in muted, centred under each galaxy.
     const labelIn = !animate ? 1 : Math.min(1, Math.max(0, (t - 260) / 520));
+    const sc = uiScale();
+    const fnName = `500 ${(11.5 * sc).toFixed(1)}px ${colors.font}`;
+    const fnCount = `400 ${(11 * sc).toFixed(1)}px ${colors.font}`;
+    const lblGap = 5 * sc;
     gals.forEach((gal) => {
       const lit = hoverGal ? gal === hoverGal : gal.on || !dimOthers;
       ctx2d.globalAlpha = labelIn * (lit ? 1 : 0.5);
-      const y = gal.y + gal.r * FLAT + 12;
+      const y = gal.y + gal.r * FLAT + 12 * sc;
       const name = label(gal.g);
       const count = String(gal.g.items.length);
-      ctx2d.font = `500 11.5px ${colors.font}`;
+      ctx2d.font = fnName;
       const wName = ctx2d.measureText(name).width;
-      ctx2d.font = `400 11px ${colors.font}`;
+      ctx2d.font = fnCount;
       const wCount = ctx2d.measureText(count).width;
-      const x = gal.x - (wName + 5 + wCount) / 2;
+      const x = gal.x - (wName + lblGap + wCount) / 2;
       ctx2d.textBaseline = "middle";
-      ctx2d.font = `500 11.5px ${colors.font}`;
+      ctx2d.font = fnName;
       ctx2d.fillStyle = colors.ink2;
       ctx2d.fillText(name, x, y);
-      ctx2d.font = `400 11px ${colors.font}`;
+      ctx2d.font = fnCount;
       ctx2d.fillStyle = colors.muted;
-      ctx2d.fillText(count, x + wName + 5, y);
+      ctx2d.fillText(count, x + wName + lblGap, y);
     });
     ctx2d.globalAlpha = 1;
     return moving;

@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import test from "node:test";
 
 // compare.js only touches the DOM inside render(); the pure seam needs the same globals as
 // the other front-end tests (core.js reads location.search at import time).
 globalThis.location = { search: "" };
 globalThis.window = {};
-const { parseCompareURL, resolveCompareFace, pickRound, sortPairs, filterPairs, pairDiffKind, pairP0Kind, pairTurnKind, pairModelEntries, roundModelColumns, isSingleModelCompare, rowCountsHTML, severityCountsFromDetail, severityCountsFromRef, severityDistHTML, compareSideIds, compareSideIdsHTML, pagePairs, pairGaps, readyOf, detailReady, timelineModel, splitRoundTitle, timelinePlotHTML, roundEvalType, groupRoundsByTrack } =
+const compareJs = fs.readFileSync(new URL("../static/js/compare.js", import.meta.url), "utf8");
+const { parseCompareURL, resolveCompareFace, pickRound, sortPairs, filterPairs, pairDiffKind, pairP0Kind, pairTurnKind, pairModelEntries, roundModelColumns, isSingleModelCompare, rowCountsHTML, severityCountsFromDetail, severityCountsFromRef, severityDistHTML, compareSideIds, compareSideIdsHTML, roundShortTime, roundCandidateSummary, sliceTimelineWindow, filterTimelineRounds, timelineZoomBarHTML, timelineBrushHTML, timelineOverviewModel, timelineOverviewHTML, pagePairs, pairGaps, readyOf, detailReady, timelineModel, splitRoundTitle, timelinePlotHTML, roundEvalType, groupRoundsByTrack } =
   await import("../static/js/compare.js");
 
 const pair = (eq, before, after, q = `题目 ${eq}`) => ({ id: `t${eq}`, eq, q, before: { n: before, detail: "s1" }, after: after == null ? null : { n: after, detail: eq } });
@@ -372,4 +374,134 @@ test("compareSideIds and compareSideIdsHTML expose session id and trace id witho
   assert.match(html, /data-copy="e23fc0d4-f5b8-48af-a603-53fc2947fb12"/);
   assert.match(html, />thread_17ba4532ef304091bc2fc0d9104a5cb0<\/code>/);
   assert.doesNotMatch(html, /title=/);
+});
+
+test("adaptive timeline scales to hours/days and slices frequent training evals into 6-node windows", () => {
+  // 12 high-frequency training evals across 2026-12-01 (same day, hourly timestamps)
+  const sameDayRuns = Array.from({ length: 12 }, (_, i) => ({
+    id: `ie_${i}`,
+    label: i % 2 === 0 ? `线上模型小批量测试 #${i}` : `ckpt_${i * 100}`,
+    eval_type: "internal_eval",
+    in_progress: i === 3 || i === 11,
+    released_at: "2026-12-01",
+    created_at: `2026-12-01T${String(9 + Math.floor(i / 2)).padStart(2, "0")}:${i % 2 === 0 ? "10" : "45"}:00+08:00`,
+    models: [i % 3 === 0 ? "fast" : "expert"],
+    targets: 10,
+    common: { total: i === 11 ? 7 : 10 },
+    eval_candidates: [{ key: "before", label: `cand_${i}` }],
+    sides: { before: { traces: 10, problem_traces: 4, hits: 12 }, after: null },
+  }));
+
+  // Default window lands on the latest 6 rounds (page 2 of 2)
+  const latestWin = sliceTimelineWindow(sameDayRuns, { adaptive: true });
+  assert.equal(latestWin.total, 12);
+  assert.equal(latestWin.totalPages, 2);
+  assert.equal(latestWin.page, 2);
+  assert.equal(latestWin.rangeStart, 7);
+  assert.equal(latestWin.rangeEnd, 12);
+  assert.deepEqual(latestWin.items.map((r) => r.id), ["ie_6", "ie_7", "ie_8", "ie_9", "ie_10", "ie_11"]);
+
+  // Adaptive scale picks hourly ticks for same-day timestamped runs (never fake future months like 2027.01)
+  const hourModel = timelineModel(latestWin.items, 1200, [], { adaptive: true });
+  assert.equal(hourModel.scale, "hour");
+  assert.equal(hourModel.nodes.length, 6);
+  assert.ok(hourModel.months.every((m) => !/2027/.test(m.label || "")));
+  assert.match(hourModel.months[0].label, /^\d{2}-\d{2} \d{2}:00$/);
+
+  // Strict zero-overlap & edge-safe guarantee for fixed 216px cards across clustered same-day timestamps
+  for (const w of [960, 1200]) {
+    const tightModel = timelineModel([
+      { id: "c1", label: "Fast SFT-v4 摸底", released_at: "2026-12-01", created_at: "2026-12-01T14:12:00+08:00" },
+      { id: "c2", label: "ckpt_1000 专项回归", released_at: "2026-12-01", created_at: "2026-12-01T15:45:00+08:00" },
+      { id: "c3", label: "v1201", released_at: "2026-12-01", created_at: "2026-12-01T16:00:00+08:00" },
+      { id: "c4", label: "ckpt_1200 RL 对比", released_at: "2026-12-01", created_at: "2026-12-01T17:20:00+08:00" },
+      { id: "c5", label: "线上模型小批量测试", released_at: "2026-12-01", created_at: "2026-12-01T18:10:00+08:00" },
+      { id: "c6", label: "线上模型小批量测试", released_at: "2026-12-01", created_at: "2026-12-01T18:35:00+08:00" },
+    ], w, [], { adaptive: true });
+    for (const side of ["up", "down"]) {
+      const xsPx = tightModel.nodes.filter((n) => n.side === side).map((n) => (n.x / 100) * w).sort((a, b) => a - b);
+      assert.ok(xsPx[0] >= 108, `left clip at w=${w}: ${xsPx[0]}`);
+      assert.ok(xsPx[xsPx.length - 1] <= w - 108, `right clip at w=${w}: ${xsPx[xsPx.length - 1]}`);
+      for (let i = 1; i < xsPx.length; i += 1) {
+        assert.ok(xsPx[i] - xsPx[i - 1] >= 239.5, `overlap on ${side} at w=${w}: ${xsPx}`);
+      }
+    }
+  }
+
+  const plotHtml = timelinePlotHTML(hourModel, "", { preciseTime: true, isLatestWindow: true });
+  assert.match(plotHtml, /7\/10 题/);
+  assert.match(plotHtml, /is-latest/);
+  assert.match(plotHtml, /12-01 \d{2}:\d{2}/);
+
+  // Earlier window does not highlight latest dot
+  const earlierWin = sliceTimelineWindow(sameDayRuns, { page: 1, adaptive: true });
+  assert.equal(earlierWin.page, 1);
+  assert.deepEqual(earlierWin.items.map((r) => r.id), ["ie_0", "ie_1", "ie_2", "ie_3", "ie_4", "ie_5"]);
+  const earlierHtml = timelinePlotHTML(timelineModel(earlierWin.items, 1200, [], { adaptive: true }), "", {
+    preciseTime: true,
+    isLatestWindow: false,
+  });
+  assert.doesNotMatch(earlierHtml, /is-latest/);
+
+  // Multi-day runs (or date-only same-day runs) pick daily ticks instead of hourly or monthly
+  const multiDayRuns = [
+    { id: "d1", label: "d1", released_at: "2026-11-28", created_at: "2026-11-28T10:00:00+08:00" },
+    { id: "d2", label: "d2", released_at: "2026-12-01", created_at: "2026-12-01T14:00:00+08:00" },
+  ];
+  const dayModel = timelineModel(multiDayRuns, 1200, [], { adaptive: true });
+  assert.equal(dayModel.scale, "day");
+  assert.match(dayModel.months[0].label, /^\d{2}-\d{2}$/);
+
+  const dateOnlySameDay = [
+    { id: "s1", label: "s1", released_at: "2026-12-01" },
+    { id: "s2", label: "s2", released_at: "2026-12-01" },
+  ];
+  const dateOnlyModel = timelineModel(dateOnlySameDay, 1200, [], { adaptive: true });
+  assert.equal(dateOnlyModel.scale, "day");
+  assert.ok(dateOnlyModel.months.every((m) => !/2027/.test(m.label || "")));
+
+  // Continuous offset scrubbing supports smooth lens dragging (e.g. offset 2 -> items 2..7)
+  const scrubbed = sliceTimelineWindow(sameDayRuns, { offset: 2, windowSize: 6, adaptive: true });
+  assert.equal(scrubbed.start, 2);
+  assert.equal(scrubbed.end, 8);
+  assert.deepEqual(scrubbed.items.map((r) => r.id), ["ie_2", "ie_3", "ie_4", "ie_5", "ie_6", "ie_7"]);
+
+  // Zoom bar uses a clean sliding segmented 全览/局部 switch (no +/- or 较早/较新) uniformly for any track with >=2 rounds
+  const zoomLocal = timelineZoomBarHTML({ zoom: "local", total: 12 });
+  assert.match(zoomLocal, /data-tl-zoomseg/);
+  assert.match(zoomLocal, /seg-knob/);
+  assert.match(zoomLocal, /全览/);
+  assert.match(zoomLocal, /局部/);
+  assert.doesNotMatch(zoomLocal, /data-tl-zoom=|较早|较新/);
+  assert.match(timelineZoomBarHTML({ zoom: "local", total: 3 }), /data-tl-zoomseg/);
+  assert.equal(timelineZoomBarHTML({ zoom: "local", total: 1 }), "");
+  // Status filter pills (评测中/已完成) removed from timeline headers to save space
+  assert.ok(!compareJs.includes("data-tl-status"), "timeline header must not render 评测中/已完成 status filter pills");
+
+  // Overview mode plots ALL 12 runs on a panoramic trend timeline without card overlap
+  const ovModel = timelineOverviewModel(sameDayRuns, 1200, [], { adaptive: true });
+  assert.equal(ovModel.nodes.length, 12);
+  const ovHtml = timelineOverviewHTML(ovModel, "", { preciseTime: true });
+  assert.match(ovHtml, /compare-tl-ov-line/);
+  assert.match(ovHtml, /compare-tl-ov-dot/);
+  assert.match(ovHtml, /data-ov-pop/);
+
+  // Bottom panoramic brush renders all 12 tick-dots and draggable lens
+  const brushHtml = timelineBrushHTML(latestWin, { preciseTime: true });
+  assert.match(brushHtml, /compare-tl-brush/);
+  assert.match(brushHtml, /data-tl-lens/);
+  assert.match(brushHtml, /7–12 \/ 12/);
+  assert.equal(timelineBrushHTML(sliceTimelineWindow(sameDayRuns.slice(0, 4), { adaptive: true })), "");
+
+  // Inline filters by status, model, and search query
+  assert.deepEqual(filterTimelineRounds(sameDayRuns, { status: "running" }).map((r) => r.id), ["ie_3", "ie_11"]);
+  assert.equal(filterTimelineRounds(sameDayRuns, { status: "done" }).length, 10);
+  assert.equal(filterTimelineRounds(sameDayRuns, { model: "fast" }).length, 4);
+  assert.equal(filterTimelineRounds(sameDayRuns, { q: "ckpt_500" }).length, 1);
+
+  // Helper formatting
+  assert.equal(roundShortTime({ released_at: "2026-12-01" }), "2026-12-01");
+  assert.match(roundShortTime({ created_at: "2026-12-01T18:15:00+08:00" }), /^\d{2}-\d{2} \d{2}:\d{2}$/);
+  assert.equal(roundCandidateSummary({ eval_candidates: [{ label: "A" }, { label: "B" }] }), "A vs B");
+  assert.equal(roundCandidateSummary({ eval_candidates: [{ label: "A" }, { label: "B" }, { label: "C" }] }), "A / B +1");
 });
