@@ -483,6 +483,31 @@ class TestTaskManagerRoutingAndDropDir(unittest.TestCase):
         self.assertEqual(msgs[4]["content"], "[2026-11-30T08:14:46-05:00] Don't redo it. Just lock in this correct manner.")
         self.assertNotIn("original_dropped_user_question", norm["meta"])
 
+    def test_trigger_recovery_skips_start_when_task_already_running(self) -> None:
+        class _FakeRunningClient:
+            def __init__(self) -> None:
+                self.start_calls = 0
+
+            def get_task(self, _task_id: str) -> dict:
+                return {"status": "running", "partial_count": 0, "failed_count": 2}
+
+            def iter_all_items(self, _task_id: str, *, status: str) -> list[dict]:
+                return [{"id": "it1", "error": "timeout"}] if status == "failed" else []
+
+            def reset_failed(self, _task_id: str) -> dict:
+                return {"reset_count": 2}
+
+            def start_task(self, _task_id: str) -> dict:
+                self.start_calls += 1
+                raise AssertionError("start_task must not be called while task is already running")
+
+        fake = _FakeRunningClient()
+        adapter = TaskManagerCollectorAdapter(self.cfg)
+        rec = adapter._trigger_recovery(fake, "tm_running_1")  # type: ignore[arg-type]
+        self.assertEqual(fake.start_calls, 0)
+        self.assertIn("reset_failed(count=2)", rec["actions"])
+        self.assertNotIn("start", rec["actions"])
+
 
 if __name__ == "__main__":
     unittest.main()

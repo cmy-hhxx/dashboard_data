@@ -246,12 +246,24 @@ class TaskManagerCollectorAdapter(TraceCollectorAdapter):
                 actions.append(f"reset_failed(count={rf.get('reset_count', 0)})")
                 if int(rf.get("reset_count") or 0) > 0:
                     need_start = True
-            if need_start:
+            if need_start and status != "running":
+                try:
+                    client.start_task(task_id)
+                    actions.append("start")
+                except TaskManagerError as exc:
+                    if exc.http_status == 400 and "running" in str(exc).lower():
+                        actions.append("already_running")
+                    else:
+                        raise
+        elif status in ("created", "paused"):
+            try:
                 client.start_task(task_id)
                 actions.append("start")
-        elif status in ("created", "paused"):
-            client.start_task(task_id)
-            actions.append("start")
+            except TaskManagerError as exc:
+                if exc.http_status == 400 and "running" in str(exc).lower():
+                    actions.append("already_running")
+                else:
+                    raise
         return {"task_id": task_id, "actions": actions}
 
     def dispatch(
