@@ -8,7 +8,7 @@
    Sample entries in the A/B panel land here; every other sample entry stays on 具体数据. */
 import { $, $$, esc, fmt, getJSON, hideTip, segmented, REDUCED, SEV, sevColor } from "./core.js";
 import { md } from "./render.js";
-import { createSampleDetail, detailPaneHTML, flash } from "./sample_detail.js";
+import { createSampleDetail, detailPaneHTML, flash, humanReadPillHTML } from "./sample_detail.js";
 import { mountAB } from "./abtest.js";
 import { mountABCellTrend } from "./sample_drawer.js";
 
@@ -22,8 +22,8 @@ const SAMPLE_VIEW_RESET = {
 
 const C = {
   root: null, ctx: null, product: null, round: null, pairs: [], list: [], page: 1, query: "",
-  pairId: null, gen: "", skelKey: "", listKey: "", sidesKey: "", token: 0, details: [],
-  listOff: false, syncScroll: false, verifyOnly: false, diffFilter: "", turnFilter: "", sides: { b: true, a: true, g: true },
+  pairId: null, gen: "", skelKey: "", listKey: "", sidesKey: "", token: 0, details: [], detailsBySide: new Map(),
+  listOff: false, syncScroll: false, verifyOnly: false, diffFilter: "", turnFilter: "", sides: {},
 };
 
 /* ---------------------------------------------------------------- pure helpers (tested) */
@@ -240,12 +240,14 @@ function roundDeltaSummary(round) {
         bHits,
         aHits: null,
         delta: null,
-        pctText: `通过率 ${fmt(passRate, 1)}%`,
+        pctPrefix: "通过率",
+        pctText: `${fmt(passRate, 1)}%`,
+        ariaText: `通过率 ${fmt(passRate, 1)}%`,
         subText: `${fmt(bHits)} 问题`,
         tone: "is-flat",
       };
     }
-    return { ready: false, single: true, bHits, aHits: null, delta: null, pctText: `${fmt(bHits)} 问题`, subText: "", tone: "is-flat" };
+    return { ready: false, single: true, bHits, aHits: null, delta: null, pctPrefix: "", pctText: `${fmt(bHits)} 问题`, ariaText: `${fmt(bHits)} 问题`, subText: "", tone: "is-flat" };
   }
   return null;
 }
@@ -285,7 +287,7 @@ export function timelinePlotHTML(model, emptyLabel = "") {
             <span class="compare-tl-io num">${fmt(stat.bHits)} → ${fmt(stat.aHits)}</span>
           </span>`
         : `<span class="compare-tl-metric">
-            <b class="compare-tl-pct num">${esc(stat.pctText)}</b>
+            <b class="compare-tl-pct num">${stat.pctPrefix ? `<small class="compare-tl-pct-k">${esc(stat.pctPrefix)}</small> ` : ""}${esc(stat.pctText)}</b>
             ${stat.subText ? `<span class="compare-tl-io num">${esc(stat.subText)}</span>` : ""}
           </span>`)
       : "";
@@ -294,7 +296,7 @@ export function timelinePlotHTML(model, emptyLabel = "") {
       : "";
     const tipBase = round?.title && round.title !== name ? round.title : name;
     const tip = `${tipBase}${tag ? ` · ${tag}` : ""}${inProgress ? " · 评测中" : ""}`;
-    const aria = [name, tag, inProgress ? "评测中" : "", stat?.ready ? `${stat.pctText}（${fmt(stat.bHits)} → ${fmt(stat.aHits)}）` : (stat?.pctText || ""), date, qCount ? `${fmt(qCount)} 题` : ""].filter(Boolean).join("，");
+    const aria = [name, tag, inProgress ? "评测中" : "", stat?.ready ? `${stat.pctText}（${fmt(stat.bHits)} → ${fmt(stat.aHits)}）` : (stat?.ariaText || stat?.pctText || ""), date, qCount ? `${fmt(qCount)} 题` : ""].filter(Boolean).join("，");
     const badges = `${inProgress ? `<span class="compare-tl-status">评测中</span>` : ""}${tag ? `<span class="compare-tl-model">${esc(tag)}</span>` : ""}`;
     return `<button type="button" class="compare-tl-node${isLatest ? " is-latest" : ""}${inProgress ? " is-running" : ""}" data-round="${esc(round.id)}" data-side="${node.side}" style="--x:${node.x.toFixed(3)}%;--i:${i};--dir:${node.side === "up" ? -1 : 1}" title="${esc(tip)}" aria-label="${esc(aria)}">
       <span class="compare-tl-body">
@@ -409,8 +411,21 @@ function testsetPicker(root, ctx, rounds, { toAb = false, evalTypes = null } = {
    openable first, one side next, then |改版后 − 改版前| and the fixed-question order. A fast-model
    baseline (before === null) or a retest without attribution never outranks a real pair. */
 export const detailReady = (side) => !!side && side.detail != null;
-export const readyOf = (pair) => (detailReady(pair.before) ? 1 : 0) + (detailReady(pair.after) ? 1 : 0);
-const changeOf = (pair) => Math.abs(Number(pair.after?.n || 0) - Number(pair.before?.n || 0));
+export const readyOf = (pair) => {
+  if (Array.isArray(pair?.models) && pair.models.length) {
+    return pair.models.reduce((acc, m) => acc + (detailReady(m) ? 1 : 0), 0);
+  }
+  return (detailReady(pair?.before) ? 1 : 0) + (detailReady(pair?.after) ? 1 : 0);
+};
+const changeOf = (pair) => {
+  if (Array.isArray(pair?.models) && pair.models.length) {
+    if (pair.models.length === 1) return Number(pair.models[0]?.n || 0);
+    const nums = pair.models.map((m) => (m?.n != null ? Number(m.n) : null)).filter((v) => v != null);
+    if (nums.length >= 2) return Math.max(...nums) - Math.min(...nums);
+    return nums[0] || 0;
+  }
+  return Math.abs(Number(pair?.after?.n || 0) - Number(pair?.before?.n || 0));
+};
 export function sortPairs(pairs) {
   return (Array.isArray(pairs) ? pairs : [])
     .slice()
@@ -451,12 +466,26 @@ export function pairTurnKind(pair) {
   return "";
 }
 
+const primaryModelRef = (pair) => (Array.isArray(pair?.models) && pair.models.length ? pair.models[0] : (pair?.before || pair?.after || null));
+
 export function matchesDiffFilter(pair, diffFilter = "") {
   if (!diffFilter) return true;
   if (diffFilter === "better") return pairDiffKind(pair) === "better";
   if (diffFilter === "worse") return pairDiffKind(pair) === "worse";
   if (diffFilter === "p0-add") return pairP0Kind(pair) === "add";
   if (diffFilter === "p0-clear") return pairP0Kind(pair) === "clear";
+  if (diffFilter === "has-prob") {
+    const ref = primaryModelRef(pair);
+    return !!ref && Number(ref.n || 0) > 0;
+  }
+  if (diffFilter === "clean") {
+    const ref = primaryModelRef(pair);
+    return !!ref && ref.n != null && Number(ref.n) === 0;
+  }
+  if (diffFilter === "has-p0") {
+    const list = Array.isArray(pair?.models) && pair.models.length ? pair.models : [pair?.before, pair?.after].filter(Boolean);
+    return list.some(sideHasP0);
+  }
   return true;
 }
 
@@ -531,10 +560,101 @@ const DIFF_FILTERS = [
   { key: "p0-add", label: "新增P0", tone: "is-p0-add", title: "对比版本新出现 P0 的题目" },
   { key: "p0-clear", label: "消除P0", tone: "is-p0-clear", title: "对比版本消除 P0 的题目" },
 ];
+const SINGLE_FILTERS = [
+  { key: "has-prob", label: "有问题", tone: "is-worse", title: "存在归因问题的题目" },
+  { key: "clean", label: "无问题", tone: "is-better", title: "无归因问题的题目" },
+  { key: "has-p0", label: "含P0", tone: "is-p0-add", title: "存在 P0 级问题的题目" },
+];
 const TURN_FILTERS = [
   { key: "single", label: "单轮对话", title: "仅看单轮对话题目" },
   { key: "multi", label: "多轮对话", title: "仅看多轮对话题目" },
 ];
+
+export function roundModelColumns(round, pair = null) {
+  const fallbackModel = Array.isArray(round?.models) && round.models.length === 1 ? round.models[0] : "";
+  const cols = [];
+  if (Array.isArray(pair?.models) && pair.models.length) {
+    pair.models.forEach((m, idx) => {
+      const prefix = m.key === "before" || idx === 0 ? "b" : (m.key === "after" || idx === 1 ? "a" : `m${idx}`);
+      cols.push({
+        prefix,
+        key: m.key || (idx === 0 ? "before" : idx === 1 ? "after" : `m${idx}`),
+        label: m.label || m.description || m.model || `模型 ${idx + 1}`,
+        ref: m,
+        gap: !detailReady(m),
+        model: m.model || fallbackModel,
+        dot: MODEL_DOTS[idx % MODEL_DOTS.length],
+        gpt: false,
+      });
+    });
+  } else if (Array.isArray(round?.eval_candidates) && round.eval_candidates.length) {
+    round.eval_candidates.forEach((c, idx) => {
+      const prefix = c.key === "before" || idx === 0 ? "b" : (c.key === "after" || idx === 1 ? "a" : `m${idx}`);
+      const ref = idx === 0 ? (pair?.before || null) : (idx === 1 ? (pair?.after || null) : null);
+      cols.push({
+        prefix,
+        key: c.key || (idx === 0 ? "before" : idx === 1 ? "after" : `m${idx}`),
+        label: c.label || c.description || `模型 ${idx + 1}`,
+        ref,
+        gap: !detailReady(ref),
+        model: ref?.model || fallbackModel,
+        dot: MODEL_DOTS[idx % MODEL_DOTS.length],
+        gpt: false,
+      });
+    });
+  } else if (Array.isArray(round?.candidates)) {
+    const evalCands = round.candidates.filter((c) => c && c.source_mode !== "answer_only");
+    if (evalCands.length) {
+      const ordered = evalCands.slice().sort((a, b) => (a.is_baseline ? 0 : 1) - (b.is_baseline ? 0 : 1) || Number(a.idx || 0) - Number(b.idx || 0));
+      ordered.forEach((c, idx) => {
+        const prefix = idx === 0 ? "b" : idx === 1 ? "a" : `m${idx}`;
+        const ref = idx === 0 ? (pair?.before || null) : (idx === 1 ? (pair?.after || null) : null);
+        const label = idx === 0 ? (round?.before_label || c.description || "优化前")
+          : idx === 1 ? (round?.after_label || c.description || "优化后")
+            : (c.description || c.key || `模型 ${idx + 1}`);
+        cols.push({
+          prefix,
+          key: idx === 0 ? "before" : idx === 1 ? "after" : (c.key || `cand_${c.idx ?? idx + 1}`),
+          label,
+          ref,
+          gap: !detailReady(ref),
+          model: ref?.model || fallbackModel,
+          dot: MODEL_DOTS[idx % MODEL_DOTS.length],
+          gpt: false,
+        });
+      });
+    }
+  }
+  if (!cols.length) {
+    const before = pair?.before || null;
+    const after = pair?.after || null;
+    const gaps = pairGaps(pair);
+    cols.push(
+      { prefix: "b", key: "before", label: round?.before_label || "优化前", ref: before, gap: gaps.before, model: before?.model || fallbackModel, dot: MODEL_DOTS[0], gpt: false },
+      { prefix: "a", key: "after", label: round?.after_label || "优化后", ref: after, gap: gaps.after, model: after?.model || fallbackModel, dot: MODEL_DOTS[1], gpt: false },
+    );
+  }
+  if (round?.gpt) {
+    const gptRef = pair?.gpt || { key: pair?.id || "", has: false, model: round.gpt?.model || "GPT" };
+    cols.push({
+      prefix: "g",
+      key: "gpt",
+      label: "GPT",
+      ref: gptRef,
+      gap: !gptRef.has,
+      model: gptRef.model || round.gpt?.model || "GPT",
+      dot: MODEL_DOTS[cols.length % MODEL_DOTS.length],
+      gpt: true,
+    });
+  }
+  return cols;
+}
+
+export function isSingleModelCompare(round, pairs = null) {
+  const samplePair = Array.isArray(pairs) && pairs.length ? pairs[0] : (Array.isArray(round?.pairs) && round.pairs.length ? round.pairs[0] : null);
+  const modelCols = roundModelColumns(round, samplePair).filter((col) => !col.gpt);
+  return modelCols.length === 1;
+}
 
 export function pairModelEntries(pair, round = null) {
   const list = Array.isArray(pair?.models) ? pair.models
@@ -546,6 +666,15 @@ export function pairModelEntries(pair, round = null) {
       p0: Number(item?.p0 || 0),
       sev: item?.sev || "",
     }));
+  }
+  if (round && isSingleModelCompare(round, pair ? [pair] : [])) {
+    const beforeName = round?.before_label || round?.eval_candidates?.[0]?.label || "评测模型";
+    return [{
+      label: beforeName,
+      n: pair?.before ? Number(pair.before.n || 0) : null,
+      p0: Number(pair?.before?.p0 || 0),
+      sev: pair?.before?.sev || "",
+    }];
   }
   const beforeName = round?.before_label || "基线";
   const afterName = round?.after_label || "对比";
@@ -573,14 +702,17 @@ function listPairs() {
 function skeleton(host, round, hasAB = false) {
   const mode = modelMode(round);
   const totalCount = roundCount(round);
+  const singleModel = isSingleModelCompare(round);
+  const totalCols = roundModelColumns(round, round?.pairs?.[0] || null).length;
   const backBtn = hasAB
     ? `<button type="button" class="compare-back compare-to-ab" data-act="to-ab" title="返回版本对比分析" aria-label="返回版本对比分析">${CHEV_LEFT}<span>分析</span></button>`
     : `<button type="button" class="compare-back" data-act="testsets" title="返回测试集" aria-label="返回测试集">${CHEV_LEFT}</button>`;
   const railBackBtn = hasAB
     ? `<button type="button" class="compare-rail-ab" data-act="to-ab" title="返回版本对比分析" aria-label="返回版本对比分析">${CHEV_LEFT}<span>分析</span></button>`
     : "";
-  const primaryDiffs = DIFF_FILTERS.slice(0, 2);
-  const extraDiffs = DIFF_FILTERS.slice(2);
+  const activeFilters = singleModel ? SINGLE_FILTERS : DIFF_FILTERS;
+  const primaryDiffs = activeFilters.slice(0, 2);
+  const extraDiffs = activeFilters.slice(2);
   const primaryHTML = primaryDiffs.map((f) => `<button type="button" class="compare-qfilter ${f.tone}" data-act="diff-filter" data-filter="${f.key}" aria-pressed="${C.diffFilter === f.key}"><span class="compare-qfilter-k"><i></i><span>${f.label}</span></span><b class="num" data-fcount="${f.key}">0</b></button>`).join("");
   const extraDiffHTML = extraDiffs.map((f) => `<button type="button" class="compare-qfilter ${f.tone}" data-act="diff-filter" data-filter="${f.key}" aria-pressed="${C.diffFilter === f.key}"><span class="compare-qfilter-k"><i></i><span>${f.label}</span></span><b class="num" data-fcount="${f.key}">0</b></button>`).join("");
   const turnFilterHTML = TURN_FILTERS.map((f) => `<button type="button" class="compare-qfilter is-turn" data-act="turn-filter" data-turn="${f.key}" aria-pressed="${C.turnFilter === f.key}"><span class="compare-qfilter-k"><span>${f.label}</span></span><b class="num" data-tcount="${f.key}">0</b></button>`).join("");
@@ -593,9 +725,9 @@ function skeleton(host, round, hasAB = false) {
       <span class="compare-top-count num">${fmt(totalCount)} 道题目</span>
     </div>
     <div class="bench bench-compare">
-    <aside class="pane pane-sticky compare-list" aria-label="同题列表">
+    <aside class="pane pane-sticky compare-list" aria-label="题目列表">
       ${railBackBtn}
-      <button type="button" class="compare-rail-btn" data-act="toggle-list" title="展开同题列表" aria-label="展开同题列表">${CHEV_RIGHT}<span class="compare-rail-label">同题列表</span></button>
+      <button type="button" class="compare-rail-btn" data-act="toggle-list" title="展开题目列表" aria-label="展开题目列表">${CHEV_RIGHT}<span class="compare-rail-label">${singleModel ? "题目列表" : "同题列表"}</span></button>
       <div class="pane-head compare-list-head">
         <div class="compare-round">
           ${backBtn}
@@ -608,10 +740,10 @@ function skeleton(host, round, hasAB = false) {
         <div class="compare-models" role="group" aria-label="选择要展示的版本列" hidden></div>
         <div class="search-row">
           <input class="search" id="cmpq" type="search" placeholder="搜索问题" autocomplete="off">
-          <button type="button" class="compare-icon-btn compare-sync" data-act="sync" aria-pressed="${C.syncScroll}" title="同步滚动" aria-label="同步滚动">${SYNC_ICON}</button>
-          <button type="button" class="compare-icon-btn collapse-btn" data-act="toggle-list" title="折叠同题列表" aria-label="折叠同题列表">${CHEV_LEFT}</button>
+          ${totalCols > 1 ? `<button type="button" class="compare-icon-btn compare-sync" data-act="sync" aria-pressed="${C.syncScroll}" title="同步滚动" aria-label="同步滚动">${SYNC_ICON}</button>` : ""}
+          <button type="button" class="compare-icon-btn collapse-btn" data-act="toggle-list" title="折叠列表" aria-label="折叠列表">${CHEV_LEFT}</button>
         </div>
-        <div class="compare-filters-bar" role="group" aria-label="按变化筛选">
+        <div class="compare-filters-bar" role="group" aria-label="快速筛选">
           ${primaryHTML}
           <button type="button" class="compare-more-btn" data-act="more-filters" aria-expanded="false"><span>筛选</span><b class="num" id="cmpmorecnt" hidden></b><span class="cmp-chev" aria-hidden="true"></span></button>
         </div>
@@ -625,7 +757,7 @@ function skeleton(host, round, hasAB = false) {
           </span>
         </div>
       </div>
-      <div class="pane-scroll" id="cmplist" tabindex="0" aria-label="同题"></div>
+      <div class="pane-scroll" id="cmplist" tabindex="0" aria-label="题目"></div>
       <div class="pager" id="cmppager" hidden></div>
     </aside>
     <div class="compare-panes" id="cmppanes"></div>
@@ -636,14 +768,17 @@ function skeleton(host, round, hasAB = false) {
 /* 单侧展开：直接切为单列工作台（与在顶部只选单个模型效果一致），再次点击或按 Esc 恢复多列。 */
 let fullRestore = null;
 
+function defaultSidesFor(round, pair = null) {
+  return Object.fromEntries(roundModelColumns(round, pair).map((col) => [col.prefix, true]));
+}
+
 function closeSideFull(restoreView = true) {
   const restore = fullRestore;
   fullRestore = null;
-  const fallback = { b: true, a: true, g: !!C.round?.gpt };
-  C.sides = restore || fallback;
+  const pair = (C.pairs || []).find((item) => String(item.id) === String(C.pairId));
+  C.sides = restore || defaultSidesFor(C.round, pair);
   if (restoreView) {
     C.sidesKey = "";
-    const pair = (C.pairs || []).find((item) => String(item.id) === String(C.pairId));
     if (pair) paintSides(C.round, pair);
   }
 }
@@ -653,14 +788,15 @@ async function toggleSideFull(side) {
   const prefix = side.dataset.side;
   const pair = (C.pairs || []).find((item) => String(item.id) === String(C.pairId));
   if (!pair) return;
-  const allKeys = ["b", "a", ...(C.round?.gpt ? ["g"] : [])];
+  const allKeys = roundModelColumns(C.round, pair).map((col) => col.prefix);
+  if (allKeys.length <= 1) return;
   const activeKeys = allKeys.filter((key) => C.sides[key] !== false);
   if (activeKeys.length <= 1) {
     closeSideFull(true);
     return;
   }
   fullRestore = { ...C.sides };
-  C.sides = { b: prefix === "b", a: prefix === "a", g: prefix === "g" };
+  C.sides = Object.fromEntries(allKeys.map((key) => [key, key === prefix]));
   C.sidesKey = "";
   await paintSides(C.round, pair);
 }
@@ -717,6 +853,21 @@ function wireSkeleton(host) {
     }
     if (act?.dataset.act === "expand") {
       toggleSideFull(act.closest(".compare-side"));
+      return;
+    }
+    if (act?.dataset.act === "toggle-hr") {
+      if (act.closest(".compare-side-head")) {
+        const sideEl = act.closest(".compare-side");
+        const detail = sideEl ? C.detailsBySide.get(sideEl.dataset.side) : null;
+        if (detail?.toggleHumanRead?.()) {
+          const btn = sideEl.querySelector(".compare-hr-slot .hr-flip-btn");
+          if (btn && !REDUCED) {
+            btn.classList.remove("is-hr-flip");
+            void btn.offsetWidth;
+            btn.classList.add("is-hr-flip");
+          }
+        }
+      }
       return;
     }
     if (act?.dataset.act === "jump-sev") {
@@ -790,14 +941,15 @@ function wireSkeleton(host) {
     }
     if (act?.dataset.act === "side") {
       const side = act.dataset.side;
-      if (!C.sides || !(side in C.sides)) return;
-      const next = { ...C.sides, [side]: !C.sides[side] };
-      const gpt = !!C.round?.gpt;
-      if (!next.b && !next.a && (!gpt || !next.g)) return;
+      const pair = (C.pairs || []).find((item) => String(item.id) === String(C.pairId));
+      const allKeys = roundModelColumns(C.round, pair).map((col) => col.prefix);
+      if (!side || !allKeys.includes(side)) return;
+      const cur = Object.fromEntries(allKeys.map((k) => [k, C.sides[k] !== false]));
+      const next = { ...cur, [side]: !cur[side] };
+      if (!allKeys.some((k) => next[k])) return;
       fullRestore = null;
       C.sides = next;
       C.sidesKey = "";
-      const pair = (C.pairs || []).find((item) => String(item.id) === String(C.pairId));
       if (pair) paintSides(C.round, pair);
     }
   });
@@ -814,11 +966,23 @@ function applyLayout() {
 }
 
 const VERIFY_ICON = `<svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true"><path d="M3.5 8.5 6.5 11.5 12.5 4.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+const ARROW_ICON = `<svg class="cmp-arr-svg" viewBox="0 0 14 10" width="13" height="10" fill="none" aria-hidden="true"><path d="M1.5 5h10.5M8.5 1.8 12 5l-3.5 3.2" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
 
 export function rowCountsHTML(pair, round = null) {
   const entries = pairModelEntries(pair, round);
   const dotAt = (idx) => MODEL_DOTS[idx % MODEL_DOTS.length];
   const tip = entries.map((e) => `${e.label} ${e.n == null ? "—" : fmt(e.n)}`).join(" · ");
+  if (entries.length === 1) {
+    const [only] = entries;
+    const nVal = only.n;
+    const text = nVal == null ? "—" : (nVal === 0 ? "无问题" : `${fmt(nVal)} 问题`);
+    return {
+      count: 1,
+      entries,
+      tip,
+      html: `<span class="cmp-single"><span class="cmp-n${nVal === 0 ? " is-clean" : ""}"><i class="cmp-dot" style="--dot:${nVal === 0 ? "var(--loc-ulq)" : dotAt(1)}" aria-hidden="true"></i><b>${nVal == null ? "—" : fmt(nVal)}</b>${nVal != null ? `<small class="cmp-unit">${nVal === 0 ? "无问题" : "问题"}</small>` : ""}</span></span>`,
+    };
+  }
   if (entries.length === 2) {
     const [b, a] = entries;
     const bText = b.n == null ? "—" : fmt(b.n);
@@ -827,7 +991,7 @@ export function rowCountsHTML(pair, round = null) {
       count: 2,
       entries,
       tip,
-      html: `<span class="cmp-pair"><span class="cmp-n is-before"><i class="cmp-dot" style="--dot:${dotAt(0)}" aria-hidden="true"></i><b>${bText}</b></span><span class="cmp-arr" aria-hidden="true">→</span><span class="cmp-n is-after"><i class="cmp-dot" style="--dot:${dotAt(1)}" aria-hidden="true"></i><b>${aText}</b></span></span>`,
+      html: `<span class="cmp-pair"><span class="cmp-n is-before"><i class="cmp-dot" style="--dot:${dotAt(0)}" aria-hidden="true"></i><b>${bText}</b></span><span class="cmp-arr" aria-hidden="true">${ARROW_ICON}</span><span class="cmp-n is-after"><i class="cmp-dot" style="--dot:${dotAt(1)}" aria-hidden="true"></i><b>${aText}</b></span></span>`,
     };
   }
   const items = entries.map((e, idx) => `<span class="cmp-n"><i class="cmp-dot" style="--dot:${dotAt(idx)}" aria-hidden="true"></i><b>${e.n == null ? "—" : fmt(e.n)}</b></span>`);
@@ -844,15 +1008,18 @@ function rowHTML(pair) {
   const after = pair.after ? Number(pair.after.n || 0) : null;
   const verified = !!C.round?.verify?.[pair.id];
   const counts = rowCountsHTML(pair, C.round);
+  const isSingle = counts.count === 1;
   const isTwo = counts.count === 2;
   const diffKind = isTwo ? pairDiffKind(pair) : "";
   const p0Kind = isTwo ? pairP0Kind(pair) : "";
   const anyP0 = !isTwo && counts.entries.some((e) => e.p0 > 0 || String(e.sev || "").toUpperCase() === "P0");
+  const singleN = isSingle ? counts.entries[0]?.n : null;
   const delta = isTwo && before != null && after != null ? after - before : null;
   const barColor = p0Kind === "add" || anyP0 ? "var(--sev-0)"
-    : diffKind === "worse" ? "var(--sev-1)"
-      : diffKind === "better" ? "var(--accent)"
-        : "var(--t4)";
+    : isSingle ? (singleN > 0 ? "var(--sev-1)" : singleN === 0 ? "var(--loc-ulq)" : "var(--t4)")
+      : diffKind === "worse" ? "var(--sev-1)"
+        : diffKind === "better" ? "var(--accent)"
+          : "var(--t4)";
   const deltaHTML = delta == null ? ""
     : delta < 0 ? `<span class="cmp-delta is-better">−${fmt(-delta)}</span>`
       : delta > 0 ? `<span class="cmp-delta is-worse">+${fmt(delta)}</span>`
@@ -876,7 +1043,7 @@ function syncListHeadMeta(root) {
   const pool = C.verifyOnly ? C.pairs.filter(isVerified) : C.pairs;
   const diffPool = C.turnFilter ? pool.filter((pair) => pairTurnKind(pair) === C.turnFilter) : pool;
   const turnPool = C.diffFilter ? pool.filter((pair) => matchesDiffFilter(pair, C.diffFilter)) : pool;
-  const counts = { better: 0, worse: 0, "p0-add": 0, "p0-clear": 0 };
+  const counts = { better: 0, worse: 0, "p0-add": 0, "p0-clear": 0, "has-prob": 0, clean: 0, "has-p0": 0 };
   diffPool.forEach((pair) => {
     const dk = pairDiffKind(pair);
     if (dk === "better") counts.better += 1;
@@ -884,19 +1051,22 @@ function syncListHeadMeta(root) {
     const pk = pairP0Kind(pair);
     if (pk === "add") counts["p0-add"] += 1;
     else if (pk === "clear") counts["p0-clear"] += 1;
+    if (matchesDiffFilter(pair, "has-prob")) counts["has-prob"] += 1;
+    if (matchesDiffFilter(pair, "clean")) counts.clean += 1;
+    if (matchesDiffFilter(pair, "has-p0")) counts["has-p0"] += 1;
   });
   const turnCounts = { single: 0, multi: 0 };
   turnPool.forEach((pair) => {
     const tk = pairTurnKind(pair);
     if (tk === "single" || tk === "multi") turnCounts[tk] += 1;
   });
-  const p0Ready = hasP0Meta(C.pairs);
+  const p0Ready = hasP0Meta(C.pairs) || C.pairs.some((p) => (p.models || []).some((m) => m.p0 != null || m.sev != null));
   const turnReady = hasTurnMeta(C.pairs);
   $$("[data-act='diff-filter']", root).forEach((btn) => {
     const key = btn.dataset.filter;
     btn.setAttribute("aria-pressed", String(C.diffFilter === key));
     const numEl = btn.querySelector("[data-fcount]");
-    const isP0 = key === "p0-add" || key === "p0-clear";
+    const isP0 = key === "p0-add" || key === "p0-clear" || key === "has-p0";
     if (numEl) numEl.textContent = isP0 && !p0Ready ? "—" : fmt(counts[key] || 0);
     btn.classList.toggle("is-dim", isP0 && !p0Ready);
   });
@@ -909,7 +1079,7 @@ function syncListHeadMeta(root) {
   });
   const verifyBtn = $("[data-act='verify-only']", root);
   if (verifyBtn) verifyBtn.setAttribute("aria-pressed", String(C.verifyOnly));
-  const extraCount = (C.diffFilter === "p0-add" || C.diffFilter === "p0-clear" ? 1 : 0)
+  const extraCount = (C.diffFilter === "p0-add" || C.diffFilter === "p0-clear" || C.diffFilter === "has-p0" ? 1 : 0)
     + (C.turnFilter ? 1 : 0)
     + (C.verifyOnly ? 1 : 0);
   const moreOpen = !!(C.moreFiltersOpen || extraCount > 0);
@@ -933,9 +1103,10 @@ function paintList(page) {
   const root = C.root;
   const key = `${C.gen}|${C.round.id}|${C.query}|${C.diffFilter}|${C.turnFilter}|${C.page}|${C.list.length}|${C.verifyOnly ? 1 : 0}`;
   const totalPool = C.verifyOnly ? verifiedCount(C.round) : C.pairs.length;
+  const unitLabel = isSingleModelCompare(C.round, C.pairs) ? "道题目" : "道同题";
   $("#cmpcount", root).textContent = C.verifyOnly
     ? `${fmt(C.list.length)} / ${fmt(totalPool)} 有核验`
-    : `${fmt(C.list.length)} / ${fmt(totalPool)} 道同题`;
+    : `${fmt(C.list.length)} / ${fmt(totalPool)} ${unitLabel}`;
   syncListHeadMeta(root);
   const list = $("#cmplist", root);
   if (key !== C.listKey) {
@@ -1101,31 +1272,34 @@ export function severityDistHTML(counts) {
   return `<div class="cmp-sev-dist" aria-label="P0-P4 严重度分布"><div class="cmp-sev-slots">${items}</div>${summary}</div>`;
 }
 
-function paneHeadHTML(label, model, { dot = "", badge = "", distHTML = "", expanded = false } = {}) {
+function paneHeadHTML(label, model, { dot = "", badge = "", distHTML = "", expanded = false, canExpand = true, hrSlot = true } = {}) {
   const tag = model ? `<small class="compare-model-tag">${esc(model)}</small>` : "";
   const title = expanded ? "恢复多列对比" : `单列查看${label}`;
+  const expandBtn = canExpand
+    ? `<button type="button" class="compare-icon-btn compare-expand" data-act="expand" aria-pressed="${expanded}" title="${esc(title)}" aria-label="${esc(title)}"><span class="ico-expand">${EXPAND_ICON}</span><span class="ico-collapse">${COLLAPSE_ICON}</span></button>`
+    : "";
   return `<div class="pane-head compare-side-head">
     <div class="compare-side-top">
-      <span class="compare-side-id">${dot ? `<i class="cmp-dot" style="--dot:${dot}" aria-hidden="true"></i>` : ""}<span class="compare-side-name">${esc(label)}</span>${tag}${badge || ""}</span>
-      <button type="button" class="compare-icon-btn compare-expand" data-act="expand" aria-pressed="${expanded}" title="${esc(title)}" aria-label="${esc(title)}"><span class="ico-expand">${EXPAND_ICON}</span><span class="ico-collapse">${COLLAPSE_ICON}</span></button>
+      <span class="compare-side-id">${dot ? `<i class="cmp-dot" style="--dot:${dot}" aria-hidden="true"></i>` : ""}<span class="compare-side-name">${esc(label)}</span>${tag}${hrSlot ? `<span class="compare-hr-slot"></span>` : ""}${badge || ""}</span>
+      ${expandBtn}
     </div>
     ${distHTML ? `<div class="compare-side-dist">${distHTML}</div>` : ""}
   </div>`;
 }
 
-function sideHTML(prefix, label, ref, gap, model, withThreads = true, dot = "") {
+function sideHTML(prefix, label, ref, gap, model, withThreads = true, dot = "", canExpand = true) {
   const distHTML = gap ? "" : severityDistHTML(severityCountsFromRef(ref));
   const body = gap ? `<div class="empty">这一侧没有可用的评测详情</div>` : detailPaneHTML(prefix, withThreads);
-  return `<section class="pane pane-out pane-sticky compare-side${gap ? " is-gap" : ""}" data-side="${prefix}" aria-label="${esc(label)}">${paneHeadHTML(label, model, { dot, distHTML, expanded: withThreads })}${body}</section>`;
+  return `<section class="pane pane-out pane-sticky compare-side${gap ? " is-gap" : ""}" data-side="${prefix}" aria-label="${esc(label)}">${paneHeadHTML(label, model, { dot, distHTML, expanded: withThreads, canExpand, hrSlot: !gap })}${body}</section>`;
 }
 
 /* GPT 只有一段回答，没有归因 / 轨迹可挂：一列纯回答，头部保留单列切换键，正文懒加载。 */
-function gptPaneHTML(label, ref, model, expanded = false, dot = "") {
+function gptPaneHTML(label, ref, model, expanded = false, dot = "", canExpand = true) {
   const badge = ref?.has ? "" : `<span class="pill">待补</span>`;
   const body = ref?.has
     ? `<div class="empty">正在读取 GPT 回答…</div>`
     : `<div class="empty">这道题的 GPT 回答待补</div>`;
-  return `<section class="pane pane-out pane-sticky compare-side compare-gpt" data-side="g" aria-label="${esc(label)}">${paneHeadHTML(label, model, { dot, badge, expanded })}<div class="pane-scroll" id="gptscroll"><div id="gptbody">${body}</div></div></section>`;
+  return `<section class="pane pane-out pane-sticky compare-side compare-gpt" data-side="g" aria-label="${esc(label)}">${paneHeadHTML(label, model, { dot, badge, expanded, canExpand, hrSlot: false })}<div class="pane-scroll" id="gptscroll"><div id="gptbody">${body}</div></div></section>`;
 }
 
 function gptBodyHTML(data, verify) {
@@ -1218,6 +1392,7 @@ function destroyDetails() {
     try { detail.destroy?.(); } catch (e) { /* already detached */ }
   });
   C.details = [];
+  C.detailsBySide = new Map();
 }
 
 /* 单 trace 评测把一个会话拆成了多行；对比页拿到的 detail 往往只是其中一条 trace。
@@ -1292,22 +1467,18 @@ async function mountDetail(host, spec) {
     onRender: (D, state) => {
       const distHost = host?.querySelector?.(".compare-side-dist");
       if (distHost) distHost.innerHTML = severityDistHTML(severityCountsFromDetail(D, state));
+      const hrHost = host?.querySelector?.(".compare-hr-slot");
+      if (hrHost) hrHost.innerHTML = humanReadPillHTML(state);
       alignCompareHeads($("#cmppanes", C.root));
     },
   });
   C.details.push(detail);
+  C.detailsBySide.set(spec.prefix, detail);
   await detail.load(session, spec.focus);
   detail.refreshThreads?.();
 }
 
-function beforeSession(round, pair, ref) {
-  return {
-    key: `ab:${round.id}:${ref.detail}`, rows: [{ s: String(ref.detail) }],
-    sid: "", m: ref.model || "", sp: "", d: "", q: pair.q || "", uid: "", ut: "", case: "",
-  };
-}
-
-function afterSession(round, pair, ref) {
+function candidateSession(round, pair, ref) {
   return {
     key: `ab:${round.id}:${ref.detail}`, rows: [{ s: String(ref.detail) }],
     sid: "", m: ref.model || "", sp: "", d: "", q: pair.q || "", uid: "", ut: "", case: "",
@@ -1343,41 +1514,38 @@ function wireBandSync() {}
 
 async function paintSides(round, pair) {
   const panes = $("#cmppanes", C.root);
-  const sidesKey = `${C.sides.b ? 1 : 0}${C.sides.a ? 1 : 0}${C.sides.g ? 1 : 0}`;
+  const allColumns = roundModelColumns(round, pair);
+  const allKeys = allColumns.map((col) => col.prefix);
+  if (!allKeys.some((k) => C.sides[k] !== false)) {
+    C.sides = Object.fromEntries(allKeys.map((k) => [k, true]));
+  }
+  const sidesKey = allKeys.map((k) => `${k}:${C.sides[k] !== false ? 1 : 0}`).join(",");
   const key = `${C.gen}|pair|${C.product}|${round.id}|${pair.id}|${sidesKey}`;
   if (C.sidesKey === key) return;
   C.sidesKey = key;
   destroyDetails();
   const token = ++C.token;
   const productData = C.ctx.data?.products?.[C.product];
-  const fallbackModel = Array.isArray(round.models) && round.models.length === 1 ? round.models[0] : "";
-  const before = pair.before || {};
-  const after = pair.after || null;
-  const gaps = pairGaps(pair);
-  const gptOn = !!round.gpt;
-  const gptRef = gptOn
-    ? (pair.gpt || { key: pair.id, has: false, model: round.gpt?.model || "GPT" })
-    : null;
-  const beforeLabel = round?.before_label || "优化前";
-  const afterLabel = round?.after_label || "优化后";
-  const allColumns = [
-    { prefix: "b", label: beforeLabel, ref: before, gap: gaps.before, model: before?.model || fallbackModel, dot: MODEL_DOTS[0] },
-    { prefix: "a", label: afterLabel, ref: after, gap: gaps.after, model: after?.model || fallbackModel, dot: MODEL_DOTS[1] },
-    ...(gptOn ? [{ prefix: "g", label: "GPT", ref: gptRef, gap: !gptRef.has, model: gptRef.model || round.gpt?.model || "GPT", gpt: true, dot: MODEL_DOTS[2] }] : []),
-  ];
   const columns = allColumns.filter((column) => C.sides[column.prefix] !== false);
+  const canExpand = allColumns.length > 1;
   panes.classList.toggle("is-single", columns.length === 1);
   const folds = columns.length > 1;
   const modelHost = $(".compare-models", C.root);
   if (modelHost) {
-    const stacked = allColumns.some((col) => String(col.label || "").length > 9);
+    const stacked = allColumns.length === 1 || allColumns.some((col) => String(col.label || "").length > 9);
     modelHost.hidden = false;
     modelHost.dataset.cols = String(allColumns.length);
     modelHost.classList.toggle("is-stacked", stacked);
-    modelHost.innerHTML = allColumns.map((column) => {
-      const on = C.sides[column.prefix] !== false;
-      return `<button type="button" class="compare-model" data-act="side" data-side="${column.prefix}" aria-pressed="${on}" title="${esc(`${on ? "隐藏" : "显示"} ${column.label}${column.model ? ` · ${column.model}` : ""}`)}"><i class="cmp-dot" style="--dot:${column.dot}" aria-hidden="true"></i><span class="compare-model-label">${esc(column.label)}</span>${stacked ? `<span class="compare-model-state" aria-hidden="true">${on ? VERIFY_ICON : ""}</span>` : ""}</button>`;
-    }).join("");
+    modelHost.classList.toggle("is-single-only", allColumns.length === 1);
+    if (allColumns.length === 1) {
+      const only = allColumns[0];
+      modelHost.innerHTML = `<div class="compare-model is-static" aria-pressed="true" title="${esc(`${only.label}${only.model ? ` · ${only.model}` : ""}`)}"><i class="cmp-dot" style="--dot:${only.dot}" aria-hidden="true"></i><span class="compare-model-label">${esc(only.label)}</span></div>`;
+    } else {
+      modelHost.innerHTML = allColumns.map((column) => {
+        const on = C.sides[column.prefix] !== false;
+        return `<button type="button" class="compare-model" data-act="side" data-side="${column.prefix}" aria-pressed="${on}" title="${esc(`${on ? "隐藏" : "显示"} ${column.label}${column.model ? ` · ${column.model}` : ""}`)}"><i class="cmp-dot" style="--dot:${column.dot}" aria-hidden="true"></i><span class="compare-model-label">${esc(column.label)}</span>${stacked ? `<span class="compare-model-state" aria-hidden="true">${on ? VERIFY_ICON : ""}</span>` : ""}</button>`;
+      }).join("");
+    }
   }
   const rates = columns.map((column) => predictionRate(productData, column.model));
   const hasPrediction = rates.some((rate) => rate != null);
@@ -1388,36 +1556,28 @@ async function paintSides(round, pair) {
       <div class="compare-cap-row" style="--cols:${columns.length}">${caps}</div>
     </div>` : ""}
     <div class="compare-side-row${columns.length === 1 ? " is-single" : ""}" style="--cols:${columns.length}">${columns.map((column) => (column.gpt
-      ? gptPaneHTML(column.label, column.ref, column.model, !folds, column.dot)
-      : sideHTML(column.prefix, column.label, column.ref, column.gap, column.model, !folds, column.dot))).join("")}</div>`;
+      ? gptPaneHTML(column.label, column.ref, column.model, !folds, column.dot, canExpand)
+      : sideHTML(column.prefix, column.label, column.ref, column.gap, column.model, !folds, column.dot, canExpand))).join("")}</div>`;
   applyLayout();
   const jobs = [];
   const initialFolds = folds ? { traj: false, chain: false } : null;
-  if (!gaps.before && C.sides.b) {
-    jobs.push(mountDetail(panes.querySelector('[data-side="b"]'), {
-      prefix: "b", session: beforeSession(round, pair, before),
+  columns.forEach((column) => {
+    if (column.gpt) {
+      jobs.push(mountGpt(panes.querySelector(`[data-side="${column.prefix}"]`), round, pair, column.ref));
+      return;
+    }
+    if (column.gap || !column.ref) return;
+    jobs.push(mountDetail(panes.querySelector(`[data-side="${column.prefix}"]`), {
+      prefix: column.prefix,
+      session: candidateSession(round, pair, column.ref),
       focus: {},
       compareFolds: folds,
       compareHead: true,
-      headExtra: verifyHTML(round, pair, "b"),
+      headExtra: verifyHTML(round, pair, column.prefix),
       folds: initialFolds,
       loadDetail: (ref) => getJSON(`ab_samples/${encodeURIComponent(round.id)}/${encodeURIComponent(ref)}.json`),
     }));
-  }
-  if (!gaps.after && C.sides.a) {
-    jobs.push(mountDetail(panes.querySelector('[data-side="a"]'), {
-      prefix: "a", session: afterSession(round, pair, after),
-      focus: {},
-      compareFolds: folds,
-      compareHead: true,
-      headExtra: verifyHTML(round, pair, "a"),
-      folds: initialFolds,
-      loadDetail: (ref) => getJSON(`ab_samples/${encodeURIComponent(round.id)}/${encodeURIComponent(ref)}.json`),
-    }));
-  }
-  if (gptOn && C.sides.g) {
-    jobs.push(mountGpt(panes.querySelector('[data-side="g"]'), round, pair, gptRef));
-  }
+  });
   wireSyncScroll();
   wireBandSync(panes);
   await Promise.all(jobs);
@@ -1480,6 +1640,7 @@ async function mountBackDetail(backHost, ctx, payload, round, url, hasAB) {
     C.diffFilter = "";
     C.turnFilter = "";
     C.moreFiltersOpen = false;
+    C.sides = defaultSidesFor(round, pairs[0] || null);
     skeleton(backHost, round, hasAB);
     C.skelKey = skelKey;
     C.listKey = "";

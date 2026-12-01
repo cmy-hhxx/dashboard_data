@@ -16,6 +16,7 @@ const {
   blockPageLimit, splitBlockPages, pageIndexForOffset, pageWindow,
   isContextBlock, splitUserBlocks, contextMeta,
   extractUserStamp, formatMessageTime, userMessageTime, extractTurnHistory,
+  isLongFoldText, canFlipHumanRead, effectiveDetail, humanReadPillHTML,
 } = await import("../static/js/sample_detail.js");
 const { sessionRows } = await import("../static/js/compare.js");
 
@@ -340,4 +341,56 @@ test("extractTurnHistory packs prior QA turns cleanly from multi-turn trace or D
   assert.equal(r3.historyTurns[0].q, "Zero question");
   assert.equal(r3.historyTurns[2].qIdx, 4);
   assert.equal(r3.historyTurns[2].aIdx, 6);
+});
+
+test("isLongFoldText skips collapse chrome on short prompts and folds genuinely long text", () => {
+  assert.equal(isLongFoldText("Should I buy google now? Give me a clear Buy / Watch / Avoid call with the top 3 reasons and the key risks — in plain terms."), false);
+  assert.equal(isLongFoldText("line 1\nline 2\nline 3\nline 4"), false);
+  assert.equal(isLongFoldText("line 1\nline 2\nline 3\nline 4\nline 5"), true);
+  assert.equal(isLongFoldText("a".repeat(245)), true);
+});
+
+test("effectiveDetail flips cleanly between human_read and raw without mutating source, including merged sessions", () => {
+  const part1 = traceDetail("t1", "人话总评", 1);
+  part1.detail.human_read = true;
+  part1.detail.attribution.turns[0].summary = "人话点评1";
+  part1.detail.attribution.problems[0].label = "人话问题1";
+  part1.detail.compact.turns = [{ turn: 0, plans: [{ c: "人话规划1", ev: [] }] }];
+  part1.detail.raw_overlay = {
+    summary: "原始总评",
+    turns: { "0": "原始点评1" },
+    problems: { "0": { label: "原始问题1" } },
+    compact: { "0": { plans: { "0": "原始规划1" } } },
+  };
+  const part2 = traceDetail("t2", "", 1);
+  part2.detail.human_read = true;
+  part2.detail.attribution.turns[0].summary = "人话点评2";
+  part2.detail.attribution.problems[0].label = "人话问题2";
+  part2.detail.raw_overlay = {
+    turns: { "0": "原始点评2" },
+    problems: { "0": { label: "原始问题2" } },
+  };
+  const merged = mergeSessionDetails([part1, part2], { sp: "daily", m: "aime_expert", sid: "s1", q: "Q", d: "2026-12-01" }, "aime");
+  assert.equal(canFlipHumanRead(merged, 0, false), true);
+  assert.equal(canFlipHumanRead(merged, 1, false), true);
+  assert.equal(effectiveDetail(merged, false).attribution.turns[1].summary, "人话点评2");
+  const rawView = effectiveDetail(merged, true);
+  assert.equal(rawView.attribution.summary, "原始总评");
+  assert.equal(rawView.attribution.turns[0].summary, "原始点评1");
+  assert.equal(rawView.attribution.turns[1].summary, "原始点评2");
+  assert.equal(rawView.attribution.problems[0].label, "原始问题1");
+  assert.equal(rawView.attribution.problems[1].label, "原始问题2");
+  assert.equal(rawView.compact.turns[0].plans[0].c, "原始规划1");
+  // Original human_read detail stays untouched
+  assert.equal(merged.attribution.problems[1].label, "人话问题2");
+
+  const btnHr = humanReadPillHTML({ humanRead: true, canFlip: true, showRaw: false });
+  assert.match(btnHr, /<button[^>]*data-act="toggle-hr"[^>]*aria-pressed="false"/);
+  assert.match(btnHr, />human_read</);
+  const btnRaw = humanReadPillHTML({ humanRead: true, canFlip: true, showRaw: true });
+  assert.match(btnRaw, /aria-pressed="true"/);
+  assert.match(btnRaw, />raw</);
+  const staticRaw = humanReadPillHTML({ humanRead: false, canFlip: false, showRaw: false });
+  assert.match(staticRaw, /<span[^>]*is-static is-raw/);
+  assert.doesNotMatch(staticRaw, /data-act="toggle-hr"/);
 });

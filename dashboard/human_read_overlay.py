@@ -274,11 +274,16 @@ class HumanReadOverlay:
             return False
 
         applied = False
+        raw_overlay: dict[str, Any] = {}
+        raw_turns: dict[str, str] = {}
+        raw_probs: dict[str, dict[str, str]] = {}
+        raw_compact: dict[str, dict[str, dict[str, str]]] = {}
 
         if hr_attr and isinstance(detail.get("attribution"), dict):
             da = detail["attribution"]
 
             if (hr_attr.get("session_summary") or "").strip() and da.get("summary"):
+                raw_overlay["summary"] = da["summary"]
                 da["summary"] = hr_attr["session_summary"]
                 applied = True
 
@@ -287,8 +292,9 @@ class HumanReadOverlay:
             d_probs = da.get("problems") or []
 
             if len(hr_turns) == len(d_turns):
-                for dt_row, ht_row in zip(d_turns, hr_turns):
+                for tidx, (dt_row, ht_row) in enumerate(zip(d_turns, hr_turns)):
                     if (ht_row.get("summary") or "").strip() and dt_row.get("summary"):
+                        raw_turns[str(tidx)] = dt_row["summary"]
                         dt_row["summary"] = ht_row["summary"]
                         applied = True
 
@@ -296,35 +302,58 @@ class HumanReadOverlay:
                     dp_ids = dt_row.get("problems") or []
                     if len(hp_list) == len(dp_ids):
                         for pid, hp in zip(dp_ids, hp_list):
-                            if 0 <= pid < len(d_probs) and _apply_problem_overlay(d_probs[pid], hp):
-                                applied = True
+                            if 0 <= pid < len(d_probs):
+                                bucket: dict[str, str] = {}
+                                if _apply_problem_overlay(d_probs[pid], hp, bucket):
+                                    applied = True
+                                    if bucket:
+                                        raw_probs.setdefault(str(pid), {}).update(bucket)
 
             hr_sprobs = hr_attr.get("session_problem") or []
             d_sprob_ids = da.get("session_problems") or []
             if len(hr_sprobs) == len(d_sprob_ids):
                 for pid, hp in zip(d_sprob_ids, hr_sprobs):
-                    if 0 <= pid < len(d_probs) and _apply_problem_overlay(d_probs[pid], hp):
-                        applied = True
+                    if 0 <= pid < len(d_probs):
+                        bucket = {}
+                        if _apply_problem_overlay(d_probs[pid], hp, bucket):
+                            applied = True
+                            if bucket:
+                                raw_probs.setdefault(str(pid), {}).update(bucket)
 
         if hr_comp and isinstance(detail.get("compact"), dict):
             d_cturns = detail["compact"].get("turns") or []
             hr_cturns = hr_comp.get("turns") or []
             if len(d_cturns) == len(hr_cturns):
-                for d_ct, h_ct in zip(d_cturns, hr_cturns):
+                for tidx, (d_ct, h_ct) in enumerate(zip(d_cturns, hr_cturns)):
                     for d_key, h_list_key, h_text_key in COMPACT_OVERLAY_MAP:
                         d_items = d_ct.get(d_key) or []
                         h_items = h_ct.get(h_list_key) or []
                         if len(d_items) == len(h_items) and d_items:
-                            for d_it, h_it in zip(d_items, h_items):
+                            for idx, (d_it, h_it) in enumerate(zip(d_items, h_items)):
                                 new_txt = (h_it.get(h_text_key) or "").strip()
                                 if new_txt and d_it.get("c"):
+                                    raw_compact.setdefault(str(tidx), {}).setdefault(d_key, {})[str(idx)] = d_it["c"]
                                     d_it["c"] = new_txt
                                     applied = True
+
+        if applied:
+            if raw_turns:
+                raw_overlay["turns"] = raw_turns
+            if raw_probs:
+                raw_overlay["problems"] = raw_probs
+            if raw_compact:
+                raw_overlay["compact"] = raw_compact
+            if raw_overlay:
+                detail["raw_overlay"] = raw_overlay
 
         return applied
 
 
-def _apply_problem_overlay(dp: dict[str, Any], hp: dict[str, Any]) -> bool:
+def _apply_problem_overlay(
+    dp: dict[str, Any],
+    hp: dict[str, Any],
+    raw_bucket: dict[str, str] | None = None,
+) -> bool:
     changed = False
     for d_key, h_key in (
         ("label", "label"),
@@ -334,6 +363,8 @@ def _apply_problem_overlay(dp: dict[str, Any], hp: dict[str, Any]) -> bool:
     ):
         new_val = (hp.get(h_key) or "").strip()
         if new_val and dp.get(d_key):
+            if raw_bucket is not None and d_key not in raw_bucket:
+                raw_bucket[d_key] = dp[d_key]
             dp[d_key] = new_val
             changed = True
     return changed

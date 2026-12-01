@@ -205,6 +205,88 @@ function wireCmapPan(host) {
   }, true);
 }
 
+const FLIP_ICON = `<svg class="hr-flip-svg" viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true"><path d="M3 5.5h8.5M9.5 3.5 11.5 5.5 9.5 7.5M13 10.5H4.5M6.5 8.5 4.5 10.5 6.5 12.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+
+export function isLongFoldText(text, maxChars = 240, maxLines = 4) {
+  const s = String(text ?? "").trim();
+  if (!s) return false;
+  if (s.length > maxChars) return true;
+  if (s.split(/\r?\n/).length > maxLines) return true;
+  return false;
+}
+
+export function canFlipHumanRead(D, roundIdx = 0, sessionView = false) {
+  const ro = D?.raw_overlay;
+  if (!ro || typeof ro !== "object") return false;
+  const hasPayload = Boolean(
+    ro.summary
+    || (ro.turns && Object.keys(ro.turns).length)
+    || (ro.problems && Object.keys(ro.problems).length)
+    || (ro.compact && Object.keys(ro.compact).length),
+  );
+  if (!hasPayload) return false;
+  if (sessionView) return Boolean(D.human_read);
+  const r = D.rounds?.[roundIdx];
+  return r ? Boolean(r.hr) : Boolean(D.human_read);
+}
+
+export function effectiveDetail(D, showRaw = false) {
+  if (!showRaw || !D || !D.raw_overlay || typeof D.raw_overlay !== "object") return D;
+  if (D._rawView) return D._rawView;
+  const ro = D.raw_overlay;
+  const attr = D.attribution || { turns: [], problems: [] };
+  const rawTurnsMap = ro.turns || {};
+  const rawProbsMap = ro.problems || {};
+  const nextAttr = {
+    ...attr,
+    summary: ro.summary != null ? ro.summary : attr.summary,
+    turns: (attr.turns || []).map((t, idx) => (
+      rawTurnsMap[String(idx)] != null ? { ...t, summary: rawTurnsMap[String(idx)] } : t
+    )),
+    problems: (attr.problems || []).map((p, idx) => {
+      const patch = rawProbsMap[String(p?.id ?? idx)] || rawProbsMap[String(idx)];
+      return patch ? { ...p, ...patch } : p;
+    }),
+  };
+  let nextCompact = D.compact;
+  const rawCompMap = ro.compact || {};
+  if (D.compact?.turns?.length && Object.keys(rawCompMap).length) {
+    nextCompact = {
+      ...D.compact,
+      turns: D.compact.turns.map((ct, tidx) => {
+        const tPatch = rawCompMap[String(tidx)];
+        if (!tPatch) return ct;
+        const copy = { ...ct };
+        for (const [k, idxMap] of Object.entries(tPatch)) {
+          if (!Array.isArray(ct[k]) || !idxMap) continue;
+          copy[k] = ct[k].map((it, idx) => (
+            idxMap[String(idx)] != null ? { ...it, c: idxMap[String(idx)] } : it
+          ));
+        }
+        return copy;
+      }),
+    };
+  }
+  const view = { ...D, attribution: nextAttr, compact: nextCompact };
+  D._rawView = view;
+  return view;
+}
+
+export function humanReadPillHTML({ humanRead = false, canFlip = false, showRaw = false, showTag = true } = {}) {
+  if (!showTag) return "";
+  if (canFlip) {
+    const mode = showRaw ? "raw" : "human_read";
+    const cls = showRaw ? "is-raw" : "is-hr";
+    const tip = showRaw
+      ? "当前显示 raw 原文，点击切换回 human_read"
+      : "当前显示 human_read 译文，点击翻转为 raw 原文";
+    return `<button type="button" class="hr-flip-btn ${cls}" data-act="toggle-hr" aria-pressed="${showRaw}" title="${esc(tip)}"><span class="hr-flip-ico" aria-hidden="true">${FLIP_ICON}</span><span class="hr-flip-lab">${mode}</span></button>`;
+  }
+  const cls = humanRead ? "is-hr" : "is-raw";
+  const label = humanRead ? "human_read" : "raw";
+  return `<span class="hr-flip-btn is-static ${cls}"><span class="hr-flip-lab">${label}</span></span>`;
+}
+
 const clone = (value) => JSON.parse(JSON.stringify(value));
 /* 头部只放能唯一标识这条记录的 ID：case 含义不清已移除；一轮会话只有一个
    trace id，取当前轮；它和 session id 相同时（问财 b_* 等源数据如此）不再重复显示。 */
@@ -274,6 +356,8 @@ export function mergeSessionDetails(parts, session, product) {
     evidence: [],
     rounds: [],
   };
+  const mergedRaw = { turns: {}, problems: {}, compact: {} };
+  let mergedRawSummary = null;
   for (const part of parts) {
     const d = part.detail;
     const traces = d.input?.traces || [];
@@ -282,6 +366,8 @@ export function mergeSessionDetails(parts, session, product) {
     const baseEv = D.evidence.length;
     const baseProb = D.attribution.problems.length;
     const startTrace = D.input.traces.length;
+    const startTurn = D.attribution.turns.length;
+    const startCompact = D.compact.turns.length;
     const n = Math.max(traces.length, turns.length, compacts.length);
     for (let i = 0; i < n; i++) {
       const round = D.rounds.length;
@@ -338,7 +424,36 @@ export function mergeSessionDetails(parts, session, product) {
     (d.compact?.overview || []).forEach((line) => {
       if (!D.compact.overview.includes(line)) D.compact.overview.push(line);
     });
-    if (!D.attribution.summary && d.attribution?.summary) D.attribution.summary = d.attribution.summary;
+    if (!D.attribution.summary && d.attribution?.summary) {
+      D.attribution.summary = d.attribution.summary;
+      if (d.raw_overlay?.summary != null) mergedRawSummary = d.raw_overlay.summary;
+    }
+    if (d.raw_overlay && typeof d.raw_overlay === "object") {
+      for (const [k, v] of Object.entries(d.raw_overlay.turns || {})) {
+        const idx = Number(k);
+        if (Number.isFinite(idx)) mergedRaw.turns[String(startTurn + idx)] = v;
+      }
+      for (const [k, v] of Object.entries(d.raw_overlay.problems || {})) {
+        const pid = Number(k);
+        if (Number.isFinite(pid)) mergedRaw.problems[String(baseProb + pid)] = { ...v };
+      }
+      for (const [k, v] of Object.entries(d.raw_overlay.compact || {})) {
+        const cidx = Number(k);
+        if (Number.isFinite(cidx)) mergedRaw.compact[String(startCompact + cidx)] = clone(v);
+      }
+    }
+  }
+  const hasRaw = mergedRawSummary != null
+    || Object.keys(mergedRaw.turns).length > 0
+    || Object.keys(mergedRaw.problems).length > 0
+    || Object.keys(mergedRaw.compact).length > 0;
+  if (hasRaw) {
+    const ro = {};
+    if (mergedRawSummary != null) ro.summary = mergedRawSummary;
+    if (Object.keys(mergedRaw.turns).length) ro.turns = mergedRaw.turns;
+    if (Object.keys(mergedRaw.problems).length) ro.problems = mergedRaw.problems;
+    if (Object.keys(mergedRaw.compact).length) ro.compact = mergedRaw.compact;
+    D.raw_overlay = ro;
   }
   D.attribution.problems.forEach((p, i) => { p.id = i; });
   const firstTurn = D.attribution.turns.find((t) => t.trace_id);
@@ -597,7 +712,15 @@ export function createSampleDetail(host, ctxArg, opts = {}) {
     cache: new Map(), loadSeq: 0, roundSeq: 0, D: null, sessionKey: null, session: null,
     round: 0, trace: 0, turn: 0, cturn: 0, sessionView: false, tabPage: 0, open: new Set(), openCtx: new Set(), openCtxSub: new Set(), openHistory: false, openHistTurns: new Set(), histClosedQ: new Set(), histClosedA: new Set(), blockPages: new Map(),
     folds: { traj: true, chain: false, ...(opts.folds || {}) }, closedAnswers: new Set(),
-    active: null, bandOpen: false, traceMiss: null,
+    active: null, bandOpen: false, traceMiss: null, showRaw: false,
+  };
+  const viewDetail = () => effectiveDetail(S.D, S.showRaw && canFlipHumanRead(S.D, S.round, S.sessionView));
+  const hrState = () => {
+    const D = S.D;
+    const isHr = S.sessionView ? Boolean(D?.human_read) : Boolean(D?.rounds?.[S.round]?.hr ?? D?.human_read);
+    const canFlip = canFlipHumanRead(D, S.round, S.sessionView);
+    const showTag = !ctx.forecast && (((D?.product || S.product) !== "wencai") || isHr);
+    return { humanRead: isHr, canFlip, showRaw: canFlip && S.showRaw, showTag };
   };
   let threadsBound = false;
   const onThreadResize = () => scheduleThreads();
@@ -784,6 +907,7 @@ async function loadSession(session, focusSlug, focusTrace, sev) {
   S.histClosedA = new Set();
   S.blockPages = new Map();
   S.active = null;
+  S.showRaw = false;
   renderIn();
   renderOut();
 }
@@ -865,6 +989,7 @@ function selectRound(i, { scroll = true } = {}) {
       S.histClosedA = new Set();
       S.blockPages = new Map();
       S.active = null;
+      S.showRaw = false;
       syncTraceParam();
       renderIn();
       renderOut();
@@ -877,6 +1002,7 @@ function selectRound(i, { scroll = true } = {}) {
     return;
   }
   S.round = round;
+  S.showRaw = false;
   S.tabPage = Math.floor(round / TABS_PER_PAGE);
   S.trace = r?.trace ?? round;
   S.turn = r?.turn ?? round;
@@ -948,7 +1074,7 @@ function attributionSummary(D) {
 
 function renderSummary() {
   const box = $(`#${prefix}sumBox`, root);
-  if (box && S.D) box.innerHTML = summaryInner(S.D);
+  if (box && S.D) box.innerHTML = summaryInner(viewDetail());
 }
 
 function overviewItems(D) {
@@ -964,12 +1090,49 @@ function overviewItems(D) {
 function renderOverviewItems() {
   const box = $(`#${prefix}ovBox`, root);
   if (!box || !S.D) return;
-  const items = overviewItems(S.D);
+  const items = overviewItems(viewDetail());
   box.innerHTML = items.length
     ? `<span class="sp-k">概览</span><div class="ov-list">${items
         .map((x, i) => `<div class="ov-item"><p><span class="ov-n" aria-hidden="true">${String(i + 1).padStart(2, "0")}</span><span class="ov-t">${esc(x)}</span></p></div>`)
         .join("")}</div>`
     : "";
+}
+
+function syncHrSlot() {
+  const slot = $(`#${prefix}hrSlot`, root);
+  if (!slot || !S.D) return;
+  const pill = humanReadPillHTML(hrState());
+  slot.innerHTML = pill ? `<span class="cg-k">解读版本</span>${pill}` : "";
+  slot.hidden = !pill;
+}
+
+function playHrFlipAnim() {
+  if (REDUCED) return;
+  const targets = [
+    $(`#${prefix}sumBox`, root),
+    $(`#${prefix}ovBox`, root),
+    $(`#${prefix}sout`, root),
+    $(`#${prefix}sattr`, root),
+    $(`#${prefix}hrSlot .hr-flip-btn`, root),
+  ].filter(Boolean);
+  targets.forEach((el) => {
+    el.classList.remove("is-hr-flip");
+    void el.offsetWidth;
+    el.classList.add("is-hr-flip");
+  });
+}
+
+function toggleHumanRead() {
+  if (!S.D || !canFlipHumanRead(S.D, S.round, S.sessionView)) return false;
+  S.showRaw = !S.showRaw;
+  syncHrSlot();
+  renderTraceTabs();
+  renderSummary();
+  renderOverviewItems();
+  renderOverview();
+  renderOut();
+  playHrFlipAnim();
+  return true;
 }
 
 /* Forecast mode: the other versions' answers to the same question, one pill each. */
@@ -1012,6 +1175,8 @@ function renderIn() {
   };
   const fullQ = questionOf(D) || "（无提问）";
   const shortQ = fullQ.length > 80 ? `${fullQ.slice(0, 80)}…` : fullQ;
+  const hrPill = humanReadPillHTML(hrState());
+  const VD = viewDetail();
   $(`#${prefix}shead`, root).innerHTML = `<div class="sample-head${compareHead ? " is-compare" : ""}">
       ${compareHead ? headExtra : `<div class="headline">
         <h2 title="${esc(fullQ)}">${esc(shortQ)}</h2>
@@ -1021,6 +1186,7 @@ function renderIn() {
         ${isLostRow(session) ? `<span class="cg"><span class="pill lost">流失用户</span></span>` : ""}
         ${group("会话模型", "is-model", [sessionLabel])}
         ${group("当前 trace", "is-model", [traceLabel])}
+        <span class="cg is-hr-toggle" id="${prefix}hrSlot"${hrPill ? "" : " hidden"}>${hrPill ? `<span class="cg-k">解读版本</span>${hrPill}` : ""}</span>
         ${group("日期", "is-plain", [D.date])}
         ${group("App", "is-plain", [m.app])}
         ${group("来源", "is-plain", [m.comefrom])}
@@ -1030,7 +1196,7 @@ function renderIn() {
       ${hasChat(D) || rounds.length > 1 ? `<div class="trace-tabs" id="${prefix}ttabs">${traceTabsInner(rounds, D)}</div>` : ""}`}
       ${versionTabs()}
       ${compareFolds ? "" : `<div id="${prefix}ovBox" class="ov-box"></div>`}
-      <div id="${prefix}sumBox">${summaryInner(D)}</div>
+      <div id="${prefix}sumBox">${summaryInner(VD)}</div>
       ${compareFolds ? "" : `<div id="${prefix}ov" class="ov-grid"></div>`}
     </div>`;
   $$(`#${prefix}vtabs .pill`, root).forEach((b) => b.addEventListener("click", () => ctx.navigate({ case: b.dataset.k, p: null })));
@@ -1071,9 +1237,16 @@ function roundTabHTML(D, i) {
   const r = D.rounds[i];
   const t = D.input.traces?.[r.trace];
   const isHr = Boolean(r?.hr);
+  const active = !S.sessionView && i === S.round;
+  const flipReady = active && canFlipHumanRead(D, i, false);
+  const showingRaw = flipReady && S.showRaw;
   const showHr = !ctx.forecast && ((D.product || S.product) !== "wencai" || isHr);
-  const tag = showHr ? `<span class="rt-hr ${isHr ? "is-hr" : "is-raw"}">${isHr ? "human_read" : "raw"}</span>` : "";
-  return `<button type="button" class="pill" data-t="${i}" aria-pressed="${!S.sessionView && i === S.round}"${t?.agent ? ` title="${esc(t.agent)}"` : ""}><span>第 ${i + 1} 轮</span>${tag}</button>`;
+  const tagText = isHr ? (showingRaw ? "raw" : "human_read") : "raw";
+  const tagCls = isHr && !showingRaw ? "is-hr" : "is-raw";
+  const tag = showHr
+    ? `<span class="rt-hr ${tagCls}${flipReady ? " is-flippable" : ""}"${flipReady ? ` data-act="toggle-hr" title="${showingRaw ? "点击切回 human_read" : "点击翻转为 raw"}"` : ""}>${tagText}</span>`
+    : "";
+  return `<button type="button" class="pill" data-t="${i}" aria-pressed="${active}"${t?.agent ? ` title="${esc(t.agent)}"` : ""}><span>第 ${i + 1} 轮</span>${tag}</button>`;
 }
 
 function traceTabsInner(rounds, D) {
@@ -1107,6 +1280,7 @@ function renderTraceTabs() {
 }
 
 function renderTrace() {
+  syncHrSlot();
   renderSummary();
   const D = S.D;
   const session = S.sessionView;
@@ -1124,7 +1298,7 @@ function renderTrace() {
     S.tabPage = tabPage;
     renderTraceTabs();
   } else {
-    syncTraceTabs();
+    renderTraceTabs();
   }
   if (session) {
     $(`#${prefix}sout`, root).innerHTML = "";
@@ -1186,6 +1360,7 @@ function historyTurnQHTML(t, turn) {
   const sevs = evSevs(evIds);
   const partKey = `${t}:${turn.turnNo}`;
   const folded = S.histClosedQ.has(partKey);
+  const showToggle = folded || isLongFoldText(turn.q, 240, 4);
   const preview = String(turn.q || "").replace(/\s+/g, " ").trim();
   let body = "";
   if (m && turn.qIdx != null) {
@@ -1197,12 +1372,12 @@ function historyTurnQHTML(t, turn) {
   if (!body && turn.q) {
     body = `<div class="blk">${renderContent(turn.q, "text")}</div>`;
   }
-  return `<div class="hist-q msg k-user${folded ? " is-folded" : ""}"${idAttr}>
+  return `<div class="hist-q msg k-user${showToggle ? " is-foldable" : ""}${folded ? " is-folded" : ""}"${idAttr}>
     <div class="msg-body">
       <div class="msg-top">
         <span class="who">用户</span>
         ${tsHTML}
-        <button type="button" class="toggle" data-hist-part="q:${partKey}">${folded ? "展开" : "收起"}</button>
+        ${showToggle ? `<button type="button" class="toggle" data-hist-part="q:${partKey}">${folded ? "展开" : "收起"}</button>` : ""}
         ${sevs.length ? `<span class="evs">${sevs.map((s) => `<i style="--c:${sevColor(s)}"></i>`).join("")}</span>` : ""}
       </div>
       ${folded ? `<div class="hist-part-preview">${esc(preview || "（空提问）")}</div>` : ""}
@@ -1217,6 +1392,7 @@ function historyTurnAHTML(t, turn) {
   const sevs = m ? evSevs(m.ev || []) : [];
   const partKey = `${t}:${turn.turnNo}`;
   const folded = S.histClosedA.has(partKey);
+  const showToggle = folded || isLongFoldText(turn.a, 280, 4);
   const preview = String(turn.a || "").replace(/[#*`>\-\s]+/g, " ").trim();
   let body = "";
   if (m && turn.aIdx != null) {
@@ -1226,13 +1402,13 @@ function historyTurnAHTML(t, turn) {
   if (!body && turn.a) {
     body = `<div class="blk">${renderContent(turn.a, "md")}</div>`;
   }
-  return `<div class="hist-a msg k-answer${folded ? " is-folded" : ""}"${idAttr}>
+  return `<div class="hist-a msg k-answer${showToggle ? " is-foldable" : ""}${folded ? " is-folded" : ""}"${idAttr}>
     <div class="msg-body">
       <div class="msg-top">
         <span class="who">回答</span>
         ${turn.aIdx != null ? `<span class="num idx faint">#${turn.aIdx}</span>` : "<span></span>"}
         <span></span><span></span>
-        <button type="button" class="toggle" data-hist-part="a:${partKey}">${folded ? "展开" : "收起"}</button>
+        ${showToggle ? `<button type="button" class="toggle" data-hist-part="a:${partKey}">${folded ? "展开" : "收起"}</button>` : "<span></span>"}
         <span class="evs">${sevs.map((s) => `<i style="--c:${sevColor(s)}"></i>`).join("")}</span>
       </div>
       ${folded ? `<div class="hist-part-preview">${esc(preview || "（该轮无助手回答）")}</div>` : ""}
@@ -1418,7 +1594,10 @@ function msgHTML(t, i, m) {
     ? (m.ev || []).filter((e) => !isCtxEvidence(D.evidence[e]))
     : (m.ev || []);
   const sevs = evSevs(evIds);
-  const answerFold = compareFolds && m.k === "answer";
+  const answerText = compareFolds && m.k === "answer"
+    ? (m.blocks || []).map((b) => (b.x || []).filter((x) => typeof x === "string").join("")).join("\n")
+    : "";
+  const answerFold = compareFolds && m.k === "answer" && (S.closedAnswers.has(key) || isLongFoldText(answerText, 280, 4));
   const foldable = answerFold || !FOLD_OPEN.has(m.k);
   const folded = answerFold ? S.closedAnswers.has(key) : (!FOLD_OPEN.has(m.k) && !S.open.has(key));
   const time = m.dur != null ? `<span class="num dur">${m.dur >= 1000 ? fmt(m.dur / 1000, 1) + " s" : m.dur + " ms"}</span>` : "";
@@ -1437,7 +1616,7 @@ function msgHTML(t, i, m) {
       ${time}
       ${!foldable || !hasBody ? '<span></span>' : `<button type="button" class="toggle" data-fold="${key}"${answerFold ? ' data-fold-kind="answer"' : ""}>${folded ? "展开" : "收起"}</button>`}
       <span class="evs">${sevs.map((s) => `<i style="--c:${sevColor(s)}" title="${s} 证据"></i>`).join("")}</span>`;
-  return `<div class="msg k-${m.k}${chat ? " is-chat" : ""}${folded ? " is-folded" : ""}" id="${prefix}m-${t}-${i}" data-key="${key}">
+  return `<div class="msg k-${m.k}${chat ? " is-chat" : ""}${answerFold ? " is-foldable" : ""}${folded ? " is-folded" : ""}" id="${prefix}m-${t}-${i}" data-key="${key}">
     ${chat ? "" : '<span class="msg-dot" aria-hidden="true"></span>'}
     <div class="msg-body"><div class="msg-top">${topInner}</div>
       ${body}${trans ? `<div class="msg-zh">${esc(trans)}</div>` : ""}</div></div>`;
@@ -1767,6 +1946,12 @@ function keepBand() {
 }
 
 function onInputClick(e) {
+  const hrToggle = e.target.closest('[data-act="toggle-hr"]');
+  if (hrToggle) {
+    e.stopPropagation();
+    toggleHumanRead();
+    return;
+  }
   const histAllQ = e.target.closest("[data-hist-all-q]");
   if (histAllQ) {
     const t = Number(histAllQ.dataset.histAllQ);
@@ -2423,7 +2608,7 @@ function drawThreads(realign = true) {
 
 /* ---------------------------------------------------------------- output */
 function renderOut() {
-  const D = S.D;
+  const D = viewDetail();
   if (!D) return;
   const hasCompact = Boolean(D.compact?.turns?.length);
   const flow = compactHTML(D);
@@ -2465,7 +2650,8 @@ function renderOut() {
   const anatomy = $(`#${prefix}sanatomy`, root);
   anatomy?.classList.toggle("is-traj-collapsed", compareFolds && hasCompact && !S.folds.traj);
   anatomy?.classList.toggle("is-no-traj", !compareFolds && !hasCompact);
-  opts.onRender?.(D, { round: S.round, turn: S.turn, sessionView: S.sessionView });
+  const hr = hrState();
+  opts.onRender?.(D, { round: S.round, turn: S.turn, sessionView: S.sessionView, ...hr });
   requestAnimationFrame(markCmapScroll);
   scheduleThreadsCompensate();
 }
@@ -2515,10 +2701,11 @@ function renderOverview() {
   if (!ov) return;
   requestAnimationFrame(() => {
     if (!ov.isConnected) return;
-    const C = S.D && S.D.compact;
+    const VD = viewDetail();
+    const C = VD && VD.compact;
     const t = C && C.turns && C.turns[S.cturn];
-    const multi = (S.D?.rounds?.length || C?.turns?.length || 0) > 1;
-    ov.innerHTML = t ? compactMapHTML(S.D, t, multi) : "";
+    const multi = (VD?.rounds?.length || C?.turns?.length || 0) > 1;
+    ov.innerHTML = t ? compactMapHTML(VD, t, multi) : "";
     requestAnimationFrame(markCmapScroll);
   });
 }
@@ -2718,6 +2905,7 @@ function onOutClick(e) {
       if (next.sessions) S.all = next.sessions;
     },
     data: () => S.D,
+    toggleHumanRead,
     // Re-run the evidence-thread geometry after a host relayout (compare's single-model pane
     // switches from a narrow column to the full workbench).
     refreshThreads: () => scheduleThreads(),

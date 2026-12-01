@@ -544,18 +544,22 @@ def round_meta(round_dir: Path, order: int, version: str):
     }
 
 
-def _paired_only(pairs, sample_refs):
-    """Keep only questions that have openable details on both sides."""
-    ready = {
-        str(pair.get("id"))
-        for pair in pairs
-        if pair.get("before") and pair["before"].get("detail") is not None
-        and pair.get("after") and pair["after"].get("detail") is not None
-    }
+def _paired_only(pairs, sample_refs, *, require_both: bool = True):
+    """Keep questions with openable details (both sides for paired runs, or any side for single/multi)."""
+    def _pair_openable(pair) -> bool:
+        b_ok = bool(pair.get("before") and pair["before"].get("detail") is not None)
+        a_ok = bool(pair.get("after") and pair["after"].get("detail") is not None)
+        if require_both:
+            return b_ok and a_ok
+        if b_ok or a_ok:
+            return True
+        models = pair.get("models")
+        return bool(isinstance(models, list) and any(isinstance(m, dict) and m.get("detail") is not None for m in models))
+
+    ready = {str(pair.get("id")) for pair in pairs if _pair_openable(pair)}
     pairs[:] = [pair for pair in pairs if str(pair.get("id")) in ready]
-    for side in ("before", "after"):
-        refs = sample_refs.get(side)
-        if refs is not None:
+    for refs in (sample_refs or {}).values():
+        if isinstance(refs, list):
             refs[:] = [ref for ref in refs if str(ref.get("pair") or ref.get("trace")) in ready]
 
 

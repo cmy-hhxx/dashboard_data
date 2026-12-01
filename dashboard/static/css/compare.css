@@ -2,7 +2,7 @@
    三列等宽并排，各自内部滚动；窄屏只把固定高度改成内容自适应，列结构不变。
    所有间距走 4px 网格，颜色只用现有 token。 */
 
-html[data-view="compare"] main { max-width: none; padding: 8px 16px 16px; }
+html[data-view="compare"] main { max-width: none; padding: 6px 14px 10px; }
 
 /* 独立版本对比页（/compare/?compare=1）：直接展示某一期的一对样本，不要测试集返回、
    模型筛选、同步滚动和同题列表；16:9 铺满，32:9 收在 2200px 内。 */
@@ -47,7 +47,7 @@ html[data-compare="1"] .compare-standalone-head .compare-top-count { margin-left
 .cmp-stage.is-flipping { user-select: none; overflow-x: clip; }
 .cmp-face { min-width: 0; transform-origin: 50% 45%; will-change: transform, opacity; }
 .cmp-face[hidden] { display: none; }
-.cmp-ab-card { --span: 12; }
+.cmp-ab-card { --span: 12; padding: 14px 20px; }
 .cmp-ab-inner { min-width: 0; }
 .cmp-face-seg { height: 32px; padding: 3px; background: var(--well); }
 .cmp-face-seg button { padding: 0 12px; font-size: var(--fs-meta); }
@@ -111,6 +111,10 @@ html[data-compare="1"] .compare-standalone-head .compare-top-count { margin-left
 :root[data-mode="dark"] .compare-model[aria-pressed="true"] {
   background: var(--lift); box-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
 }
+.compare-model.is-static { cursor: default; }
+.compare-model.is-static:hover { background: var(--card); color: var(--ink); }
+.compare-model.is-static:active { transform: none; }
+:root[data-mode="dark"] .compare-model.is-static:hover { background: var(--lift); }
 
 .bench-compare { grid-template-columns: 292px minmax(0, 1fr); gap: 12px; height: auto; min-height: 0; align-items: start; }
 .bench-compare.is-list-off { grid-template-columns: 44px minmax(0, 1fr); }
@@ -236,16 +240,25 @@ html[data-compare="1"] .compare-standalone-head .compare-top-count { margin-left
   display: flex; flex-wrap: nowrap; align-items: center; justify-content: space-between;
   gap: 6px; min-width: 0; min-height: 20px; white-space: nowrap;
 }
-/* 固定列轨：前/后圆点、数字与箭头在整列中严格纵向对齐，避免一位数/两位数造成锯齿错位。 */
+/* 对称比例：前/后计数在箭头两侧严格等距居中，单模型与多模型复用同一套清晰基线。 */
 .cmp-pair {
-  display: inline-grid; grid-template-columns: minmax(34px, auto) 14px minmax(34px, auto);
-  align-items: center; column-gap: 4px; color: var(--ink-2); min-width: 0; flex: none;
+  display: inline-flex; align-items: center; gap: 8px;
+  color: var(--ink-2); min-width: 0; flex: none;
+}
+.cmp-single {
+  display: inline-flex; align-items: center; color: var(--ink-2); min-width: 0; flex: none;
 }
 .cmp-series { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 3px 10px; color: var(--ink-2); min-width: 0; }
-.cmp-n { display: inline-flex; align-items: center; gap: 5px; min-width: 0; }
-.cmp-n b { min-width: 2ch; font-weight: var(--w-medium); color: var(--ink); }
+.cmp-n { display: inline-flex; align-items: center; gap: 4px; min-width: 0; line-height: 1; }
+.cmp-n b { font-weight: var(--w-medium); color: var(--ink); line-height: 1; }
 .cmp-n.is-before b { color: var(--ink-2); font-weight: var(--w-body); }
-.cmp-arr { text-align: center; color: var(--faint); font-size: var(--fs-micro); line-height: 1; }
+.cmp-n.is-clean b { color: var(--loc-ulq); }
+.cmp-unit { font-size: var(--fs-micro); color: var(--muted); font-weight: var(--w-body); margin-left: 1px; }
+.cmp-arr {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 14px; height: 14px; flex: none; color: var(--faint);
+}
+.cmp-arr-svg { display: block; }
 .cmp-n.is-after b { color: var(--ink); font-weight: var(--w-medium); }
 /* 右对齐标签列：净变化徽章等宽锁定右缘，新增P0 / 消P0 紧随左侧对齐成列。 */
 .cmp-row-end {
@@ -350,6 +363,8 @@ html[data-compare="1"] .compare-standalone-head .compare-top-count { margin-left
   color: var(--muted); font-size: var(--fs-micro); font-weight: var(--w-medium);
   line-height: 1.45; white-space: nowrap;
 }
+.compare-hr-slot { display: inline-flex; align-items: center; }
+.compare-hr-slot:empty { display: none; }
 .compare-side-dist { min-width: 0; }
 .cmp-sev-dist {
   display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap;
@@ -510,10 +525,13 @@ html[data-compare="1"] .compare-standalone-head .compare-top-count { margin-left
   width: 100%; max-width: 100%; max-height: clamp(260px, 48vh, 520px);
   overflow-y: auto; overflow-x: hidden; overscroll-behavior: auto;
 }
-.compare-side-row:not(.is-single) .msg.k-answer:not(.hist-a):not(.is-folded) .msg-body {
+.compare-side-row:not(.is-single) .msg.k-answer:not(.hist-a):not(.is-foldable) .msg-top {
+  margin-bottom: 4px;
+}
+.compare-side-row:not(.is-single) .msg.k-answer:not(.hist-a).is-foldable:not(.is-folded) .msg-body {
   padding: 0 14px 12px;
 }
-.compare-side-row:not(.is-single) .msg.k-answer:not(.hist-a):not(.is-folded) .msg-top {
+.compare-side-row:not(.is-single) .msg.k-answer:not(.hist-a).is-foldable:not(.is-folded) .msg-top {
   position: sticky; top: 0; z-index: 4; background: var(--lift);
   padding: 10px 14px 8px; margin: 0 -14px 6px; border-radius: 14px 14px 0 0;
   border-bottom: 1px solid color-mix(in oklab, var(--ink) 6%, transparent);
@@ -716,8 +734,12 @@ html[data-compare="1"] .compare-standalone-head .compare-top-count { margin-left
   display: flex; align-items: baseline; justify-content: space-between; gap: 10px; min-width: 0;
 }
 .compare-tl-pct {
+  display: inline-flex; align-items: baseline; gap: 5px;
   font-size: var(--fs-num-s); font-weight: var(--w-medium); letter-spacing: -0.02em; line-height: 1.1;
   color: var(--ink); white-space: nowrap;
+}
+.compare-tl-pct-k {
+  font-size: var(--fs-meta); font-weight: var(--w-body); letter-spacing: 0; color: var(--muted);
 }
 .compare-tl-pct.is-better { color: var(--accent); }
 .compare-tl-pct.is-worse { color: var(--sev-1); }
@@ -732,11 +754,11 @@ html[data-compare="1"] .compare-standalone-head .compare-top-count { margin-left
 .compare-tl-date { color: var(--muted); }
 .compare-tl-qcount { color: var(--faint); }
 
-/* 单节点时放大一级视觉重心 */
-.compare-tl.is-single .compare-tl-body { min-width: 224px; max-width: 280px; padding: 16px 20px; gap: 8px; }
-.compare-tl.is-single .compare-tl-name { font-size: var(--fs-num-s); }
-.compare-tl.is-single .compare-tl-pct { font-size: var(--fs-num-m); font-weight: var(--w-light); }
-.compare-tl.is-single .compare-tl-dot { width: 12px; height: 12px; }
+/* 单节点保持与多节点一致的克制字号比例，仅适度放宽留白与卡片宽度 */
+.compare-tl.is-single .compare-tl-body { min-width: 204px; max-width: 260px; padding: 14px 16px; gap: 6px; }
+.compare-tl.is-single .compare-tl-name { font-size: var(--fs-title); }
+.compare-tl.is-single .compare-tl-pct { font-size: var(--fs-num-s); font-weight: var(--w-medium); }
+.compare-tl.is-single .compare-tl-dot { width: 11px; height: 11px; }
 
 .compare-tl-stem {
   width: 1px; height: 34px;

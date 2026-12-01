@@ -252,11 +252,16 @@ class ABDetailTests(unittest.TestCase):
                 encoding="utf-8",
             )
             d1 = json.loads(builder.ensure(ROUND, "after-1").read_text(encoding="utf-8"))
+            self.assertTrue(d1["human_read"])
             self.assertEqual(d1["attribution"]["turns"][0]["summary"], "人话：ok")
             self.assertEqual(d1["attribution"]["problems"][0]["label"], "人话：标签甲")
             self.assertEqual(d1["attribution"]["problems"][0]["why"], "人话：r")
+            self.assertEqual(d1["raw_overlay"]["turns"]["0"], "ok")
+            self.assertEqual(d1["raw_overlay"]["problems"]["0"]["label"], "标签甲")
             # eq3 has no human_read row -> silent fallback to original text
             d3 = json.loads(builder.ensure(ROUND, "after-3").read_text(encoding="utf-8"))
+            self.assertFalse(d3["human_read"])
+            self.assertNotIn("raw_overlay", d3)
             self.assertEqual(d3["attribution"]["problems"][0]["label"], "标签丙")
 
     def test_turn_and_problem_index_backfill_and_missing_input(self):

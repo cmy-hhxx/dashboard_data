@@ -112,7 +112,11 @@ def _apply_human_read(detail: dict, hr_attr: dict | None) -> bool:
         return False
     da = detail["attribution"]
     applied = False
+    raw_overlay: dict = {}
+    raw_turns: dict[str, str] = {}
+    raw_probs: dict[str, dict[str, str]] = {}
     if (hr_attr.get("session_summary") or "").strip() and da.get("summary"):
+        raw_overlay["summary"] = da["summary"]
         da["summary"] = hr_attr["session_summary"]
         applied = True
 
@@ -120,23 +124,40 @@ def _apply_human_read(detail: dict, hr_attr: dict | None) -> bool:
     d_turns = da.get("turns") or []
     d_probs = da.get("problems") or []
     if len(hr_turns) == len(d_turns):
-        for dt_row, ht_row in zip(d_turns, hr_turns):
+        for tidx, (dt_row, ht_row) in enumerate(zip(d_turns, hr_turns)):
             if (ht_row.get("summary") or "").strip() and dt_row.get("summary"):
+                raw_turns[str(tidx)] = dt_row["summary"]
                 dt_row["summary"] = ht_row["summary"]
                 applied = True
             hp_list = ht_row.get("problem") or []
             dp_ids = dt_row.get("problems") or []
             if len(hp_list) == len(dp_ids):
                 for pid, hp in zip(dp_ids, hp_list):
-                    if 0 <= pid < len(d_probs) and hro._apply_problem_overlay(d_probs[pid], hp):
-                        applied = True
+                    if 0 <= pid < len(d_probs):
+                        bucket: dict[str, str] = {}
+                        if hro._apply_problem_overlay(d_probs[pid], hp, bucket):
+                            applied = True
+                            if bucket:
+                                raw_probs.setdefault(str(pid), {}).update(bucket)
 
     hr_sprobs = hr_attr.get("session_problem") or []
     d_sprob_ids = da.get("session_problems") or []
     if len(hr_sprobs) == len(d_sprob_ids):
         for pid, hp in zip(d_sprob_ids, hr_sprobs):
-            if 0 <= pid < len(d_probs) and hro._apply_problem_overlay(d_probs[pid], hp):
-                applied = True
+            if 0 <= pid < len(d_probs):
+                bucket = {}
+                if hro._apply_problem_overlay(d_probs[pid], hp, bucket):
+                    applied = True
+                    if bucket:
+                        raw_probs.setdefault(str(pid), {}).update(bucket)
+
+    if applied:
+        if raw_turns:
+            raw_overlay["turns"] = raw_turns
+        if raw_probs:
+            raw_overlay["problems"] = raw_probs
+        if raw_overlay:
+            detail["raw_overlay"] = raw_overlay
     return applied
 
 
@@ -702,9 +723,11 @@ class ABDetailBuilder:
                 or index["hr_by_hash"].get(shash)
                 or index["hr_by_eq"].get(str(eq))
             )
+        hr_applied = False
         if hr_ref:
             hr_attr = self._load(index, round_dir, hr_ref)
-            _apply_human_read(detail, hr_attr)
+            hr_applied = _apply_human_read(detail, hr_attr)
+        detail["human_read"] = bool(hr_applied)
 
         if total:
             build.debug(f"ab detail {round_id}/{side}-{eq}: cluster backfill {matched}/{total}")

@@ -149,6 +149,12 @@ class TestHumanReadOverlay(unittest.TestCase):
             # No extra UI flags injected
             self.assertNotIn("human_read", d_after)
             self.assertNotIn("orig", p0)
+            # Original raw texts preserved in raw_overlay for client-side flip
+            ro = d_after.get("raw_overlay") or {}
+            self.assertEqual(ro["turns"]["0"], "原版点评")
+            self.assertEqual(ro["problems"]["0"]["label"], "原版标题")
+            self.assertEqual(ro["problems"]["0"]["why"], "原版原因")
+            self.assertEqual(ro["compact"]["0"]["plans"]["0"], "原版规划")
             self.assertGreater(overlay.file_latest_ns(attr_rel), 0)
 
 

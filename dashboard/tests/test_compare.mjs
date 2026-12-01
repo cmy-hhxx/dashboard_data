@@ -5,7 +5,7 @@ import test from "node:test";
 // the other front-end tests (core.js reads location.search at import time).
 globalThis.location = { search: "" };
 globalThis.window = {};
-const { parseCompareURL, resolveCompareFace, pickRound, sortPairs, filterPairs, pairDiffKind, pairP0Kind, pairTurnKind, pairModelEntries, rowCountsHTML, severityCountsFromDetail, severityCountsFromRef, severityDistHTML, pagePairs, pairGaps, readyOf, detailReady, timelineModel, splitRoundTitle, timelinePlotHTML, roundEvalType, groupRoundsByTrack } =
+const { parseCompareURL, resolveCompareFace, pickRound, sortPairs, filterPairs, pairDiffKind, pairP0Kind, pairTurnKind, pairModelEntries, roundModelColumns, isSingleModelCompare, rowCountsHTML, severityCountsFromDetail, severityCountsFromRef, severityDistHTML, pagePairs, pairGaps, readyOf, detailReady, timelineModel, splitRoundTitle, timelinePlotHTML, roundEvalType, groupRoundsByTrack } =
   await import("../static/js/compare.js");
 
 const pair = (eq, before, after, q = `题目 ${eq}`) => ({ id: `t${eq}`, eq, q, before: { n: before, detail: "s1" }, after: after == null ? null : { n: after, detail: eq } });
@@ -290,4 +290,62 @@ test("severityCountsFromDetail and severityDistHTML render P0-P4 distribution in
 
   const fromArray = severityCountsFromRef({ sv: [0, 2, 1, 0, 3] });
   assert.deepEqual(fromArray, { P0: 0, P1: 2, P2: 1, P3: 0, P4: 3, total: 6, known: true });
+});
+
+test("roundModelColumns, rowCountsHTML and single-model filters match exact 1..N configured models", () => {
+  const singleRound = {
+    id: "ie_v1201",
+    eval_type: "internal_eval",
+    models: ["expert"],
+    before_label: "线上默认模型联调",
+    after_label: "",
+    eval_candidates: [{ key: "before", label: "线上默认模型联调", is_baseline: true, ready: true }],
+  };
+  const p1 = {
+    id: "t1", eq: 1, q: "Q1",
+    before: { n: 4, p0: 1, sev: "P0", detail: "before-1" },
+    after: null,
+    models: [{ key: "before", label: "线上默认模型联调", n: 4, p0: 1, sev: "P0", detail: "before-1" }],
+  };
+  const p2 = {
+    id: "t2", eq: 2, q: "Q2",
+    before: { n: 0, p0: 0, sev: "GOLD", detail: "before-2" },
+    after: null,
+    models: [{ key: "before", label: "线上默认模型联调", n: 0, p0: 0, sev: "GOLD", detail: "before-2" }],
+  };
+  assert.equal(isSingleModelCompare(singleRound, [p1, p2]), true);
+  assert.deepEqual(roundModelColumns(singleRound, p1).map((c) => [c.prefix, c.label]), [["b", "线上默认模型联调"]]);
+  const singleRow = rowCountsHTML(p1, singleRound);
+  assert.equal(singleRow.count, 1);
+  assert.match(singleRow.html, /class="cmp-single"/);
+  assert.match(singleRow.html, />4<\/b>/);
+  assert.deepEqual(filterPairs([p1, p2], "", "has-prob").map((p) => p.eq), [1]);
+  assert.deepEqual(filterPairs([p1, p2], "", "clean").map((p) => p.eq), [2]);
+  assert.deepEqual(filterPairs([p1, p2], "", "has-p0").map((p) => p.eq), [1]);
+
+  // 3 configured models yield exactly 3 columns
+  const threePair = {
+    id: "t3", eq: 3, q: "Q3",
+    models: [
+      { key: "before", label: "基线", n: 5, detail: "before-3" },
+      { key: "after", label: "候选A", n: 2, detail: "after-3" },
+      { key: "candidate_model_3", label: "候选B", n: 1, detail: "candidate_model_3-3" },
+    ],
+  };
+  assert.deepEqual(roundModelColumns({ models: ["expert"] }, threePair).map((c) => [c.prefix, c.label]), [
+    ["b", "基线"],
+    ["a", "候选A"],
+    ["m2", "候选B"],
+  ]);
+
+  // Two-model row renders centered inline SVG arrow
+  const twoRow = rowCountsHTML({ before: { n: 0 }, after: { n: 9 } });
+  assert.match(twoRow.html, /class="cmp-arr-svg"/);
+
+  // Single-node timeline splits 通过率 prefix from percentage figure
+  const tlHtml = timelinePlotHTML(timelineModel([{
+    id: "ie_v1201", label: "v1201", eval_type: "internal_eval", released_at: "2026-12-01",
+    sides: { before: { traces: 9, problem_traces: 6, hits: 9 }, after: null },
+  }], 1200));
+  assert.match(tlHtml, /class="compare-tl-pct-k">通过率<\/small> 33\.3%/);
 });

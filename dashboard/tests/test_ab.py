@@ -194,6 +194,16 @@ class PayloadTests(unittest.TestCase):
         self.assertEqual([ref["pair"] for ref in refs["before"]], ["both"])
         self.assertEqual([ref["pair"] for ref in refs["after"]], ["both"])
 
+        # Single-model mode (require_both=False) retains openable baseline pairs
+        single_pairs = [
+            {"id": "only-b", "before": {"detail": "before-1"}, "after": None},
+            {"id": "missing", "before": {"detail": None}, "after": None},
+        ]
+        single_refs = {"before": [{"pair": "only-b"}, {"pair": "missing"}], "after": []}
+        ab_test._paired_only(single_pairs, single_refs, require_both=False)
+        self.assertEqual([p["id"] for p in single_pairs], ["only-b"])
+        self.assertEqual([r["pair"] for r in single_refs["before"]], ["only-b"])
+
     def test_no_ab_directory_means_no_payload(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

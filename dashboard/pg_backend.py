@@ -31,14 +31,14 @@ import build
 import json_compat as json
 from daytime import iso_now, local_day
 
-PG_BACKEND_VERSION = "2026-12-01.1"
+PG_BACKEND_VERSION = "2026-12-01.2"
 AB_EVAL_TYPE_LABELS: dict[str, str] = {
     "rsi": "RSI迭代评测",
     "internal_eval": "训练中评测",
 }
 _TERMINAL_AB_STATUSES = frozenset({"succeeded", "completed_with_errors", "failed", "cancelled"})
 SLUG_RE = re.compile(r"^[0-9a-f]{10}$")
-AB_REF_RE = re.compile(r"^(?:(before|after|candidate_model_\d+)-)?(\d+)$")
+AB_REF_RE = re.compile(r"^(?:([A-Za-z][A-Za-z0-9_]*)-)?(\d+)$")
 FS_CLOCK_SLACK_NS = 20_000_000
 
 _COMPACT_OVERLAY_MAP = (
@@ -243,9 +243,15 @@ def _overlay_pg_human_read_detail(
 ) -> bool:
     """Apply delta-only PG human_read translations over a built dashboard detail dict."""
     applied = False
+    raw_overlay: dict[str, Any] = {}
+    raw_turns: dict[str, str] = {}
+    raw_probs: dict[str, dict[str, str]] = {}
+    raw_compact: dict[str, dict[str, dict[str, str]]] = {}
+
     if isinstance(hr_attr_delta, dict) and isinstance(detail.get("attribution"), dict):
         da = detail["attribution"]
         if (hr_attr_delta.get("session_summary") or "").strip() and da.get("summary"):
+            raw_overlay["summary"] = da["summary"]
             da["summary"] = hr_attr_delta["session_summary"]
             applied = True
         d_turns = da.get("turns") or []
@@ -258,6 +264,7 @@ def _overlay_pg_human_read_detail(
                 continue
             dt_row = d_turns[tidx]
             if (ht_row.get("summary") or "").strip() and dt_row.get("summary"):
+                raw_turns[str(tidx)] = dt_row["summary"]
                 dt_row["summary"] = ht_row["summary"]
                 applied = True
             hp_list = ht_row.get("problem") or []
@@ -266,6 +273,7 @@ def _overlay_pg_human_read_detail(
                 for pid, hp in zip(dp_ids, hp_list):
                     if 0 <= pid < len(d_probs) and isinstance(hp, dict):
                         dp = d_probs[pid]
+                        bucket: dict[str, str] = {}
                         for d_key, h_key in (
                             ("label", "label"),
                             ("ph", "problem_phenomena"),
@@ -274,14 +282,18 @@ def _overlay_pg_human_read_detail(
                         ):
                             nv = (hp.get(h_key) or "").strip()
                             if nv and dp.get(d_key):
+                                bucket.setdefault(d_key, dp[d_key])
                                 dp[d_key] = nv
                                 applied = True
+                        if bucket:
+                            raw_probs.setdefault(str(pid), {}).update(bucket)
         hr_sprobs = hr_attr_delta.get("session_problem") or []
         d_sprob_ids = da.get("session_problems") or []
         if len(hr_sprobs) == len(d_sprob_ids):
             for pid, hp in zip(d_sprob_ids, hr_sprobs):
                 if 0 <= pid < len(d_probs) and isinstance(hp, dict):
                     dp = d_probs[pid]
+                    bucket = {}
                     for d_key, h_key in (
                         ("label", "label"),
                         ("ph", "problem_phenomena"),
@@ -290,8 +302,11 @@ def _overlay_pg_human_read_detail(
                     ):
                         nv = (hp.get(h_key) or "").strip()
                         if nv and dp.get(d_key):
+                            bucket.setdefault(d_key, dp[d_key])
                             dp[d_key] = nv
                             applied = True
+                    if bucket:
+                        raw_probs.setdefault(str(pid), {}).update(bucket)
 
     if isinstance(hr_comp_delta, dict) and isinstance(detail.get("compact"), dict):
         d_cturns = detail["compact"].get("turns") or []
@@ -306,10 +321,21 @@ def _overlay_pg_human_read_detail(
                 d_items = d_ct.get(d_key) or []
                 h_texts = h_ct.get(h_key) or []
                 if len(d_items) == len(h_texts) and d_items:
-                    for d_it, h_txt in zip(d_items, h_texts):
+                    for idx, (d_it, h_txt) in enumerate(zip(d_items, h_texts)):
                         if isinstance(h_txt, str) and h_txt.strip() and d_it.get("c"):
+                            raw_compact.setdefault(str(tidx), {}).setdefault(d_key, {})[str(idx)] = d_it["c"]
                             d_it["c"] = h_txt.strip()
                             applied = True
+
+    if applied:
+        if raw_turns:
+            raw_overlay["turns"] = raw_turns
+        if raw_probs:
+            raw_overlay["problems"] = raw_probs
+        if raw_compact:
+            raw_overlay["compact"] = raw_compact
+        if raw_overlay:
+            detail["raw_overlay"] = raw_overlay
     return applied
 
 
@@ -556,12 +582,44 @@ def _build_pg_ab_payload(
             """,
             (rid,),
         ).fetchall()
-        before_cand = next((c for c in cands if c["is_baseline"]), cands[0] if cands else None)
-        after_cand = next(
-            (c for c in cands if c["source_mode"] in ("live", "slice") and (not before_cand or c["candidate_id"] != before_cand["candidate_id"])),
-            None,
+        eval_cands = sorted(
+            [c for c in cands if c["source_mode"] in ("live", "slice")],
+            key=lambda c: (0 if c["is_baseline"] else 1, int(c["candidate_idx"])),
         )
+        before_cand = eval_cands[0] if eval_cands else (cands[0] if cands else None)
+        after_cand = eval_cands[1] if len(eval_cands) >= 2 else None
         gpt_cand = next((c for c in cands if c["source_mode"] == "answer_only"), None)
+
+        used_side_keys: set[str] = set()
+        cand_specs: list[dict[str, Any]] = []
+        for c_pos, c in enumerate(eval_cands):
+            if c_pos == 0:
+                s_key = "before"
+                c_label = str(lmeta.get("before_label") or c["description"] or ab_test.SIDE_LABEL["before"])
+            elif c_pos == 1:
+                s_key = "after"
+                c_label = str(lmeta.get("after_label") or c["description"] or ab_test.SIDE_LABEL["after"])
+            else:
+                raw_ck = str(c["candidate_key"] or "").strip()
+                s_key = raw_ck if (re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", raw_ck) and raw_ck not in used_side_keys) else f"cand_{int(c['candidate_idx'])}"
+                c_label = str(c["description"] or raw_ck or f"模型 {c_pos + 1}")
+            used_side_keys.add(s_key)
+            cand_specs.append({
+                "pos": c_pos,
+                "key": s_key,
+                "candidate_id": int(c["candidate_id"]),
+                "candidate_idx": int(c["candidate_idx"]),
+                "candidate_key": str(c["candidate_key"] or ""),
+                "label": c_label,
+                "is_baseline": bool(c["is_baseline"]) or c_pos == 0,
+                "source_mode": str(c["source_mode"] or ""),
+                "eval_count": 0,
+                "problem_traces": 0,
+                "counter": Counter(),
+                "matrix": Counter(),
+                "scene": Counter(),
+                "refs": [],
+            })
 
         targets = conn.execute(
             """
@@ -723,6 +781,48 @@ def _build_pg_ab_payload(
                 "p0": a_p0,
             } if (a_eval or a_status_str in ("failed", "pending")) else None
 
+            pair_models: list[dict[str, Any]] = []
+            for spec in cand_specs:
+                cc_row = cases_by_cand_eq.get((spec["candidate_id"], eq))
+                c_eval = _is_eval(cc_row)
+                c_paths = paths_by_case.get(int(cc_row["case_id"]), []) if cc_row else []
+                c_sev = str(cc_row["max_severity"] or "") if cc_row else ""
+                c_p0 = (int(cc_row["p0_cnt"] or 0) or (1 if c_sev.upper() == "P0" else 0)) if cc_row else 0
+                c_detail = f"{spec['key']}-{eq}" if (c_eval and _has_detail(cc_row)) else None
+                if c_eval:
+                    spec["eval_count"] += 1
+                    spec["scene"][(task, sub)] += 1
+                    if c_paths:
+                        spec["problem_traces"] += 1
+                        spec["refs"].append({
+                            "trace": (cc_row["trace_id"] if cc_row and cc_row["trace_id"] else trace),
+                            "pair": trace,
+                            "eq": eq,
+                            "q": ab_test._clip(q, 160),
+                            "detail": c_detail,
+                            "model": model_short,
+                            "task": task,
+                            "sub": sub,
+                            "paths": c_paths,
+                        })
+                    for p in c_paths:
+                        spec["counter"][p] += 1
+                        spec["matrix"][(task, sub, p)] += 1
+                pair_models.append({
+                    "key": spec["key"],
+                    "candidate_key": spec["candidate_key"],
+                    "label": spec["label"],
+                    "is_baseline": spec["is_baseline"],
+                    "trace": (cc_row["trace_id"] if cc_row and cc_row["trace_id"] else trace),
+                    "model": model_short,
+                    "detail": c_detail,
+                    "n": len(c_paths) if c_eval else None,
+                    "paths": c_paths,
+                    "status": str(cc_row["status"]) if cc_row else "missing",
+                    "sev": c_sev,
+                    "p0": c_p0,
+                })
+
             raw_turn = str(t["turn_type"] or tex.get("turn_type") or tex.get("turn") or "").strip().lower()
             sess_rnd = t["session_round"] or tex.get("session_round")
             if raw_turn in ("single", "multi"):
@@ -734,7 +834,7 @@ def _build_pg_ab_payload(
             else:
                 turn_kind = ""
 
-            pairs.append({
+            pair_entry: dict[str, Any] = {
                 "id": trace,
                 "eq": eq,
                 "q": ab_test._clip(q, 160),
@@ -743,7 +843,10 @@ def _build_pg_ab_payload(
                 "turn": turn_kind,
                 "before": before_obj,
                 "after": after_obj,
-            })
+            }
+            if pair_models:
+                pair_entry["models"] = pair_models
+            pairs.append(pair_entry)
 
             if b_eval and b_paths:
                 before_refs.append({
@@ -798,15 +901,27 @@ def _build_pg_ab_payload(
             active_before_traces = before_evaluated_count
             active_before_problem = before_only_problem
 
-        ab_test._paired_only(pairs, {"before": before_refs, "after": after_refs})
+        extra_specs = [s for s in cand_specs if s["pos"] >= 2]
+        sample_refs_map: dict[str, list[dict[str, Any]]] = {"before": before_refs, "after": after_refs}
+        for spec in extra_specs:
+            sample_refs_map[spec["key"]] = spec["refs"]
+        ab_test._paired_only(
+            pairs,
+            sample_refs_map,
+            require_both=(len(cand_specs) == 2 and after_available),
+        )
 
         names = _read_ab_leaf_names(
             data_root,
             [str(c["cluster_rel_dir"] or "") for c in cands if c["cluster_rel_dir"]],
             fallback_names,
         )
-        leaves = [
-            {
+        all_leaf_paths = set(active_before) | set(common_after)
+        for spec in extra_specs:
+            all_leaf_paths |= set(spec["counter"])
+        leaves = []
+        for path in sorted(all_leaf_paths, key=ab_test.node_order):
+            leaf_doc: dict[str, Any] = {
                 "id": path,
                 "name": names.get(path) or path,
                 "before": active_before.get(path, 0),
@@ -816,14 +931,16 @@ def _build_pg_ab_payload(
                 "source_before": {},
                 "source_after": {},
             }
-            for path in sorted(set(active_before) | set(common_after), key=ab_test.node_order)
-        ]
+            for spec in extra_specs:
+                leaf_doc[spec["key"]] = spec["counter"].get(path, 0) if spec["eval_count"] > 0 else None
+            leaves.append(leaf_doc)
 
         run_status = str(rr["status"] or "succeeded")
         in_progress = run_status not in _TERMINAL_AB_STATUSES
-        if run_status == "cancelled" and before_evaluated_count == 0 and after_evaluated_count == 0:
+        any_evaluated = before_evaluated_count > 0 or after_evaluated_count > 0 or any(s["eval_count"] > 0 for s in extra_specs)
+        if run_status == "cancelled" and not any_evaluated:
             continue
-        if in_progress and before_evaluated_count == 0 and after_evaluated_count == 0:
+        if in_progress and not any_evaluated:
             continue
 
         eval_type = str(rr.get("eval_type") or extra.get("eval_type") or "rsi").strip().lower() or "rsi"
@@ -836,6 +953,75 @@ def _build_pg_ab_payload(
         label = str(lmeta.get("label") or rr["title"] or f"v{short_ver}")
         sorted_dates = sorted(dates_set)
         common_scenes = Counter((task, sub) for task, sub, _b, _a in common_rows)
+
+        sides_doc: dict[str, Any] = {
+            "before": {
+                "traces": active_before_traces,
+                "hits": sum(active_before.values()),
+                "problem_traces": active_before_problem,
+            },
+            "after": ({
+                "traces": len(common_rows),
+                "hits": sum(common_after.values()),
+                "problem_traces": common_after_problem,
+            } if after_available else None),
+        }
+        matrix_doc: dict[str, Any] = {
+            "before": ab_test.matrix_rows(active_before_matrix, active_before_scene) if before_evaluated_count else [],
+            "after": ab_test.matrix_rows(common_after_matrix, common_after_scene) if after_available else None,
+        }
+        nodes_doc = ab_test.tree_nodes(active_before, common_after, names, after_available)
+        if extra_specs:
+            nodes_by_id = {n["id"]: n for n in nodes_doc}
+            for spec in extra_specs:
+                sk = spec["key"]
+                if spec["eval_count"] > 0:
+                    sides_doc[sk] = {
+                        "traces": spec["eval_count"],
+                        "hits": sum(spec["counter"].values()),
+                        "problem_traces": spec["problem_traces"],
+                    }
+                    matrix_doc[sk] = ab_test.matrix_rows(spec["matrix"], spec["scene"])
+                    extra_nodes = ab_test.tree_nodes(spec["counter"], Counter(), names, False)
+                    for en in extra_nodes:
+                        existing = nodes_by_id.get(en["id"])
+                        if existing is None:
+                            new_n = {
+                                "id": en["id"],
+                                "parent": en["parent"],
+                                "depth": en["depth"],
+                                "name": en["name"],
+                                "before": 0,
+                                "after": 0 if after_available else None,
+                                sk: en["before"],
+                            }
+                            nodes_doc.append(new_n)
+                            nodes_by_id[en["id"]] = new_n
+                        else:
+                            existing[sk] = en["before"]
+                    for n in nodes_doc:
+                        n.setdefault(sk, 0)
+                else:
+                    sides_doc[sk] = None
+                    matrix_doc[sk] = None
+            nodes_doc.sort(key=lambda n: ab_test.node_order(n["id"]))
+
+        eval_candidates_doc = []
+        for spec in cand_specs:
+            sk = spec["key"]
+            side_info = sides_doc.get(sk)
+            eval_candidates_doc.append({
+                "key": sk,
+                "candidate_key": spec["candidate_key"],
+                "idx": spec["candidate_idx"],
+                "label": spec["label"],
+                "is_baseline": spec["is_baseline"],
+                "source_mode": spec["source_mode"],
+                "ready": bool(side_info),
+                "traces": int(side_info["traces"]) if side_info else 0,
+                "hits": int(side_info["hits"]) if side_info else 0,
+                "problem_traces": int(side_info["problem_traces"]) if side_info else 0,
+            })
 
         round_doc: dict[str, Any] = {
             "id": round_key,
@@ -853,7 +1039,7 @@ def _build_pg_ab_payload(
             "released_at": rel_str,
             "release_label": lmeta.get("label") if isinstance(lmeta.get("label"), str) else None,
             "before_label": str(lmeta.get("before_label") or (before_cand["description"] if before_cand else ab_test.SIDE_LABEL["before"])),
-            "after_label": str(lmeta.get("after_label") or (after_cand["description"] if after_cand else ab_test.SIDE_LABEL["after"])),
+            "after_label": str(lmeta.get("after_label") or (after_cand["description"] if after_cand else "")),
             "generated_at": lmeta.get("generated_at") or lstats.get("generated_at") or _iso_dt(rr["finished_at"]),
             "targets": int(rr["tier_size"] or rr["actual_count"] or rr["requested_count"] or len(targets)),
             "models": [model_short] if model_short else [],
@@ -862,18 +1048,8 @@ def _build_pg_ab_payload(
             "sources": [[k, v] for k, v in sorted(sources_cnt.items(), key=lambda kv: -kv[1])],
             "dates": [sorted_dates[0], sorted_dates[-1]] if sorted_dates else [],
             "verify": verify_map,
-            "sides": {
-                "before": {
-                    "traces": active_before_traces,
-                    "hits": sum(active_before.values()),
-                    "problem_traces": active_before_problem,
-                },
-                "after": ({
-                    "traces": len(common_rows),
-                    "hits": sum(common_after.values()),
-                    "problem_traces": common_after_problem,
-                } if after_available else None),
-            },
+            "sides": sides_doc,
+            "eval_candidates": eval_candidates_doc,
             "candidates": [
                 {
                     "idx": int(c["candidate_idx"]),
@@ -885,7 +1061,7 @@ def _build_pg_ab_payload(
                 for c in cands
             ],
             "leaves": leaves,
-            "sample_refs": {"before": before_refs, "after": after_refs},
+            "sample_refs": sample_refs_map,
             "fixed": {
                 "total": int(rr["tier_size"] or rr["actual_count"] or len(targets)),
                 "before": before_evaluated_count,
@@ -898,11 +1074,8 @@ def _build_pg_ab_payload(
                 "rows": common_rows,
             },
             "pairs": pairs,
-            "matrix": {
-                "before": ab_test.matrix_rows(active_before_matrix, active_before_scene) if before_evaluated_count else [],
-                "after": ab_test.matrix_rows(common_after_matrix, common_after_scene) if after_available else None,
-            },
-            "nodes": ab_test.tree_nodes(active_before, common_after, names, after_available),
+            "matrix": matrix_doc,
+            "nodes": nodes_doc,
         }
 
         if gpt_cand is not None:
@@ -2518,7 +2691,7 @@ class PGDetailBuilder:
 
 # --------------------------------------------------------------------------- PG AB Detail Builder
 
-_AB_DETAIL_SCHEMA_VERSION = 2
+_AB_DETAIL_SCHEMA_VERSION = 3
 
 
 def _extract_history_turns(history_messages: Any, current_question: str = "") -> list[dict[str, str]]:
@@ -2623,6 +2796,9 @@ class PGABDetailBuilder:
                 elif side == "after":
                     cand_where = "(NOT c.is_baseline AND c.source_mode IN ('live', 'slice'))"
                     cand_params = (round_id, eq)
+                elif side.startswith("cand_") and side[5:].isdigit():
+                    cand_where = "c.candidate_idx = %s"
+                    cand_params = (round_id, eq, int(side[5:]))
                 else:
                     cand_where = "c.candidate_key = %s"
                     cand_params = (round_id, eq, side)
@@ -2655,21 +2831,30 @@ class PGABDetailBuilder:
                 if not row:
                     return None
 
-                # Zero-copy slice fallback to daily packs when AB case links directly to daily rows
+                # Zero-copy slice fallback to daily packs & human_read overlays when AB case links to daily rows
                 in_ptr = (row["in_path"], row["input_offset"], row["input_len"])
                 attr_ptr = (row["attr_path"], row["attr_offset"], row["attr_len"])
                 comp_ptr = (row["comp_path"], row["compact_offset"], row["compact_len"])
-                if not attr_ptr[0] and row["linked_output_id"]:
+                hr_attr_ptr = (row["hr_path"], row["hr_offset"], row["hr_len"])
+                hr_comp_ptr: tuple[Any, Any, Any] = (None, None, None)
+                hr_extra_upd_ns = 0
+                if row["linked_output_id"] and (not attr_ptr[0] or not hr_attr_ptr[0]):
                     drow = conn.execute(
                         """
                         SELECT ipf.rel_path AS in_path, i.input_offset, i.input_len,
                                apf.rel_path AS attr_path, o.attr_offset, o.attr_len,
-                               cpf.rel_path AS comp_path, o.compact_offset, o.compact_len
+                               cpf.rel_path AS comp_path, o.compact_offset, o.compact_len,
+                               hra.updated_at AS hra_upd, hrapf.rel_path AS hra_path, hra.hr_offset AS hra_off, hra.hr_len AS hra_len,
+                               hrc.updated_at AS hrc_upd, hrcpf.rel_path AS hrc_path, hrc.hr_offset AS hrc_off, hrc.hr_len AS hrc_len
                         FROM public.eval_outputs o
                         JOIN public.eval_inputs i ON i.input_id = o.input_id
                         LEFT JOIN public.pack_files ipf ON ipf.file_id = i.input_file_id
                         LEFT JOIN public.pack_files apf ON apf.file_id = o.attr_file_id
                         LEFT JOIN public.pack_files cpf ON cpf.file_id = o.compact_file_id
+                        LEFT JOIN public.human_read_overlays hra ON hra.output_id = o.output_id AND hra.target_kind = 'attribution' AND hra.status = 'done'
+                        LEFT JOIN public.pack_files hrapf ON hrapf.file_id = hra.hr_file_id
+                        LEFT JOIN public.human_read_overlays hrc ON hrc.output_id = o.output_id AND hrc.target_kind = 'compact' AND hrc.status = 'done'
+                        LEFT JOIN public.pack_files hrcpf ON hrcpf.file_id = hrc.hr_file_id
                         WHERE o.output_id = %s
                         """,
                         (row["linked_output_id"],),
@@ -2677,9 +2862,15 @@ class PGABDetailBuilder:
                     if drow:
                         if not in_ptr[0]:
                             in_ptr = (drow["in_path"], drow["input_offset"], drow["input_len"])
-                        attr_ptr = (drow["attr_path"], drow["attr_offset"], drow["attr_len"])
+                        if not attr_ptr[0]:
+                            attr_ptr = (drow["attr_path"], drow["attr_offset"], drow["attr_len"])
                         if not comp_ptr[0]:
                             comp_ptr = (drow["comp_path"], drow["compact_offset"], drow["compact_len"])
+                        if not hr_attr_ptr[0] and drow["hra_path"] and drow["hra_len"]:
+                            hr_attr_ptr = (drow["hra_path"], drow["hra_off"], drow["hra_len"])
+                        if drow["hrc_path"] and drow["hrc_len"]:
+                            hr_comp_ptr = (drow["hrc_path"], drow["hrc_off"], drow["hrc_len"])
+                        hr_extra_upd_ns = max(_dt_to_ns(drow.get("hra_upd")), _dt_to_ns(drow.get("hrc_upd")))
                 if not attr_ptr[0]:
                     return None
 
@@ -2696,7 +2887,7 @@ class PGABDetailBuilder:
                     ).fetchall()
                 ]
 
-            need_ns = _dt_to_ns(row["updated_at"])
+            need_ns = max(_dt_to_ns(row["updated_at"]), hr_extra_upd_ns)
             try:
                 if path.stat().st_mtime_ns >= need_ns - FS_CLOCK_SLACK_NS and _has_ab_detail_schema(path):
                     build.ensure_detail_gz(path)
@@ -2708,7 +2899,8 @@ class PGABDetailBuilder:
             attr = self._pread_json(root / attr_ptr[0], int(attr_ptr[1]), int(attr_ptr[2]))
             inp = self._pread_json(root / in_ptr[0], int(in_ptr[1]), int(in_ptr[2])) if in_ptr[0] and in_ptr[2] else None
             comp = self._pread_json(root / comp_ptr[0], int(comp_ptr[1]), int(comp_ptr[2])) if comp_ptr[0] and comp_ptr[2] else None
-            hr_delta = self._pread_json(root / row["hr_path"], int(row["hr_offset"]), int(row["hr_len"])) if row["hr_path"] and row["hr_len"] else None
+            hr_delta = self._pread_json(root / hr_attr_ptr[0], int(hr_attr_ptr[1]), int(hr_attr_ptr[2])) if hr_attr_ptr[0] and hr_attr_ptr[2] else None
+            hr_comp = self._pread_json(root / hr_comp_ptr[0], int(hr_comp_ptr[1]), int(hr_comp_ptr[2])) if hr_comp_ptr[0] and hr_comp_ptr[2] else None
 
             smeta = attr.get("session_meta") or {}
             imeta = (inp or {}).get("meta") or {}
@@ -2726,8 +2918,10 @@ class PGABDetailBuilder:
             }
             detail, _, _ = build.build_sample(pair, inp, attr, comp, {}, Counter())
             _attach_pg_problem_clusters(detail, probs)
-            if hr_delta:
-                _overlay_pg_human_read_detail(detail, hr_delta, None)
+            hr_applied = False
+            if hr_delta or hr_comp:
+                hr_applied = _overlay_pg_human_read_detail(detail, hr_delta, hr_comp)
+            detail["human_read"] = bool(hr_applied)
 
             target_trace = str(row["source_trace_id"] or "")
             side_trace = str(row["side_trace_id"] or "")

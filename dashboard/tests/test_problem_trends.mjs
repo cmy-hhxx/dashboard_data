@@ -7,7 +7,7 @@ globalThis.window = {};
 const { buildProblemTrendModel, problemRateValues, problemKlineRows, problemKlineSpec, mountProblemTrends } = await import("../static/js/problem_trends.js");
 const { buildDailyTopModel, buildHeatPages, dailyTopHTML, dayModalHTML, mountDailyTop, resolveDailyTip } = await import("../static/js/daily_top.js");
 const { traceSeverityModel, traceShares } = await import("../static/js/trace_analysis.js");
-const { abComparisonHTML, abRoundsHTML, mountAB, metricValue, metricTip } = await import("../static/js/abtest.js");
+const { abComparisonHTML, abRoundsHTML, mountAB, metricValue, metricTip, configuredSides, isSingleModelRound } = await import("../static/js/abtest.js");
 const { trendSampleCandidates, trendSampleProblems, traceSampleRefs, abTrendSampleRefs, abLeafRefs, resolveABSamples } = await import("../static/js/trend_samples.js");
 
 const cell = (date, node, count, hits) => [date, 0, node, 0, 0, 0, 0, count, 0, 0, 0, 0, hits, 0, 0, hits];
@@ -544,4 +544,81 @@ test("daily top model computes top 10 most frequent and top 10 most dropped prob
   clickedHandler({ target: { closest: (sel) => (sel === "[data-daily-zoom]" ? zoomTarget : null) } });
   assert.equal(state.dailyZoom, true);
   assert.equal(zoomTarget.attrs["aria-pressed"], "true");
+});
+
+test("AB overview adapts to exact 1-model and 3-model configured training evals", () => {
+  const singleRnd = {
+    id: "ie_single",
+    label: "v1201",
+    before_label: "线上默认模型联调",
+    after_label: "",
+    eval_candidates: [{ key: "before", label: "线上默认模型联调", is_baseline: true, ready: true, traces: 9, problem_traces: 6, hits: 9 }],
+    sides: { before: { traces: 9, problem_traces: 6, hits: 9 }, after: null },
+    leaves: [
+      { id: "S1.M1.1", name: "请求偏差", before: 5, after: null },
+      { id: "S9.M2.1", name: "计算错误", before: 4, after: null },
+    ],
+    matrix: { before: [["未接入分类体系", "", [["S1.M1.1", 5], ["S9.M2.1", 4]], 9]], after: null },
+    nodes: [
+      { id: "S1", parent: null, name: "取数规划", before: 5, after: null },
+      { id: "S9", parent: null, name: "答案合成", before: 4, after: null },
+    ],
+  };
+  assert.equal(isSingleModelRound(singleRnd), true);
+  assert.equal(configuredSides(singleRnd).length, 1);
+
+  const host = {
+    innerHTML: "",
+    getBoundingClientRect: () => ({ width: 720 }),
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    addEventListener() {},
+  };
+  const previousWindow = globalThis.window;
+  const previousRAF = globalThis.requestAnimationFrame;
+  globalThis.window = { addEventListener() {} };
+  globalThis.requestAnimationFrame = () => 0;
+  try {
+    mountAB(host, { rounds: [singleRnd] }, { round: 0 }, {}, null, {});
+    assert.match(host.innerHTML, /ab-single-model[^>]*>线上默认模型联调</);
+    assert.doesNotMatch(host.innerHTML, /优化后/);
+    assert.doesNotMatch(host.innerHTML, /待复测/);
+    assert.match(host.innerHTML, /评测概览/);
+    assert.match(host.innerHTML, /通过率/);
+    assert.match(host.innerHTML, /33\.3%/);
+    assert.match(host.innerHTML, /问题排行/);
+    assert.match(host.innerHTML, /请求偏差/);
+
+    // 3 configured models show all 3 models in orbit switcher and comparison target selector
+    const threeRnd = {
+      id: "ie_three",
+      label: "v1202",
+      eval_candidates: [
+        { key: "before", label: "线上基线", is_baseline: true, ready: true },
+        { key: "after", label: "实验A", is_baseline: false, ready: true },
+        { key: "candidate_model_3", label: "实验B", is_baseline: false, ready: true },
+      ],
+      sides: {
+        before: { traces: 10, problem_traces: 6, hits: 10 },
+        after: { traces: 10, problem_traces: 4, hits: 6 },
+        candidate_model_3: { traces: 10, problem_traces: 2, hits: 3 },
+      },
+      leaves: [{ id: "S1.M1.1", name: "请求偏差", before: 10, after: 6, candidate_model_3: 3 }],
+      matrix: {
+        before: [["未接入分类体系", "", [["S1.M1.1", 10]], 10]],
+        after: [["未接入分类体系", "", [["S1.M1.1", 6]], 10]],
+        candidate_model_3: [["未接入分类体系", "", [["S1.M1.1", 3]], 10]],
+      },
+      nodes: [{ id: "S1", parent: null, name: "取数规划", before: 10, after: 6, candidate_model_3: 3 }],
+    };
+    assert.equal(configuredSides(threeRnd).length, 3);
+    mountAB(host, { rounds: [threeRnd] }, { round: 0 }, {}, null, {});
+    assert.match(host.innerHTML, /data-value="before"[^>]*>线上基线</);
+    assert.match(host.innerHTML, /data-value="after"[^>]*>实验A</);
+    assert.match(host.innerHTML, /data-value="candidate_model_3"[^>]*>实验B</);
+    assert.match(host.innerHTML, /data-act="abcompare" data-side="candidate_model_3"/);
+  } finally {
+    globalThis.window = previousWindow;
+    globalThis.requestAnimationFrame = previousRAF;
+  }
 });

@@ -15,7 +15,53 @@ import { createKlineChart } from "./kline_chart.js";
 import { trendSampleFrame, abTrendSampleRefs, abLeafRefs } from "./trend_samples.js";
 
 const SIDES = ["before", "after"];
-const sideLabel = (rnd, side) => (side === "before" ? rnd?.before_label : rnd?.after_label) || (side === "before" ? "优化前" : "优化后");
+const FALLBACK_SIDE_LABEL = { before: "优化前", after: "优化后" };
+
+export function configuredSides(rnd) {
+  if (Array.isArray(rnd?.eval_candidates) && rnd.eval_candidates.length) {
+    return rnd.eval_candidates.map((c, idx) => {
+      const key = String(c.key || (idx === 0 ? "before" : idx === 1 ? "after" : `cand_${c.idx ?? idx + 1}`));
+      return {
+        key,
+        label: String(c.label || c.description || FALLBACK_SIDE_LABEL[key] || `模型 ${idx + 1}`),
+        is_baseline: Boolean(c.is_baseline) || idx === 0,
+        ready: Boolean(rnd.sides?.[key]) || Boolean(c.ready),
+      };
+    });
+  }
+  if (Array.isArray(rnd?.candidates)) {
+    const evalCands = rnd.candidates.filter((c) => c && c.source_mode !== "answer_only");
+    if (evalCands.length) {
+      const ordered = evalCands.slice().sort((a, b) => (a.is_baseline ? 0 : 1) - (b.is_baseline ? 0 : 1) || Number(a.idx || 0) - Number(b.idx || 0));
+      return ordered.map((c, idx) => {
+        const key = idx === 0 ? "before" : idx === 1 ? "after" : (String(c.key || "").trim() || `cand_${c.idx ?? idx + 1}`);
+        const fallback = idx === 0 ? (rnd.before_label || FALLBACK_SIDE_LABEL.before) : idx === 1 ? (rnd.after_label || FALLBACK_SIDE_LABEL.after) : `模型 ${idx + 1}`;
+        return {
+          key,
+          label: String((idx === 0 ? rnd.before_label : idx === 1 ? rnd.after_label : "") || c.description || fallback),
+          is_baseline: Boolean(c.is_baseline) || idx === 0,
+          ready: Boolean(rnd.sides?.[key]),
+        };
+      });
+    }
+  }
+  return SIDES.map((key, idx) => ({
+    key,
+    label: String((key === "before" ? rnd?.before_label : rnd?.after_label) || FALLBACK_SIDE_LABEL[key]),
+    is_baseline: idx === 0,
+    ready: Boolean(rnd?.sides?.[key]),
+  }));
+}
+
+export const isSingleModelRound = (rnd) => configuredSides(rnd).length === 1;
+
+const sideLabel = (rnd, side) => {
+  const hit = configuredSides(rnd).find((c) => c.key === side);
+  if (hit?.label) return hit.label;
+  return (side === "before" ? rnd?.before_label : side === "after" ? rnd?.after_label : "")
+    || FALLBACK_SIDE_LABEL[side]
+    || String(side || "");
+};
 const METRICS = [["paired", "同题变化"]];
 const METRIC_LABEL = { paired: "同题变化", before: "优化前", after: "优化后" };
 const TREND_LABEL = METRIC_LABEL;
@@ -39,6 +85,7 @@ const signed = (v) => (v > 0 ? `+${fmt(v)}` : v < 0 ? `−${fmt(-v)}` : "0");
 const sumOf = (list) => list.reduce((s, v) => s + num(v), 0);
 const pathRelated = (a, b) => a === b || String(a).startsWith(`${b}.`) || String(b).startsWith(`${a}.`);
 const SIDE_TONE = { before: "var(--t2)", after: "var(--accent)" };
+const sideTone = (side, idx = 0) => SIDE_TONE[side] || (idx === 0 ? "var(--t2)" : "var(--accent)");
 /* The overview is three cards sharing one row: the release tree, the paired change with its four
    flows, and the ranked movers.  Any card can take the row while the other two fold, borrowing
    the bento push-pull: measure, switch the layout, play every card from its old box. */
@@ -51,11 +98,20 @@ const CHEV_DOWN_ICON = `<svg class="ab-round-chev" viewBox="0 0 16 16" width="14
 const CHECK_ICON = `<svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true"><path d="M3.5 8.5 6.5 11.5 12.5 4.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
 const SEARCH_ICON = `<svg class="ab-round-search-ico" viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true"><circle cx="7.2" cy="7.2" r="4.4" stroke="currentColor" stroke-width="1.4"/><path d="m10.5 10.5 2.8 2.8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>`;
 
-const sideReady = (rnd, side) => !!(rnd.sides && rnd.sides[side]);
-const metricReady = (rnd, metric) => metric === "paired"
-  ? sideReady(rnd, "before") && sideReady(rnd, "after")
+const sideReady = (rnd, side) => Boolean(side && rnd?.sides && rnd.sides[side]);
+const defaultCompareSide = (rnd) => {
+  const others = configuredSides(rnd).slice(1);
+  if (!others.length) return "";
+  return (others.find((c) => sideReady(rnd, c.key)) || others[0]).key;
+};
+const metricReady = (rnd, metric, targetSide = "after") => metric === "paired"
+  ? (!isSingleModelRound(rnd) && sideReady(rnd, "before") && sideReady(rnd, targetSide || "after"))
   : sideReady(rnd, metric);
-const defaultMetric = (rnd) => (sideReady(rnd, "before") && sideReady(rnd, "after") ? "paired" : "before");
+const defaultMetric = (rnd, targetSide = "") => {
+  if (isSingleModelRound(rnd)) return "before";
+  const tgt = targetSide || defaultCompareSide(rnd) || "after";
+  return sideReady(rnd, "before") && sideReady(rnd, tgt) ? "paired" : "before";
+};
 const roundLabel = (rnd, i) => rnd.label || rnd.release_label || `第 ${i + 1} 期`;
 const roundDate = (rnd) => rnd.released_at || (rnd.dates || [])[1] || null;
 
@@ -191,24 +247,27 @@ function crossFor(rnd, side) {
   return pats.length ? [[NO_SCENE, "", pats]] : [];
 }
 
-function allCross(rnd) {
-  return SIDES.flatMap((side) => crossFor(rnd, side) || []);
+function allCross(rnd, targetSide = "after") {
+  const keys = isSingleModelRound(rnd)
+    ? ["before"]
+    : [...new Set(["before", targetSide || "after"])];
+  return keys.flatMap((side) => crossFor(rnd, side) || []);
 }
 
-export function metricValue(cell, metric, rnd) {
+export function metricValue(cell, metric, rnd, targetSide = "after") {
   if (metric === "before") return sideReady(rnd, "before") ? num(cell.before) : null;
-  if (metric === "paired") return sideReady(rnd, "after") && sideReady(rnd, "before") ? num(cell.after) - num(cell.before) : null;
-  if (metric === "after") return sideReady(rnd, "after") ? num(cell.after) : null;
-  return null;
+  if (metric === "paired") return sideReady(rnd, targetSide) && sideReady(rnd, "before") ? num(cell.after) - num(cell.before) : null;
+  if (metric === "after") return sideReady(rnd, targetSide) ? num(cell.after) : null;
+  return sideReady(rnd, metric) ? num(cell[metric] ?? cell.before) : null;
 }
 
 /* The tooltip explains the number printed in the cell; 同题变化 still reads the fixed set alone. */
-export function metricTip(cell, metric, rnd) {
+export function metricTip(cell, metric, rnd, targetSide = "after") {
   if (metric === "paired") {
-    const value = metricValue(cell, "paired", rnd);
+    const value = metricValue(cell, "paired", rnd, targetSide);
     return {
       value: value == null ? `同题变化 ${DASH}` : `同题变化 ${signed(value)}`,
-      note: `${sideLabel(rnd, "before")} ${fmt(cell.before)} → ${sideLabel(rnd, "after")} ${fmt(cell.after)}`,
+      note: `${sideLabel(rnd, "before")} ${fmt(cell.before)} → ${sideLabel(rnd, targetSide)} ${fmt(cell.after)}`,
     };
   }
   return { value: `${sideLabel(rnd, metric) || metricLabel(metric)} ${fmt(cell[metric])}`, note: "" };
@@ -292,7 +351,7 @@ function clusterTree(cross, tax, names) {
   return root;
 }
 
-function matrixViewAb(rnd, rows, cols, metric) {
+function matrixViewAb(rnd, rows, cols, metric, targetSide = "after") {
   const cells = rows.map(() => cols.map(() => ({ before: 0, after: 0, pats: new Map() })));
   const traces = { before: rows.map(() => 0), after: rows.map(() => 0) };
   const addPaths = (ri, side, paths) => {
@@ -304,7 +363,8 @@ function matrixViewAb(rnd, rows, cols, metric) {
       cell.pats.set(pid, (cell.pats.get(pid) || 0) + 1);
     });
   };
-  const common = Array.isArray(rnd.common?.rows) ? rnd.common.rows : null;
+  const customTarget = targetSide && targetSide !== "after";
+  const common = !customTarget && Array.isArray(rnd.common?.rows) ? rnd.common.rows : null;
   if (common && common.length) {
     common.forEach(([task, sub, beforePaths, afterPaths]) => {
       const ri = rows.findIndex((r) => sceneMatches(r, task || NO_SCENE, sub || ""));
@@ -313,6 +373,19 @@ function matrixViewAb(rnd, rows, cols, metric) {
       traces.after[ri] += 1;
       if (metric === "paired" || metric === "before") addPaths(ri, "before", beforePaths);
       if (metric === "paired" || metric === "after") addPaths(ri, "after", afterPaths);
+    });
+  } else if (metric === "paired" && customTarget && Array.isArray(rnd.pairs) && rnd.pairs.length) {
+    rnd.pairs.forEach((pair) => {
+      const ri = rows.findIndex((r) => sceneMatches(r, pair.scene || NO_SCENE, pair.sub || ""));
+      if (ri < 0) return;
+      const models = Array.isArray(pair.models) ? pair.models : [];
+      const bRef = models.find((m) => m.key === "before") || pair.before;
+      const tRef = models.find((m) => m.key === targetSide);
+      if (!bRef || !tRef || bRef.n == null || tRef.n == null) return;
+      traces.before[ri] += 1;
+      traces.after[ri] += 1;
+      addPaths(ri, "before", bRef.paths);
+      addPaths(ri, "after", tRef.paths);
     });
   } else if (metric === "paired") {
     // Old payloads without `common`: recall list is the only paired source available.
@@ -328,24 +401,25 @@ function matrixViewAb(rnd, rows, cols, metric) {
       });
     });
   } else {
-    SIDES.forEach((side) => {
-      const cross = crossFor(rnd, side);
+    const activeSides = isSingleModelRound(rnd) ? [["before", "before"]] : [["before", "before"], [targetSide || "after", "after"]];
+    activeSides.forEach(([srcSide, slot]) => {
+      const cross = crossFor(rnd, srcSide);
       if (!cross) return;
       cross.forEach(([task, sub, pats, sceneTraces]) => {
         const ri = rows.findIndex((r) => sceneMatches(r, task || NO_SCENE, sub || ""));
         if (ri < 0) return;
-        traces[side][ri] += num(sceneTraces);
+        traces[slot][ri] += num(sceneTraces);
         pats.forEach(([pid, n]) => {
           const ci = cols.findIndex((c) => pid === c.prefix || String(pid).startsWith(`${c.prefix}.`));
           if (ci < 0) return;
           const cell = cells[ri][ci];
-          cell[side] += num(n);
+          cell[slot] += num(n);
           cell.pats.set(pid, (cell.pats.get(pid) || 0) + num(n));
         });
       });
     });
   }
-  cells.forEach((row) => row.forEach((cell) => { cell.n = metricValue(cell, metric, rnd); }));
+  cells.forEach((row) => row.forEach((cell) => { cell.n = metricValue(cell, metric, rnd, targetSide); }));
   return { rows, cols, cells, traces };
 }
 
@@ -371,7 +445,7 @@ function countCellData(v, den) {
   return `<span class="cell-data"><span class="cell-main"><b>${fmt(v)}</b></span><span class="cell-pct">${pct(v, den, 1)}</span></span>`;
 }
 
-function matrixTableAb(view, rnd, metric, selected) {
+function matrixTableAb(view, rnd, metric, selected, targetSide = "after") {
   const { rows, cols, cells, traces } = view;
   if (!rows.length || !cols.length) return `<div class="empty">暂无聚类矩阵数据</div>`;
   const change = metric === "paired";
@@ -417,7 +491,7 @@ function matrixTableAb(view, rnd, metric, selected) {
       if (change) {
         const b = num(cell.before), a = num(cell.after), d = a - b;
         if (!b && !a) { gridCells += `<span class="cell is-empty" data-abmx="${ri}:${ci}"></span>`; return; }
-        const tip = `${r.name} · ${c.name}|同题变化 ${signed(d)} · ${ratioText(d, b)}|${sideLabel(rnd, "before")} ${fmt(b)} → ${sideLabel(rnd, "after")} ${fmt(a)}`;
+        const tip = `${r.name} · ${c.name}|同题变化 ${signed(d)} · ${ratioText(d, b)}|${sideLabel(rnd, "before")} ${fmt(b)} → ${sideLabel(rnd, targetSide)} ${fmt(a)}`;
         gridCells += `<span class="cell num${toneOf(d)}${on}" style="--v:${heatDelta(d)}" data-act="cell" data-ri="${ri}" data-ci="${ci}" data-abmx="${ri}:${ci}" data-tip="${esc(tip)}">${changeCellData(b, a)}</span>`;
         return;
       }
@@ -425,7 +499,7 @@ function matrixTableAb(view, rnd, metric, selected) {
       const den = rowDen(ri);
       if (!v) { gridCells += `<span class="cell is-empty" data-abmx="${ri}:${ci}"></span>`; return; }
       const hv = heatCount(v);
-      const tip = `${r.name} · ${c.name}|${fmt(v)} 个问题 · ${pct(v, den, 1)}|${metricLabel(metric)} · ${fmt(den)} 条 Trace`;
+      const tip = `${r.name} · ${c.name}|${fmt(v)} 个问题 · ${pct(v, den, 1)}|${sideLabel(rnd, side) || metricLabel(metric)} · ${fmt(den)} 条 Trace`;
       gridCells += `<span class="cell num${Number(hv) > 0.5 ? " hot" : ""}${on}" style="--v:${hv}" data-act="cell" data-ri="${ri}" data-ci="${ci}" data-abmx="${ri}:${ci}" data-tip="${esc(tip)}">${countCellData(v, den)}</span>`;
     });
     if (change) {
@@ -521,16 +595,19 @@ export function mountAB(host, data, state, tax, product = null, actions = {}) {
   const labels = data.labels || {};
   if (!(Number(state.round) >= 0 && Number(state.round) < rounds.length)) state.round = rounds.length - 1;
   state.round = Number(state.round);
-  state.orbit = state.orbit && typeof state.orbit === "object" && (state.orbit.before || state.orbit.after)
-    ? state.orbit : { before: {}, after: {} };
-  SIDES.forEach((side) => { state.orbit[side] = state.orbit[side] || {}; });
-  state.orbitSide = SIDES.includes(state.orbitSide) ? state.orbitSide : "before";
-  if (!sideReady(rounds[state.round], state.orbitSide)) {
-    state.orbitSide = SIDES.find((side) => sideReady(rounds[state.round], side)) || "before";
-  }
-  state.metric = METRICS.some(([k]) => k === state.metric) ? state.metric : defaultMetric(rounds[state.round]);
   const current = rounds[state.round];
-  if (!metricReady(current, state.metric)) state.metric = defaultMetric(current);
+  const initCfg = configuredSides(current);
+  const initKeys = initCfg.map((c) => c.key);
+  state.orbit = state.orbit && typeof state.orbit === "object" ? state.orbit : {};
+  initKeys.forEach((side) => { state.orbit[side] = state.orbit[side] || {}; });
+  state.orbitSide = initKeys.includes(state.orbitSide) ? state.orbitSide : (initKeys[0] || "before");
+  if (!sideReady(current, state.orbitSide)) {
+    state.orbitSide = initKeys.find((side) => sideReady(current, side)) || initKeys[0] || "before";
+  }
+  const initCompare = defaultCompareSide(current);
+  state.compareSide = initKeys.slice(1).includes(state.compareSide) ? state.compareSide : initCompare;
+  state.metric = METRICS.some(([k]) => k === state.metric) ? state.metric : defaultMetric(current, state.compareSide);
+  if (!metricReady(current, state.metric, state.compareSide)) state.metric = defaultMetric(current, state.compareSide);
   state.overviewOpen = OVERVIEW_CARDS.includes(state.overviewOpen) ? state.overviewOpen : "";
   if (!state.cell || typeof state.cell !== "object") state.cell = null;
   state.mxRows = Array.isArray(state.mxRows) ? state.mxRows : [];
@@ -552,9 +629,12 @@ export function mountAB(host, data, state, tax, product = null, actions = {}) {
   function pickRound(i) {
     if (!(i >= 0 && i < rounds.length) || i === state.round) return;
     state.round = i;
-    state.metric = defaultMetric(rounds[i]);
-    state.orbit = { before: {}, after: {} };
-    state.orbitSide = SIDES.find((side) => sideReady(rounds[i], side)) || "before";
+    const cfg = configuredSides(rounds[i]);
+    const keys = cfg.map((c) => c.key);
+    state.compareSide = defaultCompareSide(rounds[i]);
+    state.metric = defaultMetric(rounds[i], state.compareSide);
+    state.orbit = Object.fromEntries(keys.map((k) => [k, {}]));
+    state.orbitSide = keys.find((side) => sideReady(rounds[i], side)) || keys[0] || "before";
     state.overviewOpen = "";
     state.cell = null;
     state.mxRows = [];
@@ -700,16 +780,18 @@ export function mountAB(host, data, state, tax, product = null, actions = {}) {
     const rnd = rounds[state.round];
     const sides = [state.orbitSide];
     const refs = abLeafRefs(rnd, sides, node.id);
+    const cfg = configuredSides(rnd);
     const body = refs.length
       ? refs.map((ref, i) => {
           const jump = `data-compare-pair="${esc(ref.pair || ref.trace || "")}"`;
-          return `<button type="button" class="gl-r" style="--i:${Math.min(i, 8)};--c:${SIDE_TONE[ref.side]}" ${jump} title="${esc(ref.q || "")}">
+          const cIdx = Math.max(0, cfg.findIndex((c) => c.key === ref.side));
+          return `<button type="button" class="gl-r" style="--i:${Math.min(i, 8)};--c:${sideTone(ref.side, cIdx)}" ${jump} title="${esc(ref.q || "")}">
           <i></i><span>${esc(ref.q || "（无提问）")}</span><b>${esc(sideLabel(rnd, ref.side))}</b>
         </button>`;
         }).join("")
       : `<p class="ab-sample-empty">暂无具体样本</p>`;
     return `<div class="gx-side ab-sample-pane">
-      <div class="ab-sample-head"><span title="${esc(node.name)}">${esc(node.name)}</span><button type="button" class="link" data-act="orbitBack">← 对比概览</button></div>
+      <div class="ab-sample-head"><span title="${esc(node.name)}">${esc(node.name)}</span><button type="button" class="link" data-act="orbitBack">← 概览</button></div>
       <div class="gl-sum"><b class="num">${fmt(refs.length)}</b><small>个样本</small></div>
       <div class="gx-list ab-sample-list">${body}</div>
     </div>`;
@@ -723,24 +805,47 @@ export function mountAB(host, data, state, tax, product = null, actions = {}) {
   }
 
   function orbitCard(rnd) {
-    const sides = SIDES.map((side) => `<button type="button" data-value="${side}" aria-pressed="${state.orbitSide === side}"${sideReady(rnd, side) ? "" : " disabled"}>${esc(sideLabel(rnd, side))}</button>`).join("");
+    const cfg = configuredSides(rnd);
+    let ctrlHTML = "";
+    if (cfg.length === 1) {
+      ctrlHTML = `<span class="ab-single-model" title="${esc(cfg[0].label)}">${esc(cfg[0].label)}</span>`;
+    } else if (cfg.length <= 3) {
+      const sides = cfg.map((c) => `<button type="button" data-value="${esc(c.key)}" aria-pressed="${state.orbitSide === c.key}"${sideReady(rnd, c.key) ? "" : " disabled"}>${esc(c.label)}</button>`).join("");
+      ctrlHTML = `<div class="seg ab-orbit-switch" id="abOrbitSides" role="group" aria-label="聚类树版本">
+          <span class="seg-knob" aria-hidden="true"></span>
+          ${sides}
+        </div>`;
+    } else {
+      const pills = cfg.map((c) => `<button type="button" class="ab-orbit-pill" data-act="aborbit" data-side="${esc(c.key)}" aria-pressed="${state.orbitSide === c.key}"${sideReady(rnd, c.key) ? "" : " disabled"}>${esc(c.label)}</button>`).join("");
+      ctrlHTML = `<div class="ab-orbit-pills" role="group" aria-label="聚类树版本">${pills}</div>`;
+    }
     return `<section class="ab-card ab-orbit-card${state.overviewOpen === "orbit" ? " is-deep" : state.overviewOpen ? " is-compact" : ""}" data-abcard="orbit" data-abname="聚类树">
       <div class="ab-card-top">
         <span class="ab-card-title">聚类树</span>
-        <div class="seg ab-orbit-switch" id="abOrbitSides" role="group" aria-label="聚类树版本">
-          <span class="seg-knob" aria-hidden="true"></span>
-          ${sides}
-        </div>
+        ${ctrlHTML}
         ${pushButton("orbit", "聚类树")}
       </div>
       <div class="ab-orbit-sunburst" id="abOrbit" aria-label="聚类树"></div>
     </section>`;
   }
 
-  const leafFlowKey = (leaf) => {
-    if (leaf?.after == null) return "";
-    const b = num(leaf.before);
-    const a = num(leaf.after);
+  const activeTargetSide = (rnd) => {
+    const cfg = configuredSides(rnd);
+    if (cfg.length <= 1) return "";
+    const nonBase = cfg.slice(1);
+    if (state.compareSide && nonBase.some((c) => c.key === state.compareSide)) return state.compareSide;
+    return defaultCompareSide(rnd) || "after";
+  };
+
+  const leafPairVal = (leaf, targetSide) => {
+    const a = leaf?.[targetSide];
+    return a == null ? null : { before: num(leaf.before), after: num(a) };
+  };
+
+  const leafFlowKey = (leaf, targetSide = "after") => {
+    const pair = leafPairVal(leaf, targetSide);
+    if (!pair) return "";
+    const { before: b, after: a } = pair;
     if (b > 0 && a === 0) return "clear";
     if (b > 0 && a > 0 && a < b) return "down";
     if (b === 0 && a > 0) return "add";
@@ -750,7 +855,7 @@ export function mountAB(host, data, state, tax, product = null, actions = {}) {
 
   /* 同题变化 split by what the release did to each problem: cleared out, fallen back, climbed, or
      newly appeared.  The four flows add up to the same net the two bars carry. */
-  function changeFlows(rnd, stageId = "") {
+  function changeFlows(rnd, stageId = "", targetSide = "after") {
     const flows = [
       { key: "clear", name: "消除", sign: -1, dir: "is-better", n: 0, count: 0, top: [] },
       { key: "down", name: "减少", sign: -1, dir: "is-better", n: 0, count: 0, top: [] },
@@ -760,15 +865,15 @@ export function mountAB(host, data, state, tax, product = null, actions = {}) {
     const by = new Map(flows.map((flow) => [flow.key, flow]));
     let same = 0;
     (Array.isArray(rnd.leaves) ? rnd.leaves : []).forEach((leaf) => {
-      if (leaf.after == null) return;
+      const pair = leafPairVal(leaf, targetSide);
+      if (!pair) return;
       if (stageId && String(leaf.id || "").split(".")[0] !== stageId) return;
-      const before = num(leaf.before);
-      const after = num(leaf.after);
+      const { before, after } = pair;
       if (before > 0 && after === before) {
         same += 1;
         return;
       }
-      const key = leafFlowKey(leaf);
+      const key = leafFlowKey(leaf, targetSide);
       const flow = by.get(key);
       if (!flow) return;
       const mag = key === "clear" ? before : key === "down" ? before - after : key === "add" ? after : after - before;
@@ -785,16 +890,16 @@ export function mountAB(host, data, state, tax, product = null, actions = {}) {
   }
 
   /* Net change per stage (S1, S2 …): where the release moved problems, largest first. */
-  function stageChanges(rnd, flowKey = "") {
+  function stageChanges(rnd, flowKey = "", targetSide = "after") {
     const names = new Map((Array.isArray(rnd.nodes) ? rnd.nodes : []).map((n) => [n.id, n.name || n.id]));
     const by = new Map();
     (Array.isArray(rnd.leaves) ? rnd.leaves : []).forEach((leaf) => {
-      if (leaf.after == null) return;
-      if (flowKey && leafFlowKey(leaf) !== flowKey) return;
+      const pair = leafPairVal(leaf, targetSide);
+      if (!pair) return;
+      if (flowKey && leafFlowKey(leaf, targetSide) !== flowKey) return;
       const id = String(leaf.id || "").split(".")[0];
       if (!id) return;
-      const before = num(leaf.before);
-      const after = num(leaf.after);
+      const { before, after } = pair;
       const d = after - before;
       const row = by.get(id) || { id, name: names.get(id) || id, before: 0, after: 0, better: 0, worse: 0, classes: 0, top: [] };
       row.before += before;
@@ -813,6 +918,82 @@ export function mountAB(host, data, state, tax, product = null, actions = {}) {
       })
       .filter((row) => row.d)
       .sort((a, b) => Math.abs(b.d) - Math.abs(a.d));
+  }
+
+  function singleStageTotals(rnd) {
+    const names = new Map((Array.isArray(rnd.nodes) ? rnd.nodes : []).map((n) => [n.id, n.name || n.id]));
+    const by = new Map();
+    (Array.isArray(rnd.leaves) ? rnd.leaves : []).forEach((leaf) => {
+      const n = num(leaf.before);
+      if (n <= 0) return;
+      const id = String(leaf.id || "").split(".")[0];
+      if (!id) return;
+      const row = by.get(id) || { id, name: names.get(id) || id, n: 0, classes: 0, top: [] };
+      row.n += n;
+      row.classes += 1;
+      row.top.push({ id: leaf.id, name: leaf.name || leaf.id, n });
+      by.set(id, row);
+    });
+    return [...by.values()]
+      .map((row) => {
+        row.top.sort((a, b) => b.n - a.n);
+        row.top = row.top.slice(0, 3);
+        return row;
+      })
+      .sort((a, b) => b.n - a.n);
+  }
+
+  function singleOverviewPaneHTML(rnd) {
+    const b = rnd.sides?.before || {};
+    const traces = num(b.traces);
+    const hits = num(b.hits);
+    const probTraces = b.problem_traces != null ? num(b.problem_traces) : null;
+    const cleanTraces = probTraces != null ? Math.max(0, traces - probTraces) : null;
+    const passRate = traces > 0 && cleanTraces != null ? (100 * cleanTraces) / traces : null;
+    const stages = singleStageTotals(rnd);
+    const selectedStage = state.changeStage ? stages.find((s) => s.id === state.changeStage) : null;
+    if (state.changeStage && !selectedStage) state.changeStage = "";
+    const maxStage = Math.max(1, ...stages.map((s) => s.n));
+    changeSnap = {
+      rnd,
+      single: true,
+      steps: new Map(),
+      stages: new Map(stages.map((s) => [s.id, s])),
+      stagesScoped: new Map(stages.map((s) => [s.id, s])),
+    };
+    const passPct = passRate != null ? Math.max(0, Math.min(100, passRate)) : 0;
+    const probPct = passRate != null ? Math.max(0, 100 - passPct) : 0;
+    const topStages = stages.slice(0, state.overviewOpen === "change" ? 10 : 5);
+    const stageBars = topStages.map((st) => {
+      const w = Math.max(8, (100 * st.n) / maxStage);
+      const active = state.changeStage === st.id;
+      const dim = Boolean(state.changeStage && !active);
+      return `<button type="button" class="ab-sbar-row${active ? " is-active" : ""}${dim ? " is-dim" : ""}" data-act="abstage" data-stage="${esc(st.id)}" aria-pressed="${active}" title="${esc(`${st.name} · ${fmt(st.n)} 个问题（${st.classes} 类）`)}">
+        <span class="ab-sbar-name">${esc(st.name)}</span>
+        <span class="ab-sbar-track" aria-hidden="true"><i style="width:${w.toFixed(1)}%"></i></span>
+        <b class="ab-sbar-val num">${fmt(st.n)}</b>
+      </button>`;
+    }).join("");
+    const chips = [
+      traces ? `<span class="ab-sstat">共 <b class="num">${fmt(traces)}</b> 题</span>` : "",
+      cleanTraces != null ? `<span class="ab-sstat is-better"><b class="num">${fmt(cleanTraces)}</b> 通过</span>` : "",
+      probTraces != null ? `<span class="ab-sstat is-worse"><b class="num">${fmt(probTraces)}</b> 有问题</span>` : "",
+      `<span class="ab-sstat"><b class="num">${fmt(hits)}</b> 个问题</span>`,
+    ].filter(Boolean).join("");
+    return `<div class="ab-card-top">
+        <span class="ab-card-title">评测概览</span>
+        ${selectedStage ? `<button type="button" class="ab-filter-pill" data-act="abclear">${esc(selectedStage.name)} ✕</button>` : ""}
+      </div>
+      <div class="ab-bridge-main">
+        <b class="num${passRate != null && passRate >= 50 ? " is-better" : ""}">${passRate != null ? `${fmt(passRate, 1)}%` : fmt(hits)}</b>
+        <small>${passRate != null ? "通过率" : "个问题"}</small>
+        <span class="ab-bridge-chips">${chips}</span>
+      </div>
+      ${passRate != null ? `<div class="ab-single-bar" role="img" aria-label="通过 ${fmt(cleanTraces)} 题，有问题 ${fmt(probTraces)} 题">
+        <span class="ab-single-pass" style="width:${passPct.toFixed(1)}%"></span>
+        <span class="ab-single-prob" style="width:${probPct.toFixed(1)}%"></span>
+      </div>` : ""}
+      ${stageBars ? `<div class="ab-single-stages" aria-label="各环节问题分布">${stageBars}</div>` : `<p class="ab-rankempty">暂无问题分布</p>`}`;
   }
 
   function stageRows(stages, limit) {
@@ -834,19 +1015,22 @@ export function mountAB(host, data, state, tax, product = null, actions = {}) {
   }
 
   function changePaneHTML(rnd) {
-    const measured = sideReady(rnd, "before") && sideReady(rnd, "after");
-    const stageAll = measured ? stageChanges(rnd, "") : [];
+    if (isSingleModelRound(rnd)) return singleOverviewPaneHTML(rnd);
+    const cfg = configuredSides(rnd);
+    const targetSide = activeTargetSide(rnd) || "after";
+    const measured = sideReady(rnd, "before") && sideReady(rnd, targetSide);
+    const stageAll = measured ? stageChanges(rnd, "", targetSide) : [];
     const selectedStage = state.changeStage ? stageAll.find((s) => s.id === state.changeStage) : null;
     if (state.changeStage && !selectedStage) state.changeStage = "";
 
     const before = selectedStage ? selectedStage.before : num(rnd.sides?.before?.hits);
-    const after = selectedStage ? selectedStage.after : num(rnd.sides?.after?.hits);
+    const after = selectedStage ? selectedStage.after : num(rnd.sides?.[targetSide]?.hits);
     const net = after - before;
-    const flows = changeFlows(rnd, state.changeStage);
+    const flows = changeFlows(rnd, state.changeStage, targetSide);
     const grossMove = flows.reduce((acc, f) => acc + f.n, 0);
     const better = flows.filter((f) => f.sign < 0).reduce((n, f) => n + f.count, 0);
     const worse = flows.filter((f) => f.sign > 0).reduce((n, f) => n + f.count, 0);
-    const stages = measured ? stageChanges(rnd, state.changeFlow) : [];
+    const stages = measured ? stageChanges(rnd, state.changeFlow, targetSide) : [];
 
     let level = before;
     const steps = flows.map((flow) => {
@@ -892,9 +1076,14 @@ export function mountAB(host, data, state, tax, product = null, actions = {}) {
     ].filter(Boolean);
     const activeFilterText = activeFilterTags.join(" · ");
 
+    const multiPicker = cfg.length >= 3
+      ? `<div class="ab-cmp-pick" role="group" aria-label="选择对比模型">${cfg.slice(1).map((c) => `<button type="button" class="ab-cmp-opt" data-act="abcompare" data-side="${esc(c.key)}" aria-pressed="${c.key === targetSide}"${sideReady(rnd, c.key) ? "" : " disabled"}>vs ${esc(c.label)}</button>`).join("")}</div>`
+      : "";
+
     const aria = `变化构成：${steps.map((step) => `${step.name} ${signed(step.delta)}`).join("，")}；${fmt(before)} → ${fmt(after)}`;
     return `<div class="ab-card-top">
         <span class="ab-card-title">变化构成</span>
+        ${multiPicker}
         ${activeFilterText ? `<button type="button" class="ab-filter-pill" data-act="abclear">${esc(activeFilterText)} ✕</button>` : ""}
       </div>
       <div class="ab-bridge-main"><b class="num${measured && net < 0 ? " is-better" : measured && net > 0 ? " is-worse" : ""}">${measured ? signed(net) : DASH}</b><small>${measured ? "个问题" : "待复测"}</small>${measured && (before || after) ? `<span class="ab-bridge-chips"><span class="ab-pct-tag num${net < 0 ? " is-better" : net > 0 ? " is-worse" : ""}">${before ? `${net > 0 ? "+" : net < 0 ? "−" : ""}${((100 * Math.abs(net)) / before).toFixed(1)}%` : "新增"}</span><button type="button" class="ab-dir-chip is-better" data-act="abdir" data-dir="better" aria-pressed="${state.changeDir === "better"}"><b class="num">${fmt(better)}</b> 类变好</button><button type="button" class="ab-dir-chip is-worse" data-act="abdir" data-dir="worse" aria-pressed="${state.changeDir === "worse"}"><b class="num">${fmt(worse)}</b> 类变差</button></span>` : ""}</div>
@@ -915,35 +1104,67 @@ export function mountAB(host, data, state, tax, product = null, actions = {}) {
   }
 
   function changeCard(rnd) {
-    return `<section class="ab-card ab-change-card ab-overview-side${state.overviewOpen === "change" ? " is-deep" : state.overviewOpen ? " is-compact" : ""}" id="abOverviewSide" data-abcard="change" data-abname="变化构成">
+    const cardName = isSingleModelRound(rnd) ? "评测概览" : "变化构成";
+    return `<section class="ab-card ab-change-card ab-overview-side${state.overviewOpen === "change" ? " is-deep" : state.overviewOpen ? " is-compact" : ""}" id="abOverviewSide" data-abcard="change" data-abname="${cardName}">
       <div class="ab-change-pane">${changePaneHTML(rnd)}</div>
       <div class="ab-side-pane" data-pane="samples"></div>
     </section>`;
   }
 
-  /* 问题变化：每行用斜率趋势火花线直观展示 改版前 → 改版后 的降幅/增幅斜率。 */
-  function rankCard(rnd, improved, worsened, max) {
+  function singleRankCard(rnd) {
     const open = state.overviewOpen === "ranks";
+    const list = (Array.isArray(rnd.leaves) ? rnd.leaves : [])
+      .map((leaf) => ({ leaf, n: num(leaf.before), stage: String(leaf.id || "").split(".")[0] }))
+      .filter((x) => x.n > 0)
+      .sort((a, b) => b.n - a.n);
+    const totalHits = Math.max(1, sumOf(list.map((x) => x.n)));
+    const maxN = Math.max(1, list[0]?.n || 1);
+    const top = list.slice(0, open ? 14 : 8);
+    const rowsHTML = top.length
+      ? top.map((row) => {
+          const w = Math.max(6, (100 * row.n) / maxN);
+          return `<div class="ab-rankrow is-single-rank" data-stage="${esc(row.stage)}" title="${esc(`${row.leaf.name || row.leaf.id} · ${fmt(row.n)} 次（占 ${pct(row.n, totalHits, 1)}）`)}">
+            <span class="ab-rankname">${esc(row.leaf.name || row.leaf.id)}</span>
+            <span class="ab-sbar-track" aria-hidden="true"><i style="width:${w.toFixed(1)}%"></i></span>
+            <b class="ab-rdelta num">${fmt(row.n)}</b>
+            <span class="ab-rshare num">${pct(row.n, totalHits, 0)}</span>
+          </div>`;
+        }).join("")
+      : `<p class="ab-rankempty">暂无问题命中</p>`;
+    return `<section class="ab-card ab-rank-card is-single-ranks${open ? " is-deep" : state.overviewOpen ? " is-compact" : ""}" data-abcard="ranks" data-abname="问题排行">
+      <div class="ab-card-top">
+        <span class="ab-card-title">问题排行</span>
+        <span class="ab-rank-total num">${fmt(list.length)} 类</span>
+      </div>
+      <div class="ab-rank is-single-list">${rowsHTML}</div>
+    </section>`;
+  }
+
+  /* 问题变化：每行用斜率趋势火花线直观展示 改版前 → 改版后 的降幅/增幅斜率。 */
+  function rankCard(rnd, improved, worsened, max, targetSide) {
+    if (isSingleModelRound(rnd)) return singleRankCard(rnd);
+    const open = state.overviewOpen === "ranks";
+    const limit = open ? 12 : 5;
     return `<section class="ab-card ab-rank-card${open ? " is-deep" : state.overviewOpen ? " is-compact" : ""}" data-abcard="ranks" data-abname="问题变化">
       <div class="ab-card-top">
         <span class="ab-card-title" title="同一道题优化后的结果减去优化前的结果">问题变化</span>
       </div>
-      ${rankPanel("变好", improved.slice(0, open ? 12 : 7), "is-better", max, improved.length, rnd)}
-      ${rankPanel("变差", worsened.slice(0, open ? 12 : 7), "is-worse", max, worsened.length, rnd)}
+      ${rankPanel("变好", improved.slice(0, limit), "is-better", max, improved.length, rnd, targetSide)}
+      ${rankPanel("变差", worsened.slice(0, limit), "is-worse", max, worsened.length, rnd, targetSide)}
     </section>`;
   }
 
-  function overview(rnd, improved, worsened, max) {
-    return `<section class="ab-overview" id="abOverview" data-open="${state.overviewOpen}" data-cards="3" aria-label="A/B Test 优化前后问题对比">
+  function overview(rnd, improved, worsened, max, targetSide) {
+    return `<section class="ab-overview${isSingleModelRound(rnd) ? " is-single-model" : ""}" id="abOverview" data-open="${state.overviewOpen}" data-cards="3" aria-label="版本评测问题概览">
       ${orbitCard(rnd)}
       ${changeCard(rnd)}
-      ${rankCard(rnd, improved, worsened, max)}
+      ${rankCard(rnd, improved, worsened, max, targetSide)}
     </section>`;
   }
 
   function orbitTree(rnd, side) {
     const nodes = Array.isArray(rnd.nodes) ? rnd.nodes : [];
-    const root = { id: "ab/root", name: sideLabel(rnd, side) || TREE_LABEL[side], n: 0, children: [] };
+    const root = { id: "ab/root", name: "全部", n: 0, children: [] };
     const byId = new Map();
     nodes.forEach((node) => {
       const n = num(node[side]);
@@ -959,17 +1180,17 @@ export function mountAB(host, data, state, tax, product = null, actions = {}) {
     return root;
   }
 
-  function changes(rnd) {
+  function changes(rnd, targetSide = "after") {
     return (Array.isArray(rnd.leaves) ? rnd.leaves : [])
-      .filter((leaf) => leaf.after != null)
+      .filter((leaf) => leaf?.[targetSide] != null)
       .map((leaf) => ({
-        leaf, before: num(leaf.before), after: num(leaf.after), d: num(leaf.after) - num(leaf.before),
+        leaf, before: num(leaf.before), after: num(leaf[targetSide]), d: num(leaf[targetSide]) - num(leaf.before),
       }));
   }
 
   /* 前 / 后各一个点、中间一根连线（哑铃），两条轴都画在 0–max 的同一把尺上：读数不再只剩 |Δ|，
      两行之间的差距也能直接比出来。  0…max 的公共刻度由 summary() 传进来，两块面板因此可比。 */
-  function rankPanel(title, rows, tone, max, total, rnd) {
+  function rankPanel(title, rows, tone, max, total, rnd, targetSide = "after") {
     const body = rows.length
       ? rows.map((row) => {
           const scaleRef = Math.max(1, Math.sqrt(Math.max(row.before, row.after, 1) * max));
@@ -978,7 +1199,7 @@ export function mountAB(host, data, state, tax, product = null, actions = {}) {
           const yTo = yFor(row.after);
           const curveD = `M4,${yFrom} C19,${yFrom} 29,${yTo} 44,${yTo}`;
           const areaD = `${curveD} L44,23 L4,23 Z`;
-          const flowKey = leafFlowKey(row.leaf);
+          const flowKey = leafFlowKey(row.leaf, targetSide);
           const stageId = String(row.leaf.id || "").split(".")[0];
           return `<div class="ab-rankrow ${tone}" data-flow="${esc(flowKey)}" data-stage="${esc(stageId)}" data-dir="${tone === "is-better" ? "better" : "worse"}" title="${esc(`${row.leaf.name || row.leaf.id} · 前 ${fmt(row.before)} → 后 ${fmt(row.after)} · 净 ${signed(row.d)}`)}">
           <span class="ab-rankname">${esc(row.leaf.name || row.leaf.id)}</span>
@@ -996,17 +1217,18 @@ export function mountAB(host, data, state, tax, product = null, actions = {}) {
           <b class="ab-rdelta num">${signed(row.d)}</b>
         </div>`;
         }).join("")
-      : `<p class="ab-rankempty">${sideReady(rnd, "after") ? "暂无变化" : "优化后暂无结果"}</p>`;
+      : `<p class="ab-rankempty">${sideReady(rnd, targetSide) ? "暂无变化" : "优化后暂无结果"}</p>`;
     return `<section class="ab-rank ${tone}"><header><span>${title}</span><b class="num">${total}</b></header>
       ${body}</section>`;
   }
 
   function summary(rnd) {
-    const changesNow = changes(rnd);
+    const targetSide = activeTargetSide(rnd) || "after";
+    const changesNow = isSingleModelRound(rnd) ? [] : changes(rnd, targetSide);
     const improved = changesNow.filter((x) => x.d < 0).sort((a, b) => a.d - b.d || b.before - a.before);
     const worsened = changesNow.filter((x) => x.d > 0).sort((a, b) => b.d - a.d || b.after - a.after);
     const max = Math.max(1, ...changesNow.map((x) => Math.max(x.before, x.after)));
-    return `<section class="ab-summary">${overview(rnd, improved, worsened, max)}</section>`;
+    return `<section class="ab-summary">${overview(rnd, improved, worsened, max, targetSide)}</section>`;
   }
 
   function showOrbitPane(node) {
@@ -1037,29 +1259,30 @@ export function mountAB(host, data, state, tax, product = null, actions = {}) {
 function trend(rnd, selectedCell, metric) {
     if (!selectedCell) return "";
     const { row, col } = selectedCell;
+    const targetSide = activeTargetSide(rnd) || "after";
     const values = rounds.map((r, i) => ({
       label: roundLabel(r, i),
       before: treeCount(r, "before", row, col.prefix),
-      after: treeCount(r, "after", row, col.prefix),
+      after: treeCount(r, targetSide, row, col.prefix),
     }));
     const cur = values[state.round];
     const label = TREND_LABEL[metric] || metricLabel(metric);
     const kline = abTrendKline(rounds, values, metric, label);
     const refsBySide = {
       before: abTrendSampleRefs(rnd, ["before"], row, col.prefix),
-      after: abTrendSampleRefs(rnd, ["after"], row, col.prefix),
+      [targetSide]: abTrendSampleRefs(rnd, [targetSide], row, col.prefix),
     };
     const stat = (side, name, count) => {
-      const refs = refsBySide[side];
+      const refs = refsBySide[side] || [];
       const body = `<span class="ab-trendstat-k">${esc(name)}</span><b class="num">${count == null ? DASH : fmt(count)}</b><span>个问题</span><span class="ab-trendstat-sep">·</span><b class="num">${fmt(refs.length)}</b><span>条 Trace</span>`;
       return refs.length
         ? `<button type="button" class="ab-trendstat" data-trend-samples data-sides="${side}" data-source="${esc(name)}" title="召回${esc(name)}命中的 ${fmt(refs.length)} 条 Trace">${body}</button>`
         : `<span class="ab-trendstat is-empty">${body}</span>`;
     };
     const beforeName = sideLabel(rnd, "before");
-    const afterName = sideLabel(rnd, "after");
+    const afterName = sideLabel(rnd, targetSide);
     const stats = metric === "paired"
-      ? `${stat("before", beforeName, cur.before)}${stat("after", afterName, cur.after)}`
+      ? `${stat("before", beforeName, cur.before)}${stat(targetSide, afterName, cur.after)}`
       : stat(metric, sideLabel(rnd, metric) || label, cur[metric]);
     const amount = (v) => (v == null ? "无" : fmt(v));
     const aria = metric === "paired"
@@ -1076,8 +1299,9 @@ function trend(rnd, selectedCell, metric) {
   }
 
   function matrix(rnd) {
+    const targetSide = activeTargetSide(rnd) || "after";
     const names = new Map((Array.isArray(rnd.nodes) ? rnd.nodes : []).map((n) => [n.id, n.name]));
-    const cross = allCross(rnd);
+    const cross = allCross(rnd, targetSide);
     const sceneRoot = { name: "全部", children: capScenes(sceneTree(cross)) };
     const clusterRoot = clusterTree(cross, tax || {}, names);
     const walk = (root, keys, keyOf) => {
@@ -1096,7 +1320,7 @@ function trend(rnd, selectedCell, metric) {
     state.mxTrail = state.mxTrail.filter((a) => (a === "r" ? rowPath.length > 1 : colPath.length > 1));
     const rowNode = rowPath[rowPath.length - 1];
     const colNode = colPath[colPath.length - 1];
-    let view = matrixViewAb(rnd, rowNode.children || [], colNode.children || [], state.metric);
+    let view = matrixViewAb(rnd, rowNode.children || [], colNode.children || [], state.metric, targetSide);
     // Only the scenes that carry this reading stay; each batch keeps its own empty state.
     const keep = view.rows.map((_, i) => i).filter((i) => view.cells[i].some((x) => state.metric === "paired"
       ? num(x.before) + num(x.after) > 0
@@ -1132,7 +1356,7 @@ function trend(rnd, selectedCell, metric) {
     const drilled = rowPath.length > 1 || colPath.length > 1;
     return `<section class="ab-matrixstep">
       <div class="ab-matrixhead"><div class="ab-matrix-title"><h3>聚类矩阵</h3>${drilled ? `<button type="button" class="mx-back" data-act="abmx-back" aria-label="返回上一级">← 返回</button>` : ""}</div><span class="ab-matrixmeta">${esc(roundLabel(rnd, state.round))} · ${esc(rnd.released_at || (rnd.dates || []).join(" ~ ") || "")}</span></div>
-      <div class="ab-mxshell" id="abMxShell">${matrixTableAb(view, rnd, state.metric, selectedIdx)}</div>
+      <div class="ab-mxshell" id="abMxShell">${matrixTableAb(view, rnd, state.metric, selectedIdx, targetSide)}</div>
       ${trend(rnd, state.cell, state.metric)}
     </section>`;
   }
@@ -1364,6 +1588,30 @@ function trend(rnd, selectedCell, metric) {
     if (act === "orbitBack") { if (orbitApi) orbitApi.up(); return; }
     if (act === "abcard") { setOverviewOpen(action.dataset.card); return; }
     if (act === "round") { pickRound(Number(action.dataset.i)); return; }
+    if (act === "aborbit") {
+      const side = action.dataset.side || "";
+      if (!side || side === state.orbitSide || !sideReady(rnd, side)) return;
+      state.orbitSide = side;
+      state.orbit[side] = state.orbit[side] || {};
+      host.querySelectorAll('.ab-orbit-pill[data-act="aborbit"]').forEach((b) => {
+        b.setAttribute("aria-pressed", String(b.dataset.side === side));
+      });
+      showOrbitPane(null);
+      mountOrbit(rnd, true);
+      return;
+    }
+    if (act === "abcompare") {
+      const side = action.dataset.side || "";
+      if (!side || side === state.compareSide || !sideReady(rnd, side)) return;
+      state.compareSide = side;
+      state.metric = defaultMetric(rnd, side);
+      state.changeFlow = "";
+      state.changeStage = "";
+      state.changeDir = "";
+      state.cell = null;
+      render();
+      return;
+    }
     if (act === "abflow") {
       const flowKey = action.dataset.flow || "";
       state.changeFlow = state.changeFlow === flowKey ? "" : flowKey;
@@ -1458,7 +1706,7 @@ function trend(rnd, selectedCell, metric) {
   });
 
   host.addEventListener("pointerover", (e) => {
-    const wfTarget = e.target.closest?.('.ab-wf-col[data-flow], .ab-wf-label, .ab-stage-col[data-stage]');
+    const wfTarget = e.target.closest?.('.ab-wf-col[data-flow], .ab-wf-label, .ab-stage-col[data-stage], .ab-sbar-row[data-stage]');
     if (wfTarget && !state.changeFlow && !state.changeStage && !state.changeDir) {
       const hf = wfTarget.dataset.flow || wfTarget.querySelector?.("b[data-flow]")?.dataset.flow || "";
       const hs = wfTarget.dataset.stage || "";
