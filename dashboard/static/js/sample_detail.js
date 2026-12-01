@@ -433,11 +433,26 @@ const isHistoryContentBlock = (b) => {
 
 export function extractTurnHistory(D, t = 0, messages = []) {
   const msgs = Array.isArray(messages) ? messages : [];
+  const normQ = (s) => String(s || "").replace(USER_STAMP_RE, "").replace(/\s+/g, " ").trim();
+  const extAll = (Array.isArray(D?.history) ? D.history : [])
+    .map((h, k) => ({
+      turnNo: k + 1,
+      q: String(h?.q || "").replace(USER_STAMP_RE, "").trim(),
+      ts: h?.ts ? formatMessageTime(h.ts, D?.product) : null,
+      a: String(h?.a || "").trim(),
+      qIdx: null,
+      aIdx: null,
+      aMsg: null,
+      startIdx: -1,
+      endIdx: -1,
+    }))
+    .filter((h) => h.q || h.a);
+
   const uIdxs = [];
   msgs.forEach((m, i) => { if (m?.k === "user") uIdxs.push(i); });
   if (uIdxs.length > 1) {
     const lastUserIdx = uIdxs[uIdxs.length - 1];
-    const historyTurns = [];
+    const traceTurns = [];
     for (let k = 0; k < uIdxs.length - 1; k += 1) {
       const start = uIdxs[k];
       const end = uIdxs[k + 1];
@@ -478,7 +493,7 @@ export function extractTurnHistory(D, t = 0, messages = []) {
           .filter(Boolean)
           .join("\n\n")
         : "";
-      historyTurns.push({
+      traceTurns.push({
         turnNo: k + 1,
         q,
         ts,
@@ -490,24 +505,19 @@ export function extractTurnHistory(D, t = 0, messages = []) {
         endIdx: end,
       });
     }
+    let historyTurns = traceTurns;
+    if (extAll.length > traceTurns.length && normQ(extAll[extAll.length - 1]?.q) === normQ(traceTurns[traceTurns.length - 1]?.q)) {
+      const prefixTurns = extAll.slice(0, extAll.length - traceTurns.length);
+      historyTurns = prefixTurns.concat(traceTurns).map((item, idx) => ({ ...item, turnNo: idx + 1 }));
+    }
     return { historyTurns, activeStartIdx: lastUserIdx, source: "trace" };
   }
-  const ext = Array.isArray(D?.history) ? D.history : [];
-  if (ext.length) {
-    const historyTurns = ext
-      .map((h, k) => ({
-        turnNo: k + 1,
-        q: String(h?.q || "").replace(USER_STAMP_RE, "").trim(),
-        ts: h?.ts ? formatMessageTime(h.ts, D?.product) : null,
-        a: String(h?.a || "").trim(),
-        qIdx: null,
-        aIdx: null,
-        aMsg: null,
-        startIdx: -1,
-        endIdx: -1,
-      }))
-      .filter((h) => h.q || h.a);
-    return { historyTurns, activeStartIdx: 0, source: "external" };
+  if (extAll.length) {
+    return {
+      historyTurns: extAll.map((item, idx) => ({ ...item, turnNo: idx + 1 })),
+      activeStartIdx: 0,
+      source: "external",
+    };
   }
   return { historyTurns: [], activeStartIdx: 0, source: "none" };
 }
@@ -1216,9 +1226,10 @@ function historyBoxHTML(t, historyTurns) {
   if (!historyTurns || !historyTurns.length) return "";
   const open = !!S.openHistory;
   const evIds = [];
-  const minTurnStart = historyTurns[0].startIdx;
-  const maxTurnEnd = historyTurns[historyTurns.length - 1].endIdx;
-  if (minTurnStart >= 0 && maxTurnEnd > minTurnStart) {
+  const indexedTurns = historyTurns.filter((turn) => turn.startIdx >= 0 && turn.endIdx > turn.startIdx);
+  if (indexedTurns.length) {
+    const minTurnStart = indexedTurns[0].startIdx;
+    const maxTurnEnd = indexedTurns[indexedTurns.length - 1].endIdx;
     (S.D?.evidence || []).forEach((ev, eid) => {
       if (ev && ev.t === t && ev.m != null && ev.m >= minTurnStart && ev.m < maxTurnEnd) {
         evIds.push(eid);

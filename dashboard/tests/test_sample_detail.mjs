@@ -324,4 +324,20 @@ test("extractTurnHistory packs prior QA turns cleanly from multi-turn trace or D
   assert.equal(r2.historyTurns[0].q, "First question");
   assert.equal(r2.historyTurns[0].ts?.label, "2026-11-30 08:33:47");
   assert.equal(r2.historyTurns[1].a, "Old second answer");
+
+  const mergedD = {
+    product: "aime",
+    history: [
+      { q: "Zero question", a: "Zero answer" },
+      { q: "First question", a: "First final answer" },
+      { q: "Second question", a: "Second fallback llm answer" },
+    ],
+    input: { traces: [{ meta: {}, messages: [] }] },
+  };
+  const r3 = extractTurnHistory(mergedD, 0, msgs);
+  assert.equal(r3.historyTurns.length, 3);
+  assert.deepEqual(r3.historyTurns.map((h) => h.turnNo), [1, 2, 3]);
+  assert.equal(r3.historyTurns[0].q, "Zero question");
+  assert.equal(r3.historyTurns[2].qIdx, 4);
+  assert.equal(r3.historyTurns[2].aIdx, 6);
 });
