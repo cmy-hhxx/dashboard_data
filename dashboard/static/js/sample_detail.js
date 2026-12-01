@@ -3,7 +3,7 @@
    全部状态都在 createSampleDetail 的闭包里，所以同一页可以挂多份详情（compare 的左右两栏）。
    samples 用 prefix=""，保持 #shead/#sbody 等原 id；compare 用 "b"/"a" 前缀，避免重复 id。
    面板内容、事件、证据跳转、三列对齐全部沿用 samples.js 原来的实现。 */
-import { $, $$, esc, fmt, compact, SEV, sevColor, KIND, getJSON, bindTips, REDUCED } from "./core.js";
+import { $, $$, esc, fmt, compact, SEV, sevColor, KIND, getJSON, REDUCED } from "./core.js";
 import { renderContent, segment } from "./render.js";
 import { patternOf } from "./taxonomy.js";
 import { threadFlow } from "./particles.js";
@@ -958,7 +958,7 @@ function renderOverviewItems() {
   const items = overviewItems(S.D);
   box.innerHTML = items.length
     ? `<span class="sp-k">概览</span><div class="ov-list">${items
-        .map((x, i) => `<div class="ov-item" title="${esc(x)}"><p><span class="ov-n" aria-hidden="true">${String(i + 1).padStart(2, "0")}</span><span class="ov-t">${esc(x)}</span></p></div>`)
+        .map((x, i) => `<div class="ov-item"><p><span class="ov-n" aria-hidden="true">${String(i + 1).padStart(2, "0")}</span><span class="ov-t">${esc(x)}</span></p></div>`)
         .join("")}</div>`
     : "";
 }
@@ -2461,7 +2461,7 @@ function flowMap(nodes, turn, at, avail) {
     .map((s, i) => {
       const shape = s.n.cls === "plan" ? `<rect x="-4.5" y="-4.5" width="9" height="9" rx="1.5" transform="rotate(45)"/>` : `<circle r="${s.n.cls === "think" || s.n.cls === "refl" ? 3.5 : 5}"/>`;
       const where = at(s.n.pos);
-      return `<g transform="translate(${xy[i][0]} ${xy[i][1]})"><g class="cm-n ${s.n.cls}" data-cf="cf-${turn}-${s.k}" data-tip="${esc(s.n.name + (where ? ` · ${where}` : ""))}|${esc(s.n.x.c)}"><circle r="11" class="cm-hit"/>${shape}</g></g>`;
+      return `<g transform="translate(${xy[i][0]} ${xy[i][1]})"><g class="cm-n ${s.n.cls}" data-cf="cf-${turn}-${s.k}"><circle r="11" class="cm-hit"/>${shape}</g></g>`;
     })
     .join("");
   return `<div class="cmap"><svg width="${W}" height="${h}" viewBox="0 0 ${W} ${h}">${grid}<path class="cm-p" d="${d}"/>${marks}</svg></div>`;
@@ -2481,9 +2481,9 @@ function skillPoints(list, D, at) {
   const chips = items
     .sort((a, b) => a.first - b.first)
     .map((x) => {
-      const [label, c] = COMP_KIND[x.kind] || [x.x.kind || "组件", "var(--t3)"];
+      const c = (COMP_KIND[x.kind] || [x.x.kind || "组件", "var(--t3)"])[1];
       const base = String(x.x.name).split("/").filter(Boolean).pop() || x.x.name;
-      return `<button type="button" class="sp" style="--c:${c}" data-e="${x.ev[0]}" data-tip="${esc(x.x.name)}|${esc(label)} · ${x.ev.length} 次调用 · ${at(x.first) || "—"}${x.x.c ? ` — ${esc(x.x.c)}` : ""}">
+      return `<button type="button" class="sp" style="--c:${c}" data-e="${x.ev[0]}">
         <i class="sp-dot"></i><span class="sp-name">${esc(base)}</span><span class="sp-n num">${x.ev.length} 次调用</span></button>`;
     })
     .join("");
@@ -2535,18 +2535,8 @@ function onOutClick(e) {
   // 归因卡片的「现象 / 证据」展开会改这一列的内容高度，三列矩形要重新量一次。
   $(`#${prefix}sattr`, root).addEventListener("toggle", () => scheduleThreadsCompensate(), true);
   wireCmapPan($(`#${prefix}shead`, root));
-  bindTips($(`#${prefix}shead`, root), (t) => {
-    if ((!t.closest(".cmap") && !t.closest(".sp")) || !t.dataset.tip) return null;
-    const i = t.dataset.tip.indexOf("|");
-    return `<div class="t-head">${esc(t.dataset.tip.slice(0, i))}</div><div style="max-width:300px;white-space:normal;line-height:1.6">${esc(t.dataset.tip.slice(i + 1))}</div>`;
-  });
   if (compareFolds) {
     wireCmapPan($(`#${prefix}sout`, root));
-    bindTips($(`#${prefix}sout`, root), (t) => {
-      if ((!t.closest(".cmap") && !t.closest(".sp")) || !t.dataset.tip) return null;
-      const i = t.dataset.tip.indexOf("|");
-      return `<div class="t-head">${esc(t.dataset.tip.slice(0, i))}</div><div style="max-width:300px;white-space:normal;line-height:1.6">${esc(t.dataset.tip.slice(i + 1))}</div>`;
-    });
   }
   wireThreads();
 
