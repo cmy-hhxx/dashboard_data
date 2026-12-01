@@ -16,6 +16,7 @@ import json
 import re
 import secrets
 import shutil
+import tempfile
 import threading
 import time
 import urllib.error
@@ -42,6 +43,7 @@ from .config import (
 from .engines import (
     EngineBackend,
     VendoredEngineBackend,
+    compute_attribution_source_hash,
     extract_attribution_result,
     extract_case_key,
     extract_trace_identity,
@@ -692,20 +694,23 @@ class PipelineManager:
             ]
             if missing_oids:
                 try:
-                    hr_work = work_dir / "slice_hr" / ckey
-                    exp = self.store.export_missing_historical_hr_inputs(missing_oids, hr_work / "export")
-                    if exp.get("missing_count", 0) > 0:
-                        hr_out = hr_work / "attribution_human_read.jsonl"
-                        self.engine.human_read(
-                            input_path=exp["input_path"],
-                            attribution_path=exp["attribution_path"],
-                            output_path=hr_out,
-                            work_dir=hr_work / "run",
-                            compact_path=exp.get("compact_path"),
-                        )
-                        self.store.commit_historical_human_read(hr_out, exp["output_id_by_trace"])
-                        for c in ready_cases:
-                            c["human_read_status"] = "done"
+                    slice_hr_root = work_dir / "slice_hr"
+                    slice_hr_root.mkdir(parents=True, exist_ok=True)
+                    with tempfile.TemporaryDirectory(prefix=f"{ckey}-", dir=slice_hr_root) as tmp_slice_hr:
+                        hr_work = Path(tmp_slice_hr)
+                        exp = self.store.export_missing_historical_hr_inputs(missing_oids, hr_work / "export")
+                        if exp.get("missing_count", 0) > 0:
+                            hr_out = hr_work / "attribution_human_read.jsonl"
+                            self.engine.human_read(
+                                input_path=exp["input_path"],
+                                attribution_path=exp["attribution_path"],
+                                output_path=hr_out,
+                                work_dir=hr_work / "run",
+                                compact_path=exp.get("compact_path"),
+                            )
+                            self.store.commit_historical_human_read(hr_out, exp["output_id_by_trace"])
+                            for c in ready_cases:
+                                c["human_read_status"] = "done"
                 except Exception as exc:  # noqa: BLE001
                     self.store.add_event(
                         run_id,
@@ -897,33 +902,50 @@ class PipelineManager:
         ) -> tuple[dict[str, Any] | None, str, str | None]:
             if not self.cfg.human_read_enabled:
                 return None, "skipped", None
-            hr_dir = work_dir / "hr" / case_key
-            hr_dir.mkdir(parents=True, exist_ok=True)
-            in_p = hr_dir / "in.jsonl"
-            at_p = hr_dir / "attr.jsonl"
-            out_p = hr_dir / "hr.jsonl"
-            cp_p: Path | None = None
-            in_p.write_text(json.dumps(raw_tr or {}, ensure_ascii=False, separators=(",", ":")) + "\n", encoding="utf-8")
-            at_p.write_text(json.dumps(attr_row, ensure_ascii=False, separators=(",", ":")) + "\n", encoding="utf-8")
-            if isinstance(compact_rec, dict):
-                cp_p = hr_dir / "compact.jsonl"
-                cp_p.write_text(json.dumps(compact_rec, ensure_ascii=False, separators=(",", ":")) + "\n", encoding="utf-8")
+            hr_root = work_dir / "hr"
+            hr_root.mkdir(parents=True, exist_ok=True)
+            expected_hash = compute_attribution_source_hash(attr_row)
             try:
-                res = self.engine.human_read(
-                    input_path=in_p,
-                    attribution_path=at_p,
-                    output_path=out_p,
-                    work_dir=hr_dir / "work",
-                    compact_path=cp_p,
-                )
-                if res.get("skipped"):
-                    return None, "skipped", None
-                if out_p.is_file() and out_p.stat().st_size > 0:
-                    first_line = out_p.read_text(encoding="utf-8", errors="replace").splitlines()[0].strip()
-                    if first_line:
-                        hr_rec = json.loads(first_line)
-                        hr_summary = _extract_hr_summary(hr_rec)
-                        return hr_rec, "done", hr_summary
+                # Always isolate each translation in a fresh temp work_dir so re-evaluations
+                # never append behind stale rows or reuse a mismatched `.state/state.sqlite3`.
+                with tempfile.TemporaryDirectory(prefix=f"{case_key}-", dir=hr_root) as tmp_hr_dir:
+                    hr_dir = Path(tmp_hr_dir)
+                    in_p = hr_dir / "in.jsonl"
+                    at_p = hr_dir / "attr.jsonl"
+                    out_p = hr_dir / "hr.jsonl"
+                    cp_p: Path | None = None
+                    in_p.write_text(json.dumps(raw_tr or {}, ensure_ascii=False, separators=(",", ":")) + "\n", encoding="utf-8")
+                    at_p.write_text(json.dumps(attr_row, ensure_ascii=False, separators=(",", ":")) + "\n", encoding="utf-8")
+                    if isinstance(compact_rec, dict):
+                        cp_p = hr_dir / "compact.jsonl"
+                        cp_p.write_text(json.dumps(compact_rec, ensure_ascii=False, separators=(",", ":")) + "\n", encoding="utf-8")
+                    res = self.engine.human_read(
+                        input_path=in_p,
+                        attribution_path=at_p,
+                        output_path=out_p,
+                        work_dir=hr_dir / "work",
+                        compact_path=cp_p,
+                    )
+                    if res.get("skipped"):
+                        return None, "skipped", None
+                    if out_p.is_file() and out_p.stat().st_size > 0:
+                        lines = [ln.strip() for ln in out_p.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+                        picked: dict[str, Any] | None = None
+                        for raw_ln in reversed(lines):
+                            cand_rec = json.loads(raw_ln)
+                            if not isinstance(cand_rec, dict):
+                                continue
+                            hr_meta = cand_rec.get("_human_read") if isinstance(cand_rec.get("_human_read"), dict) else {}
+                            got_hash = str(hr_meta.get("source_hash") or "").strip()
+                            if got_hash and got_hash != expected_hash:
+                                continue
+                            picked = cand_rec
+                            break
+                        if picked is None and lines:
+                            raise ValueError(f"human_read source_hash 不匹配（expected={expected_hash}），拒绝复用旧译文")
+                        if picked is not None:
+                            hr_summary = _extract_hr_summary(picked)
+                            return picked, "done", hr_summary
                 return None, "degraded", None
             except Exception as exc:  # noqa: BLE001
                 self.store.add_event(

@@ -14,6 +14,7 @@ Key capabilities:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -36,6 +37,56 @@ from .config import (
 
 _CASE_KEY_RE = re.compile(r"(eq_\d{4,6})")
 _EVAL_FAIL_RE = re.compile(r"\[eval\]\s+case=(\S+)\s+(failed|error):\s*(.+)$")
+_HR_PROBLEM_FIELDS = ("label", "problem_phenomena", "reason", "severity_reason")
+
+
+def _hr_qt(val: Any) -> str:
+    if isinstance(val, str):
+        return val
+    return "" if val is None else str(val)
+
+
+def _hr_canon(val: Any) -> str:
+    if val is None:
+        return "null"
+    if isinstance(val, (bool, int, float, str)):
+        return json.dumps(val, ensure_ascii=False)
+    if isinstance(val, list):
+        return "[" + ",".join(_hr_canon(x) for x in val) + "]"
+    if isinstance(val, dict):
+        items = sorted(val.items(), key=lambda kv: kv[0])
+        return "{" + ",".join(json.dumps(k, ensure_ascii=False) + ":" + _hr_canon(v) for k, v in items) + "}"
+    return json.dumps(str(val), ensure_ascii=False)
+
+
+def compute_attribution_source_hash(record: dict[str, Any]) -> str:
+    """Compute the exact 16-hex SHA-256 `source_hash` matching `human-read.mjs`'s `Oa(e)`."""
+    turns = record.get("turns") if isinstance(record.get("turns"), list) else []
+    sprobs = record.get("session_problem") if isinstance(record.get("session_problem"), list) else []
+
+    def _norm_prob(prob: Any) -> dict[str, str]:
+        p = prob if isinstance(prob, dict) else {}
+        return {field: _hr_qt(p.get(field)) for field in _HR_PROBLEM_FIELDS}
+
+    payload = {
+        "session_summary": _hr_qt(record.get("session_summary")),
+        "turns": [
+            {
+                "summary": _hr_qt(t.get("summary") if isinstance(t, dict) else None),
+                "problem": [
+                    _norm_prob(p)
+                    for p in (
+                        t.get("problem")
+                        if isinstance(t, dict) and isinstance(t.get("problem"), list)
+                        else []
+                    )
+                ],
+            }
+            for t in turns
+        ],
+        "session_problem": [_norm_prob(p) for p in sprobs],
+    }
+    return hashlib.sha256(_hr_canon(payload).encode("utf-8")).hexdigest()[:16]
 
 
 def ensure_vendor_on_path() -> None:

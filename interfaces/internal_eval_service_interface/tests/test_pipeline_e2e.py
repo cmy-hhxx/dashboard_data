@@ -500,6 +500,67 @@ class TestPipelineE2E(unittest.TestCase):
         finally:
             pm2.stop()
 
+    def test_human_read_uses_isolated_work_dir_and_rejects_stale_source_hash(self) -> None:
+        from internal_eval.engines import compute_attribution_source_hash
+
+        seen_work_dirs: list[Path] = []
+
+        class _StaleHashEngine(_FakeEngine):
+            def human_read(self, *, input_path, attribution_path, output_path, work_dir, compact_path=None):
+                seen_work_dirs.append(work_dir)
+                row = json.loads(attribution_path.read_text(encoding="utf-8").splitlines()[0])
+                ck = extract_case_key(row) or ""
+                hr = dict(row)
+                if ck == "eq_00001":
+                    # Simulate a stale cached translation whose source_hash does NOT match attr_row
+                    hr["_human_read"] = {"source_hash": "0000000000000000", "prompt_version": "v1.3"}
+                    hr["turns"] = [{"summary": "旧译文不应入库"}]
+                    output_path.write_text(json.dumps(hr, ensure_ascii=False) + "\n", encoding="utf-8")
+                else:
+                    # Emit a stale line first + fresh matching hash line second -> must pick matching line
+                    stale = dict(row)
+                    stale["_human_read"] = {"source_hash": "1111111111111111", "prompt_version": "v1.3"}
+                    stale["turns"] = [{"summary": "旧译文行0"}]
+                    fresh = dict(row)
+                    fresh["_human_read"] = {
+                        "source_hash": compute_attribution_source_hash(row),
+                        "prompt_version": "v1.3",
+                    }
+                    fresh["turns"] = [{"summary": f"新译文 {ck}"}]
+                    output_path.write_text(
+                        json.dumps(stale, ensure_ascii=False) + "\n" + json.dumps(fresh, ensure_ascii=False) + "\n",
+                        encoding="utf-8",
+                    )
+                return {"copied": True}
+
+        cfg = load_config(
+            env={"INTERNAL_EVAL_WORK_ROOT": self.tmp.name, "INTERNAL_EVAL_COLLECTOR_MODE": "mock"},
+            env_file=Path("/nonexistent_env_file"),
+        )
+        pm = PipelineManager(
+            cfg,
+            self.store,
+            engine=_StaleHashEngine(eval_delay_sec=0.0),
+            collector=MockCollectorAdapter(cfg, trace_delay_sec=0.0),
+            start_worker=True,
+        )
+        try:
+            run, _ = pm.submit_run({"eval_type": "internal_eval", "bench_key": "aime_bench_v2", "ratio": 0.5, "seed": 11, "online": True})
+            done = self._wait_terminal(self.store, run["run_id"], timeout=8.0)
+            self.assertEqual(done["status"], "succeeded")
+            # Each translation must have received a unique isolated temp work_dir
+            self.assertEqual(len(seen_work_dirs), len(set(seen_work_dirs)))
+            cases = {c["case_key"]: c for c in self.store.get_candidate_cases(run["run_id"])}
+            for ck, c in cases.items():
+                if ck == "eq_00001":
+                    self.assertEqual(c["human_read_status"], "degraded")
+                    self.assertIsNone(c.get("human_read_summary"))
+                else:
+                    self.assertEqual(c["human_read_status"], "done")
+                    self.assertEqual(c.get("human_read_summary"), f"新译文 {ck}")
+        finally:
+            pm.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -709,6 +709,14 @@ class RunStore:
     ) -> dict[str, int]:
         return {"updated": 0}
 
+    def backfill_case_human_reads(
+        self,
+        run_id: str,
+        candidate_key: str,
+        hr_by_case_key: dict[str, dict[str, Any]],
+    ) -> dict[str, int]:
+        return {"updated": 0}
+
     def refresh_cluster_assignments(
         self,
         run_id: str,
@@ -2802,6 +2810,124 @@ class PgRunStore(RunStore):
                     WHERE case_id = %s AND compact_file_id IS NULL
                     """,
                     (fid, off, ln, case_id),
+                )
+        return {"updated": len(to_pack)}
+
+    def backfill_case_human_reads(
+        self,
+        run_id: str,
+        candidate_key: str,
+        hr_by_case_key: dict[str, dict[str, Any]],
+    ) -> dict[str, int]:
+        """Persist fresh human_read translations (Blob-First Zstd) and refresh `hr_*` + `extra.human_read_summary`."""
+        if not hr_by_case_key:
+            return {"updated": 0}
+        with self._blob_lock, self.dc.db.transaction() as conn:
+            rrow = conn.execute(
+                "SELECT round_id, model, eval_type, released_at FROM public.ab_rounds WHERE round_key = %s FOR UPDATE",
+                (run_id,),
+            ).fetchone()
+            if not rrow:
+                raise KeyError(run_id)
+            round_id = int(rrow["round_id"])
+            model = str(rrow["model"])
+            eval_type = str(rrow.get("eval_type") or "rsi")
+            yr = rrow["released_at"].strftime("%Y") if isinstance(rrow["released_at"], date) else date.today().strftime("%Y")
+
+            crow = conn.execute(
+                "SELECT candidate_id FROM public.ab_candidates WHERE round_id = %s AND candidate_key = %s",
+                (round_id, candidate_key),
+            ).fetchone()
+            if not crow:
+                raise KeyError(f"{run_id}/{candidate_key}")
+            candidate_id = int(crow["candidate_id"])
+
+            seq = int(
+                conn.execute(
+                    "SELECT COALESCE(MAX(change_seq), 0) AS s FROM public.ab_candidate_cases WHERE round_id = %s",
+                    (round_id,),
+                ).fetchone()["s"]
+                or 0
+            )
+            target_rows = conn.execute(
+                """
+                SELECT cc.case_id, cc.trace_id, t.case_key
+                FROM public.ab_candidate_cases cc
+                JOIN public.ab_targets t ON t.target_id = cc.target_id
+                WHERE cc.round_id = %s AND cc.candidate_id = %s
+                  AND t.case_key = ANY(%s)
+                ORDER BY cc.case_id ASC
+                """,
+                (round_id, candidate_id, list(hr_by_case_key.keys())),
+            ).fetchall()
+
+            to_pack: list[tuple[int, str, bytes, int]] = []
+            for row in target_rows:
+                ck = str(row["case_key"])
+                rec = hr_by_case_key.get(ck)
+                if not isinstance(rec, dict):
+                    continue
+                delta, _, _ = self._extract_hr_delta(
+                    rec,
+                    "attribution",
+                    trace_id=str(row.get("trace_id") or ""),
+                    model=model,
+                    biz_day=date.today().isoformat(),
+                )
+                turns = rec.get("turns") if isinstance(rec.get("turns"), list) else []
+                hr_summary = "\n".join(
+                    str(t.get("summary") or "").strip()
+                    for t in turns
+                    if isinstance(t, dict) and t.get("summary")
+                ).strip()
+                fr, rlen = self._compress_record_line(delta, level=self.pg_cfg.zstd_level)
+                to_pack.append((int(row["case_id"]), hr_summary, fr, rlen))
+            if not to_pack:
+                return {"updated": 0}
+
+            rel_path = self._ab_candidate_rel_path(model, yr, run_id, candidate_key, "human_read", eval_type=eval_type)
+            pf = conn.execute(
+                """
+                INSERT INTO public.pack_files(domain, kind, model, rel_path, status)
+                VALUES ('ab', 'human_read', %s, %s, 'active')
+                ON CONFLICT (rel_path) DO UPDATE SET updated_at = now()
+                RETURNING file_id
+                """,
+                (model, rel_path),
+            ).fetchone()
+            fid = int(pf["file_id"])
+            ptrs = self._append_frames_batch(self.pg_cfg.data_root / rel_path, [x[2] for x in to_pack], fsync=True)
+            last_off, last_ln = ptrs[-1]
+            conn.execute(
+                """
+                UPDATE public.pack_files
+                SET committed_bytes = GREATEST(committed_bytes, %s),
+                    uncompressed_bytes = uncompressed_bytes + %s,
+                    record_count = record_count + %s,
+                    updated_at = now()
+                WHERE file_id = %s
+                """,
+                (last_off + last_ln, sum(x[3] for x in to_pack), len(to_pack), fid),
+            )
+            for (case_id, hr_summary, _, _), (off, ln) in zip(to_pack, ptrs):
+                seq += 1
+                conn.execute(
+                    """
+                    UPDATE public.ab_candidate_cases
+                    SET hr_file_id = %s,
+                        hr_offset = %s,
+                        hr_len = %s,
+                        change_seq = %s,
+                        extra = jsonb_set(
+                            jsonb_set(COALESCE(extra, '{}'::jsonb), '{human_read_status}', '"done"'::jsonb, true),
+                            '{human_read_summary}',
+                            to_jsonb(%s::text),
+                            true
+                        ),
+                        updated_at = now()
+                    WHERE case_id = %s
+                    """,
+                    (fid, off, ln, seq, hr_summary, case_id),
                 )
         return {"updated": len(to_pack)}
 
