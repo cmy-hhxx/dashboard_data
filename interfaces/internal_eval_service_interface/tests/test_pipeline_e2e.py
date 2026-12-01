@@ -26,10 +26,19 @@ from internal_eval.store import InMemoryRunStore
 class _FakeEngine(EngineBackend):
     """Deterministic streaming engine supporting GOLD, problem traces, human_read failure, and auto_leaf."""
 
-    def __init__(self, *, fail_hr_case_keys: set[str] | None = None, eval_delay_sec: float = 0.0, change_leaf_on_final: bool = True):
+    def __init__(
+        self,
+        *,
+        fail_hr_case_keys: set[str] | None = None,
+        eval_delay_sec: float = 0.0,
+        change_leaf_on_final: bool = True,
+        late_compact: bool = False,
+    ):
         self.fail_hr_case_keys = set(fail_hr_case_keys or set())
         self.eval_delay_sec = eval_delay_sec
         self.change_leaf_on_final = change_leaf_on_final
+        self.late_compact = late_compact
+        self.hr_compact_case_keys: set[str] = set()
 
     def prepare(self, *, raw_input_path: Path, output_path: Path, audit_path: Path, batch_id: str, version: str) -> dict[str, Any]:
         output_path.write_text(raw_input_path.read_text(encoding="utf-8"), encoding="utf-8")
@@ -48,8 +57,10 @@ class _FakeEngine(EngineBackend):
         on_case_error,
         cancel_check,
         compact_output: Path | None = None,
+        on_compact_row=None,
     ) -> dict[str, Any]:
         rows = [json.loads(line) for line in input_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        late_compacts: list[dict[str, Any]] = []
         for rec in rows:
             if cancel_check():
                 break
@@ -64,19 +75,40 @@ class _FakeEngine(EngineBackend):
                 if eq_num % 2 == 0
                 else [{"severity": "P1", "component": "tool", "label": f"Tool failure on {ck}", "turn_index": 0}]
             )
+            compact_row = {
+                "session_meta": {"trace_id": tid, "session_id": sid, "case_key": ck, "case_id": rec.get("case_id")},
+                "trace_meta": {"trace_id": tid},
+                "turns": [{"turn_index": 0, "compact_text": f"Compact {ck}"}],
+            }
             attr_row = {
                 "case_key": ck,
                 "session_meta": {"trace_id": tid, "session_id": sid, "request_time": rtime, "case_key": ck},
                 "turns": [{"meta": {"trace_id": tid, "case_key": ck}, "summary": f"Eval summary {ck}", "is_correct": not probs, "problem": probs}],
             }
+            if not self.late_compact:
+                if compact_output is not None:
+                    with compact_output.open("a", encoding="utf-8") as cfh:
+                        cfh.write(json.dumps(compact_row, ensure_ascii=False) + "\n")
+                if on_compact_row is not None:
+                    on_compact_row(compact_row)
+            else:
+                late_compacts.append(compact_row)
             with output_path.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(attr_row, ensure_ascii=False) + "\n")
             on_row(attr_row)
+        for crow in late_compacts:
+            if compact_output is not None:
+                with compact_output.open("a", encoding="utf-8") as cfh:
+                    cfh.write(json.dumps(crow, ensure_ascii=False) + "\n")
+            if on_compact_row is not None:
+                on_compact_row(crow)
         return {"returncode": 0}
 
     def human_read(self, *, input_path: Path, attribution_path: Path, output_path: Path, work_dir: Path, compact_path: Path | None = None) -> dict[str, Any]:
         row = json.loads(attribution_path.read_text(encoding="utf-8").splitlines()[0])
         ck = extract_case_key(row) or ""
+        if compact_path is not None and compact_path.is_file() and compact_path.stat().st_size > 0:
+            self.hr_compact_case_keys.add(ck)
         if ck in self.fail_hr_case_keys:
             raise RuntimeError("simulated human_read timeout")
         hr = dict(row)
@@ -387,6 +419,86 @@ class TestPipelineE2E(unittest.TestCase):
             self.assertEqual(done["progress"]["in_progress"], 0)
         finally:
             pm.stop()
+
+    def test_compact_streamed_and_late_backfilled(self) -> None:
+        cfg = load_config(
+            env={"INTERNAL_EVAL_WORK_ROOT": self.tmp.name, "INTERNAL_EVAL_COLLECTOR_MODE": "mock"},
+            env_file=Path("/nonexistent_env_file"),
+        )
+        # 1) Normal ordering: compact emitted before attribution -> persisted AND passed to human_read
+        eng_normal = _FakeEngine(eval_delay_sec=0.0, late_compact=False)
+        pm1 = PipelineManager(cfg, self.store, engine=eng_normal, collector=MockCollectorAdapter(cfg, trace_delay_sec=0.0), start_worker=True)
+        try:
+            r1, _ = pm1.submit_run({"eval_type": "internal_eval", "bench_key": "aime_bench_v2", "ratio": 0.5, "seed": 7, "online": True})
+            done1 = self._wait_terminal(self.store, r1["run_id"], timeout=8.0)
+            self.assertEqual(done1["status"], "succeeded")
+            live_cases = self.store.get_candidate_cases(r1["run_id"])
+            self.assertEqual(len(live_cases), 2)
+            for c in live_cases:
+                self.assertTrue(c.get("has_compact"), f"missing compact on {c['case_key']}")
+                self.assertIn(c["case_key"], eng_normal.hr_compact_case_keys)
+        finally:
+            pm1.stop()
+
+        # 2) Late ordering: compact flushed after attribution -> reconciled via backfill_case_compacts
+        eng_late = _FakeEngine(eval_delay_sec=0.0, late_compact=True)
+        pm2 = PipelineManager(cfg, self.store, engine=eng_late, collector=MockCollectorAdapter(cfg, trace_delay_sec=0.0), start_worker=True)
+        try:
+            r2, _ = pm2.submit_run({"eval_type": "internal_eval", "bench_key": "aime_bench_v2", "ratio": 1.0, "online": True})
+            done2 = self._wait_terminal(self.store, r2["run_id"], timeout=8.0)
+            self.assertEqual(done2["status"], "succeeded")
+            for c in self.store.get_candidate_cases(r2["run_id"]):
+                self.assertTrue(c.get("has_compact"), f"late compact not reconciled on {c['case_key']}")
+        finally:
+            pm2.stop()
+
+    def test_retry_failed_resumes_cancelled_run_with_pending_and_interrupted(self) -> None:
+        cfg = load_config(
+            env={"INTERNAL_EVAL_WORK_ROOT": self.tmp.name, "INTERNAL_EVAL_COLLECTOR_MODE": "mock"},
+            env_file=Path("/nonexistent_env_file"),
+        )
+        pm = PipelineManager(
+            cfg,
+            self.store,
+            engine=_FakeEngine(eval_delay_sec=0.0),
+            collector=MockCollectorAdapter(cfg, trace_delay_sec=0.0),
+            start_worker=False,
+        )
+        run, _ = pm.submit_run({"eval_type": "rsi", "bench_key": "aime_bench_v2", "ratio": 1.0, "online": True})
+        targets, _ = self.store.sample_bench_targets(bench_key="aime_bench_v2", model="aime_v2", ratio=1.0)
+        self.store.set_targets_and_init_cases(run["run_id"], targets)
+        ckey = self.store.get_candidates(run["run_id"])[0]["candidate_key"]
+
+        # Simulate a cancelled mid-flight run: 1 ready, 1 failed, 1 evaluating, 1 pending
+        self.store.commit_ready_cases(
+            run["run_id"],
+            ckey,
+            [{"case_key": "eq_00001", "trace_id": "t1", "is_gold": True, "problems": [], "compact_record": {"k": 1}}],
+        )
+        self.store.mark_case_stage(run["run_id"], ckey, "eq_00002", status="failed", failed_stage="eval", error_code="EVAL_ERROR")
+        self.store.mark_case_stage(run["run_id"], ckey, "eq_00003", status="evaluating")
+        # eq_00004 remains pending
+        pm.cancel_run(run["run_id"])
+        self.store.update_run(run["run_id"], status="cancelled", stage="cancelled")
+
+        # Start worker and resume via standard retry_failed()
+        pm2 = PipelineManager(
+            cfg,
+            self.store,
+            engine=_FakeEngine(eval_delay_sec=0.0),
+            collector=MockCollectorAdapter(cfg, trace_delay_sec=0.0),
+            start_worker=True,
+        )
+        try:
+            res = pm2.retry_failed(run["run_id"])
+            self.assertEqual(res["reset_total"], 2)  # failed + evaluating
+            self.assertEqual(res["pending_total"], 3)  # 2 reset + 1 already pending
+            self.assertEqual(res["resume_total"], 3)
+            done = self._wait_terminal(self.store, run["run_id"], timeout=8.0)
+            self.assertEqual(done["status"], "succeeded")
+            self.assertEqual(done["progress"]["ready"], 4)
+        finally:
+            pm2.stop()
 
 
 if __name__ == "__main__":

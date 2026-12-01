@@ -412,15 +412,9 @@ class TaskManagerCollectorAdapter(TraceCollectorAdapter):
         return state
 
     def cancel(self, run: dict[str, Any]) -> None:
-        runtime = run.get("runtime") if isinstance(run.get("runtime"), dict) else {}
-        tm = runtime.get("task_manager") if isinstance(runtime.get("task_manager"), dict) else {}
-        task_id = str(tm.get("task_id") or "").strip()
-        if not task_id:
-            return
-        try:
-            self._make_client().cancel_task(task_id)
-        except Exception:
-            pass
+        # Decoupled by design: cancelling an internal-eval run only stops local polling/eval
+        # via `cancel_check()` and MUST NOT cascade-cancel the external TaskManager task.
+        return
 
     def _start_poller(
         self,

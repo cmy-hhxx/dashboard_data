@@ -701,6 +701,14 @@ class RunStore:
     ) -> dict[str, Any]:
         raise NotImplementedError
 
+    def backfill_case_compacts(
+        self,
+        run_id: str,
+        candidate_key: str,
+        compact_by_case_key: dict[str, dict[str, Any]],
+    ) -> dict[str, int]:
+        return {"updated": 0}
+
     def refresh_cluster_assignments(
         self,
         run_id: str,
@@ -2710,6 +2718,93 @@ class PgRunStore(RunStore):
                 updated_cases += 1
         return {"updated": updated_cases, "latest_seq": seq}
 
+    def backfill_case_compacts(
+        self,
+        run_id: str,
+        candidate_key: str,
+        compact_by_case_key: dict[str, dict[str, Any]],
+    ) -> dict[str, int]:
+        if not compact_by_case_key:
+            return {"updated": 0}
+        with self._blob_lock, self.dc.db.transaction() as conn:
+            rrow = conn.execute(
+                "SELECT round_id, model, eval_type, released_at FROM public.ab_rounds WHERE round_key = %s FOR UPDATE",
+                (run_id,),
+            ).fetchone()
+            if not rrow:
+                raise KeyError(run_id)
+            round_id = int(rrow["round_id"])
+            model = str(rrow["model"])
+            eval_type = str(rrow.get("eval_type") or "rsi")
+            yr = rrow["released_at"].strftime("%Y") if isinstance(rrow["released_at"], date) else date.today().strftime("%Y")
+
+            crow = conn.execute(
+                "SELECT candidate_id FROM public.ab_candidates WHERE round_id = %s AND candidate_key = %s",
+                (round_id, candidate_key),
+            ).fetchone()
+            if not crow:
+                raise KeyError(f"{run_id}/{candidate_key}")
+            candidate_id = int(crow["candidate_id"])
+
+            missing_rows = conn.execute(
+                """
+                SELECT cc.case_id, t.case_key
+                FROM public.ab_candidate_cases cc
+                JOIN public.ab_targets t ON t.target_id = cc.target_id
+                WHERE cc.round_id = %s AND cc.candidate_id = %s
+                  AND cc.compact_file_id IS NULL
+                  AND t.case_key = ANY(%s)
+                ORDER BY cc.case_id ASC
+                """,
+                (round_id, candidate_id, list(compact_by_case_key.keys())),
+            ).fetchall()
+            to_pack: list[tuple[int, bytes, int]] = []
+            for row in missing_rows:
+                rec = compact_by_case_key.get(str(row["case_key"]))
+                if isinstance(rec, dict):
+                    fr, rlen = self._compress_record_line(rec, level=self.pg_cfg.zstd_level)
+                    to_pack.append((int(row["case_id"]), fr, rlen))
+            if not to_pack:
+                return {"updated": 0}
+
+            rel_path = self._ab_candidate_rel_path(model, yr, run_id, candidate_key, "compact", eval_type=eval_type)
+            pf = conn.execute(
+                """
+                INSERT INTO public.pack_files(domain, kind, model, rel_path, status)
+                VALUES ('ab', 'compact', %s, %s, 'active')
+                ON CONFLICT (rel_path) DO UPDATE SET updated_at = now()
+                RETURNING file_id
+                """,
+                (model, rel_path),
+            ).fetchone()
+            fid = int(pf["file_id"])
+            ptrs = self._append_frames_batch(self.pg_cfg.data_root / rel_path, [x[1] for x in to_pack], fsync=True)
+            last_off, last_ln = ptrs[-1]
+            conn.execute(
+                """
+                UPDATE public.pack_files
+                SET committed_bytes = GREATEST(committed_bytes, %s),
+                    uncompressed_bytes = uncompressed_bytes + %s,
+                    record_count = record_count + %s,
+                    updated_at = now()
+                WHERE file_id = %s
+                """,
+                (last_off + last_ln, sum(x[2] for x in to_pack), len(to_pack), fid),
+            )
+            for (case_id, _, _), (off, ln) in zip(to_pack, ptrs):
+                conn.execute(
+                    """
+                    UPDATE public.ab_candidate_cases
+                    SET compact_file_id = %s,
+                        compact_offset = %s,
+                        compact_len = %s,
+                        updated_at = now()
+                    WHERE case_id = %s AND compact_file_id IS NULL
+                    """,
+                    (fid, off, ln, case_id),
+                )
+        return {"updated": len(to_pack)}
+
     def reset_failed_cases_for_retry(
         self,
         run_id: str,
@@ -2722,17 +2817,21 @@ class PgRunStore(RunStore):
             if not rrow:
                 raise KeyError(run_id)
             round_id = int(rrow["round_id"])
-            clauses = ["cc.round_id = %s", "cc.status IN ('failed', 'rejected')"]
-            params: list[Any] = [round_id]
             if stages:
-                clauses.append("cc.failed_stage = ANY(%s)")
-                params.append(stages)
+                clauses = ["cc.round_id = %s", "cc.status IN ('failed', 'rejected')", "cc.failed_stage = ANY(%s)"]
+                params: list[Any] = [round_id, stages]
+            else:
+                clauses = [
+                    "cc.round_id = %s",
+                    "cc.status IN ('failed', 'rejected', 'fetched', 'prepared', 'evaluating', 'evaluated', 'translated')",
+                ]
+                params = [round_id]
             if candidate_keys:
                 clauses.append("c.candidate_key = ANY(%s)")
                 params.append(candidate_keys)
             rows = conn.execute(
                 f"""
-                SELECT cc.case_id, cc.failed_stage, c.candidate_key
+                SELECT cc.case_id, cc.status, cc.failed_stage, c.candidate_key
                 FROM public.ab_candidate_cases cc
                 JOIN public.ab_candidates c ON c.candidate_id = cc.candidate_id
                 WHERE {' AND '.join(clauses)}
@@ -2741,22 +2840,39 @@ class PgRunStore(RunStore):
             ).fetchall()
             reset_by_cand: dict[str, int] = {}
             for r in rows:
-                fstage = str(r["failed_stage"] or "fetch")
-                next_st = "pending" if fstage in ("fetch", "prepare") else "prepared"
                 conn.execute(
                     """
                     UPDATE public.ab_candidate_cases
-                    SET status = %s, failed_stage = NULL, error_code = NULL,
+                    SET status = 'pending', failed_stage = NULL, error_code = NULL,
                         retry_count = retry_count + 1, updated_at = now()
                     WHERE case_id = %s
                     """,
-                    (next_st, int(r["case_id"])),
+                    (int(r["case_id"]),),
                 )
                 ckey = str(r["candidate_key"])
                 reset_by_cand[ckey] = reset_by_cand.get(ckey, 0) + 1
 
+            pending_clauses = ["cc.round_id = %s", "cc.status = 'pending'"]
+            pending_params: list[Any] = [round_id]
+            if candidate_keys:
+                pending_clauses.append("c.candidate_key = ANY(%s)")
+                pending_params.append(candidate_keys)
+            pending_total = int(
+                conn.execute(
+                    f"""
+                    SELECT COUNT(*) AS cnt
+                    FROM public.ab_candidate_cases cc
+                    JOIN public.ab_candidates c ON c.candidate_id = cc.candidate_id
+                    WHERE {' AND '.join(pending_clauses)}
+                    """,
+                    pending_params,
+                ).fetchone()["cnt"]
+                or 0
+            )
+
             total_reset = sum(reset_by_cand.values())
-            if total_reset > 0:
+            resume_total = pending_total if not stages else total_reset
+            if total_reset > 0 or (not stages and pending_total > 0):
                 conn.execute(
                     "UPDATE public.ab_run_events SET resolved = TRUE WHERE round_id = %s AND level = 'error' AND NOT resolved",
                     (round_id,),
@@ -2764,6 +2880,8 @@ class PgRunStore(RunStore):
                 extra = dict(rrow["extra"]) if isinstance(rrow["extra"], dict) else {}
                 rt = dict(extra.get("runtime")) if isinstance(extra.get("runtime"), dict) else {}
                 rt["cancel_requested"] = False
+                rt.pop("error_code", None)
+                rt.pop("error_message", None)
                 extra["runtime"] = rt
                 conn.execute(
                     """
@@ -2773,7 +2891,12 @@ class PgRunStore(RunStore):
                     """,
                     (self._Jsonb(extra), round_id),
                 )
-        return {"reset_total": total_reset, "reset_by_candidate": reset_by_cand}
+        return {
+            "reset_total": total_reset,
+            "pending_total": pending_total,
+            "resume_total": resume_total,
+            "reset_by_candidate": reset_by_cand,
+        }
 
     def add_event(
         self,
@@ -4005,6 +4128,8 @@ class InMemoryRunStore(RunStore):
                         "human_read_status": str(c.get("human_read_status") or "skipped"),
                         "human_read_summary": c.get("human_read_summary"),
                         "answer_text": c.get("answer_text") or extract_final_answer(c.get("input_record")),
+                        "has_compact": isinstance(c.get("compact_record"), dict) or bool(row.get("has_compact")),
+                        "compact_record": c.get("compact_record") if isinstance(c.get("compact_record"), dict) else row.get("compact_record"),
                         "problems": probs,
                         "cluster_paths": paths,
                         "change_seq": seq,
@@ -4013,6 +4138,26 @@ class InMemoryRunStore(RunStore):
                 )
                 committed += 1
             return {"committed": committed, "latest_seq": self._seqs.get(run_id, 0)}
+
+    def backfill_case_compacts(
+        self,
+        run_id: str,
+        candidate_key: str,
+        compact_by_case_key: dict[str, dict[str, Any]],
+    ) -> dict[str, int]:
+        with self._lock:
+            updated = 0
+            for ck, rec in (compact_by_case_key or {}).items():
+                if not isinstance(rec, dict):
+                    continue
+                row = self._cases.get(run_id, {}).get((candidate_key, str(ck)))
+                if not row or row.get("has_compact"):
+                    continue
+                row["has_compact"] = True
+                row["compact_record"] = rec
+                row["updated_at"] = utc_rfc3339()
+                updated += 1
+            return {"updated": updated}
 
     def refresh_cluster_assignments(
         self,
@@ -4052,23 +4197,33 @@ class InMemoryRunStore(RunStore):
             if run_id not in self._runs:
                 raise KeyError(run_id)
             reset_by_cand: dict[str, int] = {}
+            resettable = (
+                {"failed", "rejected"}
+                if stages
+                else {"failed", "rejected", "fetched", "prepared", "evaluating", "evaluated", "translated"}
+            )
             for row in self._cases[run_id].values():
-                if row["status"] not in ("failed", "rejected"):
+                if row["status"] not in resettable:
                     continue
                 if stages and row.get("failed_stage") not in stages:
                     continue
                 if candidate_keys and row["candidate_key"] not in candidate_keys:
                     continue
-                fstage = str(row.get("failed_stage") or "fetch")
-                row["status"] = "pending" if fstage in ("fetch", "prepare") else "prepared"
+                row["status"] = "pending"
                 row["failed_stage"] = None
                 row["error_code"] = None
                 row["error_message"] = None
                 row["retry_count"] = int(row.get("retry_count") or 0) + 1
                 ckey = row["candidate_key"]
                 reset_by_cand[ckey] = reset_by_cand.get(ckey, 0) + 1
+            pending_total = sum(
+                1
+                for row in self._cases[run_id].values()
+                if row["status"] == "pending" and (not candidate_keys or row["candidate_key"] in candidate_keys)
+            )
             total = sum(reset_by_cand.values())
-            if total > 0:
+            resume_total = pending_total if not stages else total
+            if total > 0 or (not stages and pending_total > 0):
                 for ev in self._events[run_id]:
                     if ev["level"] == "error":
                         ev["resolved"] = True
@@ -4078,7 +4233,14 @@ class InMemoryRunStore(RunStore):
                 r["finished_at"] = None
                 r["cancel_requested"] = False
                 r["runtime"]["cancel_requested"] = False
-            return {"reset_total": total, "reset_by_candidate": reset_by_cand}
+                r["runtime"].pop("error_code", None)
+                r["runtime"].pop("error_message", None)
+            return {
+                "reset_total": total,
+                "pending_total": pending_total,
+                "resume_total": resume_total,
+                "reset_by_candidate": reset_by_cand,
+            }
 
     def add_event(
         self,

@@ -172,6 +172,7 @@ class EngineBackend:
         on_case_error: Callable[[str, str], None],
         cancel_check: Callable[[], bool],
         compact_output: Path | None = None,
+        on_compact_row: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         raise NotImplementedError
 
@@ -250,6 +251,7 @@ class VendoredEngineBackend(EngineBackend):
         on_case_error: Callable[[str, str], None],
         cancel_check: Callable[[], bool],
         compact_output: Path | None = None,
+        on_compact_row: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         ensure_vendor_on_path()
         from eval_harness.runner import bundle_dir, check_node_runtime  # type: ignore
@@ -267,8 +269,11 @@ class VendoredEngineBackend(EngineBackend):
         if compact_output is not None:
             compact_output.parent.mkdir(parents=True, exist_ok=True)
 
-        # Record current offset in output_path so we only emit newly appended rows
+        # Record current offsets so we only emit newly appended rows
         start_offset = output_path.stat().st_size if output_path.is_file() else 0
+        compact_start_offset = (
+            compact_output.stat().st_size if (compact_output is not None and compact_output.is_file()) else 0
+        )
 
         api_key_env = "EVAL_PKG_API_KEY"
         spec: dict[str, Any] = {
@@ -319,34 +324,43 @@ class VendoredEngineBackend(EngineBackend):
         stderr_lines: list[str] = []
         stop_tail = threading.Event()
         drain_lock = threading.Lock()
-        tail_state = {"offset": start_offset}
+        tail_state = {"offset": start_offset, "compact_offset": compact_start_offset}
+
+        def _drain_jsonl(path: Path | None, state_key: str) -> list[dict[str, Any]]:
+            rows: list[dict[str, Any]] = []
+            if path is None or not path.is_file():
+                return rows
+            size = path.stat().st_size
+            if size <= tail_state[state_key]:
+                return rows
+            with path.open("rb") as fh:
+                fh.seek(tail_state[state_key])
+                chunk = fh.read()
+            last_nl = chunk.rfind(b"\n")
+            if last_nl < 0:
+                return rows
+            complete = chunk[: last_nl + 1]
+            tail_state[state_key] += len(complete)
+            for raw_line in complete.splitlines():
+                text = raw_line.decode("utf-8", "replace").strip()
+                if not text:
+                    continue
+                try:
+                    row = json.loads(text)
+                except ValueError:
+                    continue
+                if isinstance(row, dict):
+                    rows.append(row)
+            return rows
 
         def _drain_output() -> None:
-            new_rows: list[dict[str, Any]] = []
             with drain_lock:
-                if not output_path.is_file():
-                    return
-                size = output_path.stat().st_size
-                if size <= tail_state["offset"]:
-                    return
-                with output_path.open("rb") as fh:
-                    fh.seek(tail_state["offset"])
-                    chunk = fh.read()
-                last_nl = chunk.rfind(b"\n")
-                if last_nl < 0:
-                    return
-                complete = chunk[: last_nl + 1]
-                tail_state["offset"] += len(complete)
-                for raw_line in complete.splitlines():
-                    text = raw_line.decode("utf-8", "replace").strip()
-                    if not text:
-                        continue
-                    try:
-                        row = json.loads(text)
-                    except ValueError:
-                        continue
-                    if isinstance(row, dict):
-                        new_rows.append(row)
+                # Drain compact_output BEFORE output_path so compact_record is available to on_row
+                new_compacts = _drain_jsonl(compact_output, "compact_offset") if on_compact_row is not None else []
+                new_rows = _drain_jsonl(output_path, "offset")
+            if on_compact_row is not None:
+                for crow in new_compacts:
+                    on_compact_row(crow)
             for row in new_rows:
                 on_row(row)
 

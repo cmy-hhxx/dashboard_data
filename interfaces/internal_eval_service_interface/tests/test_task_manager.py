@@ -508,6 +508,14 @@ class TestTaskManagerRoutingAndDropDir(unittest.TestCase):
         self.assertIn("reset_failed(count=2)", rec["actions"])
         self.assertNotIn("start", rec["actions"])
 
+    def test_cancel_is_decoupled_from_task_manager(self) -> None:
+        adapter = TaskManagerCollectorAdapter(self.cfg)
+        self.tm.cancel_calls = 0
+        # Even when runtime holds an active TM task_id, cancel() must NOT cascade-cancel TaskManager
+        run = {"run_id": "r_cancel_decoupled", "runtime": {"task_manager": {"task_id": "tm_keep_alive"}}}
+        adapter.cancel(run)
+        self.assertEqual(self.tm.cancel_calls, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

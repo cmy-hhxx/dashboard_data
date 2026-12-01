@@ -423,12 +423,10 @@ class PipelineManager:
         return run, created
 
     def cancel_run(self, run_id: str) -> dict[str, Any] | None:
+        # Strictly decoupled from external TaskManager: cancelling an internal-eval run
+        # only stops local polling & evaluation workers without cancelling TaskManager tasks.
         run = self.store.request_cancel(run_id)
         if run:
-            try:
-                self.collector.cancel(run)
-            except Exception:
-                pass
             self._get_run_wake(run_id).set()
         return run
 
@@ -455,7 +453,7 @@ class PipelineManager:
                     max_queued_runs=self.cfg.max_queued_runs,
                 )
             res = self.store.reset_failed_cases_for_retry(run_id, stages=stages, candidate_keys=candidate_keys)
-        if res["reset_total"] > 0:
+        if res.get("resume_total", res["reset_total"]) > 0:
             self._wake.set()
         return res
 
@@ -883,7 +881,13 @@ class PipelineManager:
         first_cluster_done = False
         last_cluster_ts = time.monotonic()
 
-        def _translate_single(case_key: str, raw_tr: dict[str, Any] | None, attr_row: dict[str, Any]) -> tuple[dict[str, Any] | None, str, str | None]:
+        def _translate_single(
+            case_key: str,
+            raw_tr: dict[str, Any] | None,
+            attr_row: dict[str, Any],
+            *,
+            compact_rec: dict[str, Any] | None = None,
+        ) -> tuple[dict[str, Any] | None, str, str | None]:
             if not self.cfg.human_read_enabled:
                 return None, "skipped", None
             hr_dir = work_dir / "hr" / case_key
@@ -891,14 +895,19 @@ class PipelineManager:
             in_p = hr_dir / "in.jsonl"
             at_p = hr_dir / "attr.jsonl"
             out_p = hr_dir / "hr.jsonl"
+            cp_p: Path | None = None
             in_p.write_text(json.dumps(raw_tr or {}, ensure_ascii=False, separators=(",", ":")) + "\n", encoding="utf-8")
             at_p.write_text(json.dumps(attr_row, ensure_ascii=False, separators=(",", ":")) + "\n", encoding="utf-8")
+            if isinstance(compact_rec, dict):
+                cp_p = hr_dir / "compact.jsonl"
+                cp_p.write_text(json.dumps(compact_rec, ensure_ascii=False, separators=(",", ":")) + "\n", encoding="utf-8")
             try:
                 res = self.engine.human_read(
                     input_path=in_p,
                     attribution_path=at_p,
                     output_path=out_p,
                     work_dir=hr_dir / "work",
+                    compact_path=cp_p,
                 )
                 if res.get("skipped"):
                     return None, "skipped", None
@@ -1027,6 +1036,14 @@ class PipelineManager:
                     self.store.mark_case_stage(run_id, ckey, ck, status="evaluating")
 
                 if prep_p.is_file() and prep_p.stat().st_size > 0:
+                    batch_compacts: dict[str, dict[str, Any]] = {}
+                    missing_compact_keys: set[str] = set()
+
+                    def _on_compact_row(crow: dict[str, Any]) -> None:
+                        cck = extract_case_key(crow)
+                        if cck:
+                            batch_compacts[cck] = crow
+
                     def _on_eval_row(row: dict[str, Any]) -> None:
                         parsed = extract_attribution_result(row)
                         ck = parsed.get("case_key")
@@ -1046,7 +1063,10 @@ class PipelineManager:
                             afh.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
 
                         raw_tr = raw_record_cache.get((ckey, ck))
-                        hr_rec, hr_status, hr_summary = _translate_single(ck, raw_tr, row)
+                        comp_rec = batch_compacts.get(ck)
+                        if comp_rec is None:
+                            missing_compact_keys.add(ck)
+                        hr_rec, hr_status, hr_summary = _translate_single(ck, raw_tr, row, compact_rec=comp_rec)
                         self.store.mark_case_stage(run_id, ckey, ck, status="translated")
 
                         probs = []
@@ -1077,6 +1097,7 @@ class PipelineManager:
                             "human_read_summary": hr_summary,
                             "input_record": raw_tr,
                             "attribution_record": row,
+                            "compact_record": comp_rec,
                             "human_read_record": hr_rec,
                         }
                         if not probs:
@@ -1110,7 +1131,37 @@ class PipelineManager:
                         on_case_error=_on_eval_err,
                         cancel_check=lambda: self._is_cancelled(run_id),
                         compact_output=comp_p,
+                        on_compact_row=_on_compact_row,
                     )
+
+                    # Reconcile any compact rows flushed after their attribution row
+                    if missing_compact_keys and comp_p.is_file() and comp_p.stat().st_size > 0:
+                        for raw_line in comp_p.read_text(encoding="utf-8", errors="replace").splitlines():
+                            if not raw_line.strip():
+                                continue
+                            try:
+                                crow = json.loads(raw_line)
+                            except ValueError:
+                                continue
+                            if isinstance(crow, dict):
+                                cck = extract_case_key(crow)
+                                if cck and cck not in batch_compacts:
+                                    batch_compacts[cck] = crow
+                    if missing_compact_keys and batch_compacts:
+                        pending_by_ck = {
+                            item["case_key"]: item for item in pending_cluster_cases if isinstance(item, dict)
+                        }
+                        late_committed: dict[str, dict[str, Any]] = {}
+                        for mck in missing_compact_keys:
+                            crec = batch_compacts.get(mck)
+                            if not isinstance(crec, dict):
+                                continue
+                            if mck in pending_by_ck:
+                                pending_by_ck[mck]["compact_record"] = crec
+                            else:
+                                late_committed[mck] = crec
+                        if late_committed:
+                            self.store.backfill_case_compacts(run_id, ckey, late_committed)
 
             _flush_cluster_batch(force=is_done)
             if is_done and not pending_raw[ckey]:
