@@ -1,8 +1,17 @@
-/* 评测速度: live AIME throughput, overview concentric rings, native horizontal pipeline & gateway telemetry. */
-import { $, esc, fmt, pct, segmented, showTip, hideTip, bindTips, getJSON } from "./core.js";
+/* 评测速度: live AIME throughput, overview concentric rings, native horizontal pipeline, gateway telemetry & 3D flip internal_eval view. */
+import { $, esc, fmt, pct, segmented, showTip, hideTip, bindTips, getJSON, REDUCED } from "./core.js";
 import { fxDiagramHTML, mountFxDiagram } from "./system.js";
+import {
+  internalShellHTML,
+  createInternalState,
+  applyInternalData,
+  wireInternalControls,
+  updateInternalHeartbeat,
+} from "./speed_internal.js";
 
 const POLL_MS = 30000;
+const INTERNAL_ACTIVE_POLL_MS = 10000;
+const FLIP_ICON = `<svg class="sp-flip-ico" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M2.5 5.5h9.5m0 0L9.5 3m2.5 2.5L9.5 8M13.5 10.5H4m0 0L6.5 8M4 10.5L6.5 13" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
 const SVG_NS = "http://www.w3.org/2000/svg";
 const CHART_PAD = { L: 48, R: 24, T: 18, B: 32 };
 const RING_OUT_C = 2 * Math.PI * 64;
@@ -55,6 +64,17 @@ const S = {
   simMaxCarry: 0,
   chartRO: null,
   sourceUrl: "speed.json",
+  internalUrl: "speed/internal.json",
+  face: "daily",
+  flipBusy: false,
+  faceSegDaily: null,
+  faceSegInternal: null,
+  internalState: createInternalState(),
+  internalTimer: 0,
+  internalPollMs: POLL_MS,
+  internalInflight: false,
+  internalLastPollAt: 0,
+  internalAvailable: false,
   root: null,
   ctx: null,
 };
@@ -229,6 +249,11 @@ export function shellHTML(tax = null, pd = null) {
         <h2>评测总览</h2>
         <div class="sp-head-pills">
           <span class="sp-conn" id="spEvalState"><i></i><span id="spEvalStateText">读取中</span></span>
+          <div class="seg sp-face-seg" id="spFaceSegDaily" role="group" aria-label="评测速度视图" hidden>
+            <span class="seg-knob" aria-hidden="true"></span>
+            <button type="button" data-value="daily" aria-pressed="true">日常评测</button>
+            <button type="button" data-value="internal" aria-pressed="false">${FLIP_ICON}<span>内部评估</span><span class="sp-face-badge num" id="spInternalBadgeFront" hidden></span></button>
+          </div>
           <button type="button" class="sp-conn is-quiet is-refresh" id="spConn" title="点击立即刷新实时数据"><svg class="sp-conn-ico" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M13.2 8a5.2 5.2 0 1 1-1.4-3.55M13.2 2.8v2.6h-2.6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg><span id="spConnText">30s 实时</span></button>
         </div>
       </header>
@@ -410,6 +435,35 @@ export function shellHTML(tax = null, pd = null) {
       </div>
     </article>
   </div>`;
+}
+
+export function stageHTML(tax = null, pd = null) {
+  return `<div class="sp-stage" id="spStage" data-face="daily">
+    <div class="sp-face sp-front" id="spFront">${shellHTML(tax, pd)}</div>
+    <div class="sp-face sp-back" id="spBack" hidden>${internalShellHTML()}</div>
+  </div>`;
+}
+
+function syncInternalBadge(root, badge) {
+  if (!root) return;
+  const avail = Boolean(badge?.available);
+  S.internalAvailable = avail;
+  const segDaily = $("#spFaceSegDaily", root);
+  if (segDaily) {
+    const wasHidden = segDaily.hidden;
+    segDaily.hidden = !avail;
+    if (wasHidden && avail) S.faceSegDaily?.set(S.face, { silent: true });
+  }
+  const running = Number(badge?.running) || 0;
+  const queued = Number(badge?.queued) || 0;
+  const active = running + queued;
+  for (const id of ["spInternalBadgeFront", "spInternalBadgeBack"]) {
+    const el = $(`#${id}`, root);
+    if (!el) continue;
+    el.hidden = active <= 0;
+    el.textContent = active > 0 ? String(active) : "";
+    el.classList?.toggle("is-live", running > 0);
+  }
 }
 
 export function modelRowsHTML(data, { attrCarry = 0, clCarry = 0, selectedModel = "__all__" } = {}) {
@@ -1638,10 +1692,11 @@ export function applyData(root, data) {
 
   if (!$("#spRingAttr", root)) {
     const { tax, pd } = ctxTax(S.ctx);
-    root.innerHTML = shellHTML(tax, pd);
+    root.innerHTML = stageHTML(tax, pd);
     wireControls(root);
     mountPipeline(root, S.ctx);
   }
+  syncInternalBadge(root, data.internal_eval);
 
   const ev = deriveEvalStatus(data);
   S.liveRunning = Boolean(ev.running);
@@ -1837,9 +1892,170 @@ export function applyData(root, data) {
   drawChart(root);
 }
 
+function scheduleInternalTimer() {
+  if (S.internalTimer) {
+    clearInterval(S.internalTimer);
+    S.internalTimer = 0;
+  }
+  if (S.face !== "internal" || !isBrowser()) return;
+  S.internalTimer = setInterval(() => fetchInternalSpeed(), S.internalPollMs);
+}
+
+async function fetchInternalSpeed({ force = false } = {}) {
+  if (S.internalInflight || (!force && (document.hidden || document.documentElement.dataset.view !== "speed" || S.face !== "internal"))) return;
+  S.internalInflight = true;
+  const startedAt = Date.now();
+  const conn = S.root ? $("#spiConn", S.root) : null;
+  if (conn) {
+    conn.classList?.add("is-spinning");
+    if (S.internalState.data) setText(S.root, "spiConnText", "正在刷新…");
+  }
+  try {
+    const sep = S.internalUrl.includes("?") ? "&" : "?";
+    const data = await getJSON(`${S.internalUrl}${sep}_=${Date.now()}`, { retries: 1 });
+    if (force && isBrowser()) {
+      const waitMs = Math.max(0, 360 - (Date.now() - startedAt));
+      if (waitMs > 0) await new Promise((res) => setTimeout(res, waitMs));
+    }
+    S.internalLastPollAt = Date.now();
+    if (S.root && data) {
+      if (data.available === false) {
+        syncInternalBadge(S.root, { available: false, running: 0, queued: 0 });
+        if (S.face === "internal") await flipToFace(S.root, "daily", { animate: false, syncUrl: true });
+        return;
+      }
+      const slots = data.slots || {};
+      const activeCnt = (Number(slots.running) || 0) + (Number(slots.queued) || 0);
+      syncInternalBadge(S.root, {
+        available: true,
+        running: Number(slots.running) || 0,
+        queued: Number(slots.queued) || 0,
+      });
+      applyInternalData(S.root, data, S.internalState);
+      const nextMs = activeCnt > 0 ? INTERNAL_ACTIVE_POLL_MS : POLL_MS;
+      if (nextMs !== S.internalPollMs || force) {
+        S.internalPollMs = nextMs;
+        scheduleInternalTimer();
+      }
+    }
+  } catch (err) {
+    if (S.root) {
+      const cEl = $("#spiConn", S.root);
+      if (cEl) {
+        cEl.className = "sp-conn is-quiet is-refresh is-bad";
+        setText(S.root, "spiConnText", S.internalState.data ? "暂未连上 · 点击重试" : "读取失败");
+      }
+    }
+  } finally {
+    S.internalInflight = false;
+    if (S.root) $("#spiConn", S.root)?.classList?.remove("is-spinning");
+  }
+}
+
+export async function flipToFace(root, nextFace, { animate = true, syncUrl = true, fetch: shouldFetch = true } = {}) {
+  const target = nextFace === "internal" ? "internal" : "daily";
+  const stage = $("#spStage", root);
+  const frontEl = $("#spFront", root);
+  const backEl = $("#spBack", root);
+  if (!stage || !frontEl || !backEl) {
+    S.face = target;
+    return;
+  }
+  const curFace = stage.dataset.face || "daily";
+  S.faceSegDaily?.set(target, { silent: true });
+  S.faceSegInternal?.set(target, { silent: true });
+  if (syncUrl && S.ctx?.navigate) {
+    S.ctx.navigate({ face: target === "internal" ? "internal" : null }, { replace: true });
+  }
+  if (curFace === target) {
+    S.face = target;
+    if (target === "internal") {
+      scheduleInternalTimer();
+      if (shouldFetch && !S.internalState.data) fetchInternalSpeed({ force: true });
+    }
+    return;
+  }
+  hideTip();
+  const fromEl = curFace === "daily" ? frontEl : backEl;
+  const toEl = target === "daily" ? frontEl : backEl;
+  const sign = target === "internal" ? 1 : -1;
+  S.face = target;
+
+  const afterShow = () => {
+    stage.dataset.face = target;
+    if (target === "internal") {
+      S.faceSegInternal?.set("internal", { silent: true });
+      S.internalState.rangeSeg?.set(String(S.internalState.range), { silent: true });
+      if (S.internalState.data) applyInternalData(root, S.internalState.data, S.internalState);
+      if (shouldFetch) fetchInternalSpeed({ force: true });
+      scheduleInternalTimer();
+    } else {
+      scheduleInternalTimer();
+      S.faceSegDaily?.set("daily", { silent: true });
+      S.modeSeg?.set(S.chartMode, { silent: true });
+      S.rangeSeg?.set(String(S.range), { silent: true });
+      if (S.data) drawChart(root);
+    }
+  };
+
+  if (!animate || REDUCED || S.flipBusy || typeof fromEl.animate !== "function") {
+    fromEl.hidden = true;
+    toEl.hidden = false;
+    afterShow();
+    return;
+  }
+
+  S.flipBusy = true;
+  stage.classList.add("is-flipping");
+  try {
+    const out = fromEl.animate(
+      [
+        { transform: "perspective(2000px) rotateY(0deg) scale(1)", opacity: 1 },
+        { transform: `perspective(2000px) rotateY(${-10 * sign}deg) scale(0.985)`, opacity: 0 },
+      ],
+      { duration: 190, easing: "cubic-bezier(0.45, 0, 0.1, 1)", fill: "forwards" },
+    );
+    await out.finished.catch(() => {});
+    out.cancel();
+    fromEl.hidden = true;
+    toEl.hidden = false;
+    afterShow();
+    const enter = toEl.animate(
+      [
+        { transform: `perspective(2000px) rotateY(${10 * sign}deg) scale(0.985)`, opacity: 0 },
+        { transform: "perspective(2000px) rotateY(0deg) scale(1)", opacity: 1 },
+      ],
+      { duration: 320, easing: "cubic-bezier(0.25, 0.8, 0.25, 1)", fill: "forwards" },
+    );
+    await enter.finished.catch(() => {});
+    enter.cancel();
+  } finally {
+    S.flipBusy = false;
+    stage.classList.remove("is-flipping");
+  }
+}
+
 function wireControls(root) {
   const modeEl = $("#spChartMode", root);
   const rangeEl = $("#spRange", root);
+  const faceDailyEl = $("#spFaceSegDaily", root);
+  const faceInternalEl = $("#spFaceSegInternal", root);
+  if (faceDailyEl) {
+    S.faceSegDaily = segmented(faceDailyEl, (v) => flipToFace(root, v, { animate: true, syncUrl: true }));
+    S.faceSegDaily.set(S.face, { silent: true });
+  }
+  if (faceInternalEl) {
+    S.faceSegInternal = segmented(faceInternalEl, (v) => flipToFace(root, v, { animate: true, syncUrl: true }));
+    S.faceSegInternal.set(S.face, { silent: true });
+  }
+  wireInternalControls(root, S.internalState, {
+    onRefresh: () => fetchInternalSpeed({ force: true }),
+    onOpenCompare: (rk) => {
+      if (S.ctx?.navigate) {
+        S.ctx.navigate({ view: "compare", round: rk, face: "ab", pair: null });
+      }
+    },
+  });
   if (modeEl) {
     S.modeSeg = segmented(modeEl, (v) => {
       S.chartMode = v;
@@ -1940,7 +2156,18 @@ function wireControls(root) {
 }
 
 function tickHeartbeat() {
-  if (!S.root || !S.data || document.hidden || document.documentElement.dataset.view !== "speed") return;
+  if (!S.root || document.hidden || document.documentElement.dataset.view !== "speed") return;
+  if (S.face === "internal") {
+    updateInternalHeartbeat(S.root, {
+      inflight: S.internalInflight,
+      lastPollAt: S.internalLastPollAt,
+      pollMs: S.internalPollMs,
+      updatedAt: S.internalState.data?.updated_at,
+      ok: Boolean(S.internalState.data?.ok),
+    });
+    return;
+  }
+  if (!S.data) return;
   if (S.inflight) {
     setText(S.root, "spConnText", "正在刷新…");
     return;
@@ -2035,8 +2262,8 @@ export async function render(root, c) {
   S.ctx = c;
   const { tax, pd } = ctxTax(c);
   const nextTaxKey = `${c?.product || ""}|${c?.data?.generated_at || ""}|${tax ? 1 : 0}`;
-  if (!root.firstChild || (!$("#spRingAttr", root) && !$("#spEmpty", root))) {
-    root.innerHTML = shellHTML(tax, pd);
+  if (!root.firstChild || (!$("#spStage", root) && !$("#spEmpty", root))) {
+    root.innerHTML = stageHTML(tax, pd);
     wireControls(root);
     mountPipeline(root, c);
   } else if (S.taxKey !== nextTaxKey && $("#spFxHost", root)) {
@@ -2044,11 +2271,21 @@ export async function render(root, c) {
     host.innerHTML = fxDiagramHTML(tax, pd, { horizontal: true, showMatrix: false, showControls: false, showLabels: false, showPool: true, idPrefix: "spfx", treeW: HORIZ_TREE_W, treeH: HORIZ_TREE_H });
     mountPipeline(root, c);
   }
+  const urlFace = typeof location !== "undefined" ? new URLSearchParams(location.search).get("face") : null;
+  const wantFace = urlFace === "internal" ? "internal" : "daily";
   await fetchSpeed();
+  if (wantFace === "internal" && S.internalAvailable) {
+    await flipToFace(root, "internal", { animate: false, syncUrl: false });
+  } else if (S.face !== "daily") {
+    await flipToFace(root, "daily", { animate: false, syncUrl: false });
+  }
   if (!S.timer) {
     S.timer = setInterval(fetchSpeed, POLL_MS);
     document.addEventListener("visibilitychange", () => {
-      if (!document.hidden && document.documentElement.dataset.view === "speed") fetchSpeed();
+      if (!document.hidden && document.documentElement.dataset.view === "speed") {
+        fetchSpeed();
+        if (S.face === "internal") fetchInternalSpeed();
+      }
     });
   }
   if (!S.heartbeatTimer && isBrowser()) {

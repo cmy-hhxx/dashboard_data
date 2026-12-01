@@ -691,6 +691,218 @@ class SpeedMonitorTests(unittest.TestCase):
         worker_sql = next(s for s in seen_sql if "eval_status = 'claimed'" in s and "GROUP BY 1, 2" in s)
         self.assertIn("claimed_by IS NOT NULL", worker_sql)
 
+    def test_pg_internal_payload_active_queued_history_and_stage_timings(self):
+        from datetime import datetime, timedelta, timezone
+        from unittest import mock
+
+        now_dt = datetime.now(timezone.utc)
+        now = now_dt.timestamp()
+        cur_min = (int(now) // 60) * 60
+
+        class _FakeCursor:
+            def __init__(self):
+                self._rows = []
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def execute(self, sql, params=None):
+                s = " ".join(sql.split())
+                if "information_schema.columns" in s:
+                    self._rows = [{"?column?": 1}]
+                elif "WITH active_r AS" in s:
+                    self._rows = [
+                        {
+                            "round_id": 101,
+                            "round_key": "run_live_001",
+                            "model": "aime_expert",
+                            "eval_type": "internal_eval",
+                            "version_tag": "ckpt_step_800",
+                            "title": "训练中 ckpt_800",
+                            "status": "evaluating",
+                            "stage": "evaluating",
+                            "requested_count": 100,
+                            "actual_count": 100,
+                            "created_at": now_dt - timedelta(minutes=15),
+                            "finished_at": None,
+                            "updated_at": now_dt - timedelta(seconds=5),
+                            "extra": {
+                                "runtime": {
+                                    "started_at": (now_dt - timedelta(minutes=14)).isoformat(),
+                                    "inference": {
+                                        "tm_task_id": "tm-99",
+                                        "tm_status": "running",
+                                        "total_count": 100,
+                                        "completed_count": 80,
+                                        "partial_count": 5,
+                                        "failed_count": 0,
+                                        "active_count": 15,
+                                        "last_poll_at": now_dt.isoformat(),
+                                    },
+                                }
+                            },
+                        },
+                        {
+                            "round_id": 102,
+                            "round_key": "run_queue_002",
+                            "model": "aime_fast",
+                            "eval_type": "rsi",
+                            "version_tag": "v1201",
+                            "title": "RSI v1201",
+                            "status": "queued",
+                            "stage": "queued",
+                            "requested_count": 50,
+                            "actual_count": 50,
+                            "created_at": now_dt - timedelta(minutes=3),
+                            "finished_at": None,
+                            "updated_at": now_dt - timedelta(minutes=3),
+                            "extra": {},
+                        },
+                        {
+                            "round_id": 100,
+                            "round_key": "run_done_000",
+                            "model": "aime_expert",
+                            "eval_type": "rsi",
+                            "version_tag": "v1130",
+                            "title": "RSI v1130",
+                            "status": "succeeded",
+                            "stage": "succeeded",
+                            "requested_count": 100,
+                            "actual_count": 100,
+                            "created_at": now_dt - timedelta(hours=4),
+                            "finished_at": now_dt - timedelta(hours=3, minutes=30),
+                            "updated_at": now_dt - timedelta(hours=3, minutes=30),
+                            "extra": {"runtime": {"started_at": (now_dt - timedelta(hours=3, minutes=59)).isoformat()}},
+                        },
+                    ]
+                elif "FROM public.ab_candidates c" in s:
+                    self._rows = [
+                        {
+                            "round_id": 101, "candidate_id": 1, "candidate_idx": 1,
+                            "candidate_key": "base", "description": "基线权重", "is_baseline": True, "source_mode": "slice",
+                            "total_cases": 100, "pending_cnt": 0, "fetched_cnt": 0, "prepared_cnt": 0,
+                            "evaluating_cnt": 0, "evaluated_cnt": 0, "translated_cnt": 0,
+                            "ready_cnt": 100, "failed_cnt": 0, "rejected_cnt": 0,
+                            "ready_5m": 100, "ready_1h": 100, "last_case_at": now_dt - timedelta(minutes=14),
+                        },
+                        {
+                            "round_id": 101, "candidate_id": 2, "candidate_idx": 2,
+                            "candidate_key": "cand_a", "description": "ckpt_800", "is_baseline": False, "source_mode": "live",
+                            "total_cases": 100, "pending_cnt": 15, "fetched_cnt": 10, "prepared_cnt": 5,
+                            "evaluating_cnt": 8, "evaluated_cnt": 2, "translated_cnt": 0,
+                            "ready_cnt": 58, "failed_cnt": 2, "rejected_cnt": 0,
+                            "ready_5m": 25, "ready_1h": 58, "last_case_at": now_dt - timedelta(seconds=4),
+                        },
+                        {
+                            "round_id": 102, "candidate_id": 3, "candidate_idx": 1,
+                            "candidate_key": "cand_q", "description": "v1201", "is_baseline": False, "source_mode": "live",
+                            "total_cases": 50, "pending_cnt": 50, "fetched_cnt": 0, "prepared_cnt": 0,
+                            "evaluating_cnt": 0, "evaluated_cnt": 0, "translated_cnt": 0,
+                            "ready_cnt": 0, "failed_cnt": 0, "rejected_cnt": 0,
+                            "ready_5m": 0, "ready_1h": 0, "last_case_at": None,
+                        },
+                        {
+                            "round_id": 100, "candidate_id": 4, "candidate_idx": 1,
+                            "candidate_key": "cand_done", "description": "v1130", "is_baseline": False, "source_mode": "live",
+                            "total_cases": 100, "pending_cnt": 0, "fetched_cnt": 0, "prepared_cnt": 0,
+                            "evaluating_cnt": 0, "evaluated_cnt": 0, "translated_cnt": 0,
+                            "ready_cnt": 100, "failed_cnt": 0, "rejected_cnt": 0,
+                            "ready_5m": 0, "ready_1h": 0, "last_case_at": now_dt - timedelta(hours=3, minutes=30),
+                        },
+                    ]
+                elif "MIN(created_at) AS first_at" in s:
+                    self._rows = [
+                        {"round_id": 101, "stage": "preparing_bench", "first_at": now_dt - timedelta(minutes=14)},
+                        {"round_id": 101, "stage": "dispatching", "first_at": now_dt - timedelta(minutes=13)},
+                        {"round_id": 101, "stage": "waiting_inference", "first_at": now_dt - timedelta(minutes=12)},
+                        {"round_id": 101, "stage": "evaluating", "first_at": now_dt - timedelta(minutes=4)},
+                    ]
+                elif "ROW_NUMBER() OVER (PARTITION BY round_id" in s:
+                    self._rows = [
+                        {
+                            "round_id": 101, "event_id": 9, "level": "warn",
+                            "stage": "waiting_inference", "event_type": "tm_partial",
+                            "error_code": "TM_PARTIAL", "message": "5 条推理部分失败已触发巡检重试",
+                            "created_at": now_dt - timedelta(minutes=2),
+                        },
+                    ]
+                elif "date_trunc('minute', cc.updated_at)" in s:
+                    self._rows = [
+                        {"b_s": cur_min - 120, "eval_type": "internal_eval", "ready_cnt": 12, "err_cnt": 1},
+                        {"b_s": cur_min - 60, "eval_type": "internal_eval", "ready_cnt": 13, "err_cnt": 1},
+                    ]
+                elif "finished_runs" in s:
+                    self._rows = [
+                        {
+                            "eval_type": "rsi", "finished_runs": 4, "succeeded_runs": 3,
+                            "partial_runs": 1, "failed_runs": 0, "cancelled_runs": 0,
+                        }
+                    ]
+                elif "ready_7d" in s:
+                    self._rows = [{"eval_type": "rsi", "ready_7d": 400, "err_7d": 3}]
+                else:
+                    self._rows = []
+
+            def fetchall(self):
+                return list(self._rows)
+
+            def fetchone(self):
+                return self._rows[0] if self._rows else None
+
+        class _FakeConn:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def cursor(self):
+                return _FakeCursor()
+
+        fake_pg = mock.MagicMock()
+        fake_pg._ensure_pg.return_value = (None, lambda cfg, app_name="": _FakeConn(), None, None)
+        fake_pg._load_pg_config.return_value = {}
+
+        speed_monitor.reset_for_test(overrides={"runtime_root": "", "conf_ini": ""})
+        with mock.patch.dict(os.environ, {"INTERNAL_EVAL_CONFIG_URL": "off", "INTERNAL_EVAL_RUNTIME_CONFIG_FILE": "/nonexistent"}):
+            with mock.patch.dict(sys.modules, {"pg_backend": fake_pg}):
+                data = speed_monitor._pg_internal_payload()
+
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["slots"]["running"], 1)
+        self.assertEqual(data["slots"]["queued"], 1)
+        self.assertEqual(data["slots"]["max_concurrent"], 3)
+        self.assertEqual(data["slots"]["max_queued"], 20)
+        self.assertEqual(len(data["active_runs"]), 1)
+        self.assertEqual(len(data["queued_runs"]), 1)
+        self.assertEqual(len(data["history_runs"]), 1)
+
+        live_run = data["active_runs"][0]
+        self.assertEqual(live_run["round_key"], "run_live_001")
+        self.assertEqual(live_run["eval_type"], "internal_eval")
+        self.assertEqual(live_run["live_cases"], 100)  # slice baseline excluded from live_cases
+        self.assertEqual(live_run["eval_rate_per_min"], 5.0)  # 25 ready_5m / 5 min (slice excluded)
+        self.assertGreater(live_run["eta_seconds"], 0)
+        self.assertEqual(live_run["inf_pct"], 85.0)
+        self.assertEqual(live_run["eval_pct"], 60.0)  # (58 ready + 2 failed) / 100 live
+        self.assertEqual(live_run["warn_error_events"], 1)
+        st_map = {s["stage"]: s["seconds"] for s in live_run["stage_timings"]}
+        self.assertAlmostEqual(st_map["queued"], 60, delta=2)
+        self.assertAlmostEqual(st_map["preparing_bench"], 60, delta=2)
+        self.assertAlmostEqual(st_map["dispatching"], 60, delta=2)
+        self.assertAlmostEqual(st_map["waiting_inference"], 480, delta=2)
+        self.assertAlmostEqual(st_map["evaluating"], 240, delta=2)
+
+        q_run = data["queued_runs"][0]
+        self.assertEqual(q_run["queue_position"], 1)
+        self.assertIn("internal_eval", data["series_by_type"])
+        self.assertEqual(data["summary"]["finished_runs_7d"], 4)
+        self.assertEqual(data["summary"]["ready_cases_7d"], 400)
+        self.assertEqual(data["summary"]["success_rate_7d"], 1.0)
+
 
 if __name__ == "__main__":
     unittest.main()

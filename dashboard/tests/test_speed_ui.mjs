@@ -4,10 +4,12 @@ import test from "node:test";
 
 globalThis.location = { search: "" };
 globalThis.window = {};
-const { deriveEvalStatus, shellHTML, modelRowsHTML, buildMonthlySeries, monthBarHTML, dateChartHTML, dateDetailHTML, applyData, buildPgSpeedSamples, buildPgRpmSamples } = await import("../static/js/speed.js");
+const { deriveEvalStatus, shellHTML, stageHTML, flipToFace, modelRowsHTML, buildMonthlySeries, monthBarHTML, dateChartHTML, dateDetailHTML, applyData, buildPgSpeedSamples, buildPgRpmSamples } = await import("../static/js/speed.js");
+const { internalShellHTML, createInternalState, applyInternalData, buildInternalSpeedSamples, runCardHTML, historyRowsHTML } = await import("../static/js/speed_internal.js");
 const speedCss = fs.readFileSync(new URL("../static/css/speed.css", import.meta.url), "utf8");
 const systemCss = fs.readFileSync(new URL("../static/css/system.css", import.meta.url), "utf8");
 const speedJs = fs.readFileSync(new URL("../static/js/speed.js", import.meta.url), "utf8");
+const speedInternalJs = fs.readFileSync(new URL("../static/js/speed_internal.js", import.meta.url), "utf8");
 
 const SAMPLE_TAX = {
   phases: [{ id: "execute", name: "执行" }],
@@ -513,4 +515,165 @@ test("distinct active_workers deduplicates multi-model hosts across banner and s
   applyData(root, pgMultiModelPayload);
   assert.equal(byId.get("spEvalStateText").textContent, "重评中 · 3 实例");
   assert.equal(byId.get("spGwSummary").textContent, "3 活跃 worker · 持有 98 条");
+});
+
+test("3D flip stage and internal_eval back-face enforce zero subheadings/meta clutter and full data alignment", async () => {
+  const stage = stageHTML(SAMPLE_TAX, SAMPLE_PD);
+  assert.ok(stage.includes('id="spStage"'));
+  assert.ok(stage.includes('id="spFront"'));
+  assert.ok(stage.includes('id="spBack" hidden'));
+  assert.ok(stage.includes('id="spFaceSegDaily"'));
+  assert.ok(stage.includes('id="spFaceSegInternal"'));
+
+  const backHtml = internalShellHTML();
+  assert.ok(!/<h[3-6]\b/i.test(backHtml), "internal_eval view must not contain secondary headings (h3-h6)");
+  assert.ok(!backHtml.includes('class="meta'), "internal_eval view must not contain explanatory .meta text");
+  assert.ok(!/chunk/i.test(backHtml));
+  for (const title of ["内部评估", "评测速率", "推理速率", "在途异常", "预计完成", "活跃任务", "速度趋势", "近期记录"]) {
+    assert.ok(backHtml.includes(`<h2>${title}</h2>`), `missing card heading ${title}`);
+  }
+
+  const nowTs = Math.floor(Date.now() / 1000);
+  const samplePayload = {
+    available: true,
+    ok: true,
+    updated_at: "2026-12-01T07:30:00Z",
+    now_epoch: nowTs,
+    slots: { running: 1, max_concurrent: 3, queued: 1, max_queued: 20 },
+    rates: { eval_5m: 6.4, eval_1h: 5.1, eval_24h: 420, inference_per_min: 12.5, eta_seconds: 480 },
+    summary: {
+      active_remaining_cases: 92,
+      active_failed_cases: 2,
+      active_warn_events: 1,
+      finished_runs_7d: 5,
+      ready_cases_7d: 850,
+      error_cases_7d: 4,
+      success_rate_7d: 0.8,
+      by_eval_type: {
+        internal_eval: { finished_runs: 3, succeeded_runs: 2, partial_runs: 1, failed_runs: 0, cancelled_runs: 0, ready_cases: 500, error_cases: 2 },
+        rsi: { finished_runs: 2, succeeded_runs: 1, partial_runs: 0, failed_runs: 1, cancelled_runs: 0, ready_cases: 350, error_cases: 2 },
+      },
+    },
+    eval_types: [
+      { key: "rsi", label: "RSI迭代评测" },
+      { key: "internal_eval", label: "训练中评测" },
+    ],
+    active_runs: [{
+      round_id: 101, round_key: "run_live_1", model: "aime_expert", eval_type: "internal_eval",
+      eval_type_label: "训练中评测", version_tag: "ckpt_800", title: "ckpt_800",
+      status: "evaluating", stage: "evaluating", current_step: 5,
+      total_targets: 100, candidate_count: 2, total_cases: 200, live_cases: 100,
+      pending: 15, ready: 58, failed: 2, rejected: 0, in_progress: 25,
+      inf_pct: 85.0, eval_pct: 60.0, eval_rate_per_min: 6.4, inf_rate_per_min: 12.5,
+      eta_seconds: 480, exec_duration_s: 720, total_duration_s: 780, warn_error_events: 1,
+      inference: { total_count: 100, completed_count: 80, partial_count: 5 },
+      candidates: [
+        { candidate_key: "base", description: "基线", is_baseline: true, source_mode: "slice", total: 100, pending: 0, in_progress: 0, ready: 100, failed: 0, rejected: 0, ready_pct: 100 },
+        { candidate_key: "c1", description: "ckpt_800", is_baseline: false, source_mode: "live", total: 100, pending: 15, in_progress: 25, ready: 58, failed: 2, rejected: 0, ready_pct: 58 },
+      ],
+      stage_timings: [
+        { stage: "queued", label: "排队", seconds: 60 },
+        { stage: "waiting_inference", label: "推理", seconds: 420 },
+        { stage: "evaluating", label: "评测", seconds: 300 },
+      ],
+      events: [{ event_id: 1, level: "warn", stage: "waiting_inference", message: "TM partial 重试", created_at: "2026-12-01T07:28:00Z" }],
+    }],
+    queued_runs: [{
+      round_id: 102, round_key: "run_q_2", model: "aime_fast", eval_type: "rsi",
+      eval_type_label: "RSI迭代评测", version_tag: "v1201", title: "v1201",
+      status: "queued", queue_position: 1, total_targets: 50, candidate_count: 2, total_cases: 100, total_duration_s: 120,
+    }],
+    history_runs: [{
+      round_id: 100, round_key: "run_done_0", model: "aime_expert", eval_type: "rsi",
+      eval_type_label: "RSI迭代评测", version_tag: "v1130", title: "v1130",
+      status: "succeeded", total_targets: 100, candidate_count: 2, total_duration_s: 1800,
+      eval_rate_per_min: 5.2, failed: 0, rejected: 0, finished_at: "2026-12-01T04:00:00Z",
+      stage_timings: [{ stage: "evaluating", label: "评测", seconds: 1800 }],
+      candidates: [], events: [],
+    }],
+    series: [[nowTs - 120, 6, 0], [nowTs - 60, 7, 1]],
+    series_by_type: { internal_eval: [[nowTs - 120, 6, 0], [nowTs - 60, 7, 1]], rsi: [] },
+  };
+
+  const expandedCard = runCardHTML(samplePayload.active_runs[0], { expanded: true });
+  assert.ok(!/<h[3-6]\b/i.test(expandedCard), "expanded run drilldown must have no h3-h6 subheadings");
+  assert.ok(!expandedCard.includes("spi-stage-bar"), "spi-stage-bar must be removed");
+  assert.ok(!expandedCard.includes("spi-dual-bars"), "bar progress tracks must be replaced by mini rings");
+  assert.ok(expandedCard.includes("spi-stepper") && expandedCard.includes("spi-dual-rings"));
+  assert.ok(expandedCard.includes("spi-drill") && expandedCard.includes("TM partial 重试"));
+
+  const histHtml = historyRowsHTML(samplePayload.history_runs, new Set(["run_done_0"]));
+  assert.ok(histHtml.includes("spi-drill-row") && histHtml.includes("v1130"));
+
+  const byId = new Map();
+  const makeNode = (id) => {
+    const classes = new Set();
+    const el = {
+      id, className: "", textContent: "", _html: "", hidden: false, disabled: false,
+      style: { setProperty() {} }, dataset: {}, attributes: {},
+      classList: {
+        add(c) { classes.add(c); },
+        remove(c) { classes.delete(c); },
+        toggle(c, f) { if (f === undefined) { if (classes.has(c)) classes.delete(c); else classes.add(c); } else if (f) classes.add(c); else classes.delete(c); },
+        contains(c) { return classes.has(c); },
+      },
+      set innerHTML(v) { this._html = String(v); },
+      get innerHTML() { return this._html; },
+      setAttribute(k, v) { this.attributes[k] = String(v); },
+      getAttribute(k) { return this.attributes[k]; },
+      getBoundingClientRect() { return { width: 960, height: 256, left: 0, top: 0, right: 960, bottom: 256 }; },
+    };
+    byId.set(id, el);
+    return el;
+  };
+  for (const id of new Set([
+    ...speedInternalJs.match(/id="(sp[A-Za-z0-9]+)"/g).map((x) => x.slice(4, -1)),
+    "spStage", "spFront", "spBack", "spFaceSegDaily", "spFaceSegInternal", "spInternalBadgeFront", "spInternalBadgeBack",
+  ])) makeNode(id);
+  byId.get("spStage").dataset.face = "daily";
+  byId.get("spBack").hidden = true;
+
+  const root = {
+    querySelector(sel) { return sel.startsWith("#") ? byId.get(sel.slice(1)) || null : null; },
+    querySelectorAll() { return []; },
+  };
+  const ist = createInternalState();
+  applyInternalData(root, samplePayload, ist);
+  assert.equal(byId.get("spiSlotRun").textContent, "1/3");
+  assert.equal(byId.get("spiSlotQueue").textContent, "排队 1/20");
+  assert.equal(byId.get("spiEvalRate").textContent, "6.4");
+  assert.equal(byId.get("spiInfRate").textContent, "12.5");
+  assert.equal(byId.get("spiErrCount").textContent, "2");
+  assert.equal(byId.get("spiActiveCard").classList.contains("is-idle"), false);
+  assert.ok(byId.get("spiActiveBody").innerHTML.includes("run_live_1"));
+  assert.ok(byId.get("spiActiveBody").innerHTML.includes("#1"));
+
+  // Idle auto-collapse
+  const idlePayload = { ...samplePayload, slots: { running: 0, max_concurrent: 3, queued: 0, max_queued: 20 }, active_runs: [], queued_runs: [] };
+  applyInternalData(root, idlePayload, ist);
+  assert.equal(byId.get("spiActiveCard").classList.contains("is-idle"), true);
+  assert.equal(byId.get("spiIdleInline").hidden, false);
+  assert.equal(byId.get("spiActiveBody").innerHTML, "");
+
+  // 3D flip face state switch
+  globalThis.document = {
+    ...(globalThis.document || {}),
+    documentElement: { dataset: { view: "speed" }, classList: { add() {}, remove() {}, contains() { return false; } } },
+    hidden: true,
+    getElementById: () => null,
+    querySelectorAll: () => [],
+  };
+  await flipToFace(root, "internal", { animate: false, syncUrl: false, fetch: false });
+  assert.equal(byId.get("spStage").dataset.face, "internal");
+  assert.equal(byId.get("spFront").hidden, true);
+  assert.equal(byId.get("spBack").hidden, false);
+
+  await flipToFace(root, "daily", { animate: false, syncUrl: false, fetch: false });
+  assert.equal(byId.get("spStage").dataset.face, "daily");
+  assert.equal(byId.get("spFront").hidden, false);
+  assert.equal(byId.get("spBack").hidden, true);
+
+  // Series bucketing
+  const { samples } = buildInternalSpeedSamples(samplePayload.series, 300, nowTs);
+  assert.ok(samples.length >= 4 && samples.some((s) => s.ready === 7));
 });

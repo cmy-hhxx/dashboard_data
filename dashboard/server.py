@@ -1351,6 +1351,14 @@ class Handler(SimpleHTTPRequestHandler):
             body = json.dumps(health).encode()
             self._send_body(200, body, "application/json")
             return
+        if path_only in ("/speed/internal.json", "/api/metrics/internal"):
+            import speed_monitor
+            self._cache_policy = "no-store"
+            self._cors_any = True
+            payload = speed_monitor.internal_payload()
+            body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
+            self._send_body(200, body, "application/json; charset=utf-8")
+            return
         if path_only in ("/speed.json", "/api/metrics"):
             import speed_monitor
             self._cache_policy = "no-store"

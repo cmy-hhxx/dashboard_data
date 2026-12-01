@@ -581,3 +581,309 @@ button.sp-bar-col:hover .sp-bar-track { transform: scaleY(1.02); transform-origi
   display: grid; place-items: center; min-height: 220px; border-radius: var(--r-well);
   background: var(--well); color: var(--muted); font-size: var(--fs-small);
 }
+
+/* 双面 3D 翻转舞台：正面日常评测 ⇄ 反面内部评估 */
+.sp-stage { position: relative; min-width: 0; }
+.sp-stage.is-flipping { user-select: none; overflow-x: clip; }
+.sp-face { min-width: 0; transform-origin: 50% 42%; will-change: transform, opacity; }
+.sp-face[hidden] { display: none; }
+
+.sp-face-seg { height: 28px; padding: 2px; background: var(--well); }
+.sp-face-seg[hidden] { display: none; }
+.sp-face-seg button {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 0 10px; font-size: var(--fs-meta); white-space: nowrap;
+}
+.sp-face-seg .seg-knob { top: 2px; bottom: 2px; }
+.sp-flip-ico { width: 12px; height: 12px; flex: none; opacity: 0.78; }
+.sp-face-badge {
+  display: inline-flex; align-items: center; justify-content: center;
+  min-width: 16px; height: 16px; padding: 0 5px; border-radius: 999px;
+  background: color-mix(in oklab, var(--accent) 16%, transparent);
+  color: var(--accent); font-size: 10px; font-weight: var(--w-title); line-height: 1;
+}
+.sp-face-badge[hidden] { display: none; }
+.sp-face-badge.is-live {
+  background: var(--accent); color: #fff;
+  box-shadow: 0 0 0 2px color-mix(in oklab, var(--accent) 24%, transparent);
+}
+
+/* 内部评估反面视图：严格 12 列网格与视觉对齐 */
+.spi-track-pills { margin-left: 4px; }
+.spi-line-err {
+  stroke: var(--sev-0); stroke-width: 1.6;
+  filter: drop-shadow(0 0 3px color-mix(in oklab, var(--sev-0) 35%, transparent));
+}
+
+/* 活跃任务卡片与空闲收折 */
+.spi-active-card.is-idle .card-head { margin-bottom: 0; }
+.spi-active-card.is-idle .spi-active-body { display: none; }
+.spi-idle-inline {
+  display: inline-flex; align-items: center; gap: 12px; flex-wrap: wrap;
+  margin-left: 8px; min-width: 0;
+}
+.spi-idle-inline[hidden] { display: none; }
+.spi-idle-last { color: var(--muted); font-size: var(--fs-meta); white-space: nowrap; }
+
+.spi-active-body { display: grid; gap: var(--sp-3); }
+.spi-run-list { display: grid; gap: var(--sp-3); }
+.spi-run {
+  display: grid; gap: var(--sp-3); padding: var(--sp-4);
+  border-radius: var(--r-well); background: var(--well);
+  transition: background var(--snap);
+}
+.spi-run:hover { background: color-mix(in oklab, var(--well-2) 62%, var(--well)); }
+
+.spi-run-head {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center; gap: var(--sp-4);
+}
+.spi-run-id { display: flex; align-items: center; gap: 8px; min-width: 0; flex-wrap: wrap; }
+.spi-run-title {
+  color: var(--ink); font-size: var(--fs-small); font-weight: var(--w-title);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 320px;
+}
+.spi-run-metrics {
+  display: inline-flex; align-items: center; gap: 16px;
+  font-size: var(--fs-meta); color: var(--muted); white-space: nowrap;
+}
+.spi-run-metrics span { display: inline-flex; align-items: baseline; gap: 4px; }
+.spi-run-metrics em { font-style: normal; color: var(--muted); }
+.spi-run-metrics b { color: var(--ink); font-weight: var(--w-medium); }
+.spi-run-actions { display: inline-flex; align-items: center; gap: 4px; }
+
+.spi-act-btn {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 26px; height: 26px; border-radius: 7px;
+  background: transparent; color: var(--muted); cursor: pointer;
+  transition: background var(--snap), color var(--snap), transform var(--snap);
+}
+.spi-act-btn:hover { background: var(--card); color: var(--ink); }
+.spi-act-btn:active { transform: scale(0.95); }
+.spi-act-btn svg { width: 14px; height: 14px; display: block; }
+.spi-chev { transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1); }
+.spi-run.is-open .spi-exp-btn .spi-chev,
+.spi-hrow.is-open .spi-exp-btn .spi-chev { transform: rotate(180deg); }
+
+/* 活跃任务双栏对齐主体：左 6 步节点步进 | 右 推理/评测微环仪表 */
+.spi-run-grid {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center; gap: var(--sp-6);
+}
+.spi-stepper {
+  display: grid; grid-template-columns: repeat(6, minmax(0, 1fr));
+  align-items: center; position: relative;
+}
+.spi-step {
+  position: relative; display: grid; justify-items: center; gap: 6px; min-width: 0;
+}
+.spi-step::before,
+.spi-step::after {
+  content: ""; position: absolute; top: 4px; height: 1.5px;
+  background: color-mix(in oklab, var(--ink) 10%, transparent);
+}
+.spi-step::before { left: 0; right: 50%; }
+.spi-step::after { left: 50%; right: 0; }
+.spi-step:first-child::before,
+.spi-step:last-child::after { display: none; }
+.spi-step.is-done::before,
+.spi-step.is-done::after,
+.spi-step.is-now::before { background: color-mix(in oklab, var(--loc-ulq) 55%, transparent); }
+.spi-step i {
+  position: relative; z-index: 1; display: block;
+  width: 9px; height: 9px; border-radius: 50%;
+  background: var(--card); box-shadow: inset 0 0 0 2px var(--faint);
+  transition: background var(--snap), box-shadow var(--snap);
+}
+.spi-step em {
+  font-style: normal; font-size: var(--fs-micro); color: var(--muted);
+  text-align: center; line-height: 1.2; white-space: nowrap;
+}
+.spi-step.is-done i { background: var(--loc-ulq); box-shadow: none; }
+.spi-step.is-done em { color: var(--ink-2); }
+.spi-step.is-now i {
+  background: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in oklab, var(--accent) 22%, transparent);
+}
+.spi-step.is-now em { color: var(--accent); font-weight: var(--w-medium); }
+.spi-step.is-bad i {
+  background: var(--sev-0);
+  box-shadow: 0 0 0 3px color-mix(in oklab, var(--sev-0) 20%, transparent);
+}
+.spi-step.is-bad em { color: var(--sev-0); font-weight: var(--w-medium); }
+
+/* 微环进度仪表（替代长条进度条） */
+.spi-dual-rings {
+  display: inline-flex; align-items: center; gap: 20px;
+  padding-left: var(--sp-5);
+  border-left: 1px solid color-mix(in oklab, var(--ink) 7%, transparent);
+}
+.spi-ring-stat {
+  display: grid; grid-template-columns: 24px auto auto auto;
+  align-items: center; gap: 7px; white-space: nowrap;
+}
+.spi-mring { width: 24px; height: 24px; display: block; flex: none; }
+.spi-mring-track { fill: none; stroke: color-mix(in oklab, var(--ink) 10%, transparent); stroke-width: 2.6; }
+.spi-mring-arc {
+  fill: none; stroke-width: 2.6; stroke-linecap: round;
+  transition: stroke-dashoffset 480ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+.spi-mring.is-inf .spi-mring-arc { stroke: var(--loc-vir); }
+.spi-mring.is-eval .spi-mring-arc { stroke: var(--accent); }
+.spi-rs-lbl { font-size: var(--fs-meta); color: var(--muted); font-weight: var(--w-medium); line-height: 1; }
+.spi-rs-pct { min-width: 46px; text-align: right; font-size: var(--fs-meta); font-weight: var(--w-title); color: var(--ink); line-height: 1; }
+.spi-rs-cnt { min-width: 60px; text-align: right; font-style: normal; font-size: var(--fs-meta); color: var(--muted); line-height: 1; }
+
+/* 排队行 */
+.spi-qlist { display: grid; gap: 6px; }
+.spi-qrow {
+  display: grid; grid-template-columns: 34px auto auto minmax(0, 1fr) auto auto;
+  align-items: center; gap: 10px; padding: 9px 14px;
+  border-radius: var(--r-well); background: var(--well);
+}
+.spi-qpos { font-size: var(--fs-meta); font-weight: var(--w-title); color: var(--sev-2); }
+.spi-qmeta, .spi-qwait { font-size: var(--fs-meta); color: var(--muted); white-space: nowrap; }
+
+/* 统一标签与状态胶囊（同字号、垂直对齐、无突兀白底方块） */
+.spi-tag {
+  display: inline-flex; align-items: center; height: 22px; padding: 0 7px;
+  border-radius: var(--r-chip);
+  background: color-mix(in oklab, var(--ink) 5.5%, transparent);
+  color: var(--ink-2);
+  font-size: var(--fs-meta); font-weight: var(--w-medium); line-height: 1; white-space: nowrap;
+  vertical-align: middle;
+}
+.spi-tag.is-track-internal_eval {
+  background: color-mix(in oklab, var(--accent) 11%, transparent); color: var(--accent);
+}
+.spi-tag.is-track-rsi {
+  background: color-mix(in oklab, var(--loc-vir) 11%, transparent); color: var(--loc-vir);
+}
+.spi-tag.is-base {
+  background: color-mix(in oklab, var(--loc-ulq) 11%, transparent); color: var(--loc-ulq);
+}
+.spi-model-cell { color: var(--ink-2); font-weight: var(--w-medium); }
+.spi-mode-cell { color: var(--ink-2); font-weight: var(--w-medium); }
+.spi-mode-cell.is-slice { color: var(--muted); font-weight: var(--w-body); }
+
+.spi-pill {
+  display: inline-flex; align-items: center; gap: 5px; height: 22px; padding: 0 8px;
+  border-radius: 999px; font-size: var(--fs-meta); font-weight: var(--w-medium); line-height: 1; white-space: nowrap;
+  background: var(--well-2); color: var(--ink-2); vertical-align: middle;
+}
+.spi-pill i { width: 6px; height: 6px; border-radius: 50%; background: var(--faint); flex: none; }
+.spi-pill.is-live { background: color-mix(in oklab, var(--accent) 13%, transparent); color: var(--accent); }
+.spi-pill.is-live i { background: var(--accent); animation: sp-pulse 1.8s ease-in-out infinite; }
+.spi-pill.is-ok { background: color-mix(in oklab, var(--loc-ulq) 12%, transparent); color: var(--loc-ulq); }
+.spi-pill.is-ok i { background: var(--loc-ulq); }
+.spi-pill.is-warn { background: color-mix(in oklab, var(--sev-2) 13%, transparent); color: var(--sev-2); }
+.spi-pill.is-warn i { background: var(--sev-2); }
+.spi-pill.is-bad { background: color-mix(in oklab, var(--sev-0) 13%, transparent); color: var(--sev-0); }
+.spi-pill.is-bad i { background: var(--sev-0); }
+
+/* 历史表与扁平无阴影下钻面板 */
+.spi-fsep { width: 1px; height: 14px; background: var(--well-2); margin: 0 4px; }
+.spi-split-cell { color: var(--ink-2); cursor: default; }
+.spi-table { overflow-x: auto; }
+.spi-table th { padding: 0 8px 10px; }
+.spi-table td { padding: 10px 8px; }
+.spi-table th.num, .spi-table td.num { text-align: center; }
+.spi-table th:last-child, .spi-table td:last-child { text-align: right; padding-right: 0; }
+.spi-table .spi-hrow { cursor: pointer; transition: background var(--snap); }
+.spi-table .spi-hrow:hover td { background: color-mix(in oklab, var(--well) 70%, transparent); }
+.spi-table .spi-hrow.is-open td { background: var(--well); }
+.spi-table td.is-err { color: var(--sev-0); font-weight: var(--w-medium); }
+.spi-htitle {
+  display: inline-block; max-width: 170px; overflow: hidden; text-overflow: ellipsis; vertical-align: middle;
+}
+.spi-row-acts { display: inline-flex; align-items: center; justify-content: flex-end; gap: 2px; }
+.spi-drill-row > td {
+  padding: 0 !important; white-space: normal; text-align: left !important;
+  background: var(--well);
+}
+
+/* 扁平通透下钻区：零套娃灰块与阴影，靠极细发丝线清晰分栏 */
+.spi-drill {
+  display: grid; grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr);
+  gap: var(--sp-5); padding-top: var(--sp-4); margin-top: 2px;
+  border-top: 1px solid color-mix(in oklab, var(--ink) 7%, transparent);
+}
+.spi-drill-row .spi-drill {
+  margin-top: 0; padding: var(--sp-4) var(--sp-4) var(--sp-4) 0;
+  border-top: 1px solid color-mix(in oklab, var(--ink) 6%, transparent);
+}
+.spi-drill-left, .spi-drill-right { display: grid; gap: var(--sp-3); align-content: start; min-width: 0; }
+.spi-drill-right {
+  padding-left: var(--sp-5);
+  border-left: 1px solid color-mix(in oklab, var(--ink) 7%, transparent);
+}
+
+.spi-stage-metrics {
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 14px;
+  padding-bottom: var(--sp-3);
+  border-bottom: 1px solid color-mix(in oklab, var(--ink) 6%, transparent);
+}
+.spi-st-item {
+  display: inline-flex; align-items: baseline; gap: 6px;
+  font-size: var(--fs-meta); white-space: nowrap;
+}
+.spi-st-item em { font-style: normal; color: var(--muted); }
+.spi-st-item b { color: var(--ink); font-weight: var(--w-medium); }
+
+.spi-cand-table { margin: 0; }
+.spi-cand-table table { font-size: var(--fs-meta); table-layout: fixed; width: 100%; }
+.spi-cand-table th { padding: 2px 6px 8px; }
+.spi-cand-table td { padding: 9px 6px; }
+.spi-cand-table th:first-child, .spi-cand-table td:first-child { text-align: left; padding-left: 0; width: 34%; }
+.spi-cand-table th:nth-child(2), .spi-cand-table td:nth-child(2) { text-align: center; width: 11%; }
+.spi-cand-table th.num, .spi-cand-table td.num { text-align: center; width: 11%; }
+.spi-cand-table th:last-child, .spi-cand-table td:last-child { text-align: center; padding-right: 0; width: 11%; }
+.spi-cand-cell { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; vertical-align: middle; }
+.spi-cand-name { display: inline-block; max-width: 160px; overflow: hidden; text-overflow: ellipsis; line-height: 1.3; }
+.spi-cand-pct { display: inline-block; font-weight: var(--w-medium); color: var(--ink); }
+
+/* 右侧事件流：极简竖向时间轴，同字号垂直对齐，零灰底块 */
+.spi-ev-list {
+  display: grid; gap: 0; max-height: 224px; overflow-y: auto; align-content: start;
+}
+.spi-ev-row {
+  position: relative;
+  display: grid; grid-template-columns: 14px 62px 38px minmax(0, 1fr);
+  align-items: start; gap: 8px; padding: 6px 2px;
+  font-size: var(--fs-meta); color: var(--ink-2); line-height: 1.5;
+}
+.spi-ev-row:first-child { padding-top: 0; }
+.spi-ev-row:last-child { padding-bottom: 0; }
+.spi-ev-dot {
+  position: relative; display: flex; justify-content: center; padding-top: 6px; align-self: stretch;
+}
+.spi-ev-dot::before {
+  content: ""; position: absolute; top: 13px; bottom: -12px; left: 50%; width: 1px;
+  transform: translateX(-50%);
+  background: color-mix(in oklab, var(--ink) 9%, transparent);
+}
+.spi-ev-row:last-child .spi-ev-dot::before { display: none; }
+.spi-ev-dot i {
+  position: relative; z-index: 1; width: 6px; height: 6px; border-radius: 50%;
+  background: var(--faint); flex: none;
+}
+.spi-ev-row time { color: var(--muted); font-size: var(--fs-meta); line-height: 1.5; }
+.spi-ev-stage { color: var(--muted); font-size: var(--fs-meta); font-weight: var(--w-medium); white-space: nowrap; line-height: 1.5; }
+.spi-ev-msg { white-space: normal; word-break: break-word; color: var(--ink-2); font-size: var(--fs-meta); line-height: 1.5; }
+.spi-ev-row.is-warn .spi-ev-dot i { background: var(--sev-2); }
+.spi-ev-row.is-warn .spi-ev-msg,
+.spi-ev-row.is-warn .spi-ev-stage { color: var(--sev-2); }
+.spi-ev-row.is-err .spi-ev-dot i { background: var(--sev-0); }
+.spi-ev-row.is-err .spi-ev-msg,
+.spi-ev-row.is-err .spi-ev-stage { color: var(--sev-0); }
+.spi-ev-empty { padding: 14px 0; color: var(--muted); font-size: var(--fs-meta); }
+
+@media (max-width: 960px) {
+  .spi-run-head { grid-template-columns: minmax(0, 1fr) auto; }
+  .spi-run-metrics { grid-column: 1 / -1; }
+  .spi-run-grid, .spi-drill { grid-template-columns: minmax(0, 1fr); gap: var(--sp-3); }
+  .spi-dual-rings { padding-left: 0; border-left: 0; flex-wrap: wrap; }
+  .spi-drill-right { padding-left: 0; border-left: 0; padding-top: var(--sp-3); border-top: 1px solid color-mix(in oklab, var(--ink) 7%, transparent); }
+  .spi-qrow { grid-template-columns: 30px auto minmax(0, 1fr) auto; }
+  .spi-qmeta { display: none; }
+}

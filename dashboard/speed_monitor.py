@@ -2069,6 +2069,26 @@ def _pg_payload() -> dict:
                     """
                 )
                 worker_rows = cur.fetchall()
+
+                ie_badge = {"available": True, "running": 0, "queued": 0, "active": 0}
+                try:
+                    cur.execute(
+                        """
+                        SELECT
+                            COUNT(*) FILTER (
+                                WHERE status IN ('preparing_bench','dispatching','waiting_inference','evaluating','finalizing','cancelling')
+                            )::BIGINT AS running_cnt,
+                            COUNT(*) FILTER (WHERE status = 'queued')::BIGINT AS queued_cnt
+                        FROM public.ab_rounds
+                        WHERE status IN ('queued','preparing_bench','dispatching','waiting_inference','evaluating','finalizing','cancelling')
+                        """
+                    )
+                    ie_row = cur.fetchone() or {}
+                    ie_r = int(ie_row.get("running_cnt") or 0)
+                    ie_q = int(ie_row.get("queued_cnt") or 0)
+                    ie_badge = {"available": True, "running": ie_r, "queued": ie_q, "active": ie_r + ie_q}
+                except Exception:  # noqa: BLE001
+                    ie_badge = {"available": True, "running": 0, "queued": 0, "active": 0}
     except Exception as exc:  # noqa: BLE001
         return {
             "available": True,
@@ -2574,11 +2594,850 @@ def _pg_payload() -> dict:
         },
         "history": pg_history,
         "rpm_history": pg_rpm_history,
+        "internal_eval": ie_badge,
     }
     with _PG_CACHE_LOCK:
         _PG_CACHE["ts"] = now
         _PG_CACHE["payload"] = result
     return result
+
+
+_IE_ACTIVE_STATUSES = (
+    "queued",
+    "preparing_bench",
+    "dispatching",
+    "waiting_inference",
+    "evaluating",
+    "finalizing",
+    "cancelling",
+)
+_IE_RUNNING_STATUSES = frozenset({
+    "preparing_bench",
+    "dispatching",
+    "waiting_inference",
+    "evaluating",
+    "finalizing",
+    "cancelling",
+})
+_IE_TERMINAL_STATUSES = frozenset({"succeeded", "completed_with_errors", "failed", "cancelled"})
+_IE_STAGE_ORDER = (
+    ("queued", "排队"),
+    ("preparing_bench", "抽题"),
+    ("dispatching", "下发"),
+    ("waiting_inference", "推理"),
+    ("evaluating", "评测"),
+    ("finalizing", "收尾"),
+)
+_IE_STEP_NUM = {
+    "queued": 1,
+    "preparing_bench": 2,
+    "dispatching": 3,
+    "waiting_inference": 4,
+    "evaluating": 5,
+    "finalizing": 6,
+    "cancelling": 6,
+    "succeeded": 6,
+    "completed_with_errors": 6,
+    "failed": 6,
+    "cancelled": 6,
+}
+_IE_EVAL_TYPE_LABELS = {
+    "rsi": "RSI迭代评测",
+    "internal_eval": "训练中评测",
+}
+_PG_INTERNAL_CACHE_LOCK = threading.Lock()
+_PG_INTERNAL_CACHE: dict = {"ts": 0.0, "payload": None}
+_IE_LIMITS_CACHE: dict = {"ts": 0.0, "data": None}
+_IE_INF_HIST: dict[str, collections.deque] = {}
+_PG_AB_HAS_EVAL_TYPE: bool | None = None
+
+
+def _load_internal_eval_limits(now: float) -> dict:
+    """Read live concurrency/queue caps & allowed eval_types from local 5003 config or file."""
+    with _PG_INTERNAL_CACHE_LOCK:
+        cached = _IE_LIMITS_CACHE.get("data")
+        if cached is not None and (now - float(_IE_LIMITS_CACHE.get("ts") or 0.0)) < 15.0:
+            return dict(cached)
+
+    limits = {
+        "max_concurrent_runs": 3,
+        "max_queued_runs": 20,
+        "allowed_eval_types": ["rsi", "internal_eval"],
+        "source": "default",
+    }
+
+    cfg_url = (os.environ.get("INTERNAL_EVAL_CONFIG_URL") or "http://127.0.0.1:5003/api/v1/internal-eval/config").strip()
+    if cfg_url and cfg_url.lower() not in ("off", "none", "false", "0"):
+        try:
+            req = urllib.request.Request(cfg_url, headers={"Accept": "application/json"})
+            with urllib.request.urlopen(req, timeout=0.8) as resp:
+                if resp.status == 200:
+                    raw = json.loads(resp.read().decode("utf-8"))
+                    data = raw.get("data") if isinstance(raw, dict) and isinstance(raw.get("data"), dict) else raw
+                    if isinstance(data, dict):
+                        mc = data.get("max_concurrent_runs")
+                        mq = data.get("max_queued_runs")
+                        et = data.get("allowed_eval_types")
+                        if isinstance(mc, int) and mc > 0:
+                            limits["max_concurrent_runs"] = mc
+                        if isinstance(mq, int) and mq >= 0:
+                            limits["max_queued_runs"] = mq
+                        if isinstance(et, list) and et:
+                            limits["allowed_eval_types"] = [str(x).strip() for x in et if str(x).strip()]
+                        limits["source"] = "service"
+        except Exception:  # noqa: BLE001
+            pass
+
+    if limits["source"] == "default":
+        cfg_file = Path(
+            os.environ.get("INTERNAL_EVAL_RUNTIME_CONFIG_FILE")
+            or "/opt/internal_eval_service/work/runtime_config.json"
+        )
+        if cfg_file.is_file():
+            try:
+                raw = json.loads(cfg_file.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    mc = raw.get("max_concurrent_runs")
+                    mq = raw.get("max_queued_runs")
+                    et = raw.get("allowed_eval_types")
+                    if isinstance(mc, int) and mc > 0:
+                        limits["max_concurrent_runs"] = mc
+                    if isinstance(mq, int) and mq >= 0:
+                        limits["max_queued_runs"] = mq
+                    if isinstance(et, list) and et:
+                        limits["allowed_eval_types"] = [str(x).strip() for x in et if str(x).strip()]
+                    limits["source"] = "file"
+            except Exception:  # noqa: BLE001
+                pass
+
+    with _PG_INTERNAL_CACHE_LOCK:
+        _IE_LIMITS_CACHE["ts"] = now
+        _IE_LIMITS_CACHE["data"] = dict(limits)
+    return limits
+
+
+def _compute_stage_timings(
+    *,
+    created_ts: float | None,
+    started_ts: float | None,
+    finished_ts: float | None,
+    status: str,
+    stage_starts: dict[str, float],
+    now: float,
+) -> list[dict]:
+    """Reconstruct monotonic 6-stage durations from round timestamps + ab_run_events."""
+    end_ts = finished_ts if (status in _IE_TERMINAL_STATUSES and finished_ts) else now
+    if created_ts is None:
+        return [{"stage": k, "label": lbl, "seconds": 0} for k, lbl in _IE_STAGE_ORDER]
+    if end_ts < created_ts:
+        end_ts = created_ts
+
+    anchors: list[tuple[str, float]] = [("queued", created_ts)]
+    prep_ts = stage_starts.get("preparing_bench") or started_ts
+    if prep_ts is not None and prep_ts >= created_ts:
+        anchors.append(("preparing_bench", prep_ts))
+    for st_key in ("dispatching", "waiting_inference", "evaluating", "finalizing"):
+        ts = stage_starts.get(st_key)
+        if ts is not None:
+            anchors.append((st_key, ts))
+
+    # Keep anchors monotonically non-decreasing in stage order
+    clean: list[tuple[str, float]] = []
+    for st_key, ts in anchors:
+        clamped = min(max(ts, clean[-1][1] if clean else created_ts), end_ts)
+        clean.append((st_key, clamped))
+
+    durations: dict[str, float] = {k: 0.0 for k, _ in _IE_STAGE_ORDER}
+    for idx, (st_key, ts) in enumerate(clean):
+        nxt = clean[idx + 1][1] if idx + 1 < len(clean) else end_ts
+        durations[st_key] = max(0.0, nxt - ts)
+
+    return [
+        {"stage": k, "label": lbl, "seconds": int(round(durations[k]))}
+        for k, lbl in _IE_STAGE_ORDER
+    ]
+
+
+def _record_and_rate_inference(
+    round_key: str,
+    inf_done: int,
+    *,
+    now: float,
+    fallback_start_ts: float | None,
+) -> float | None:
+    """Estimate live inference output rate (traces/min) using a 5-min sliding window in memory."""
+    with _PG_INTERNAL_CACHE_LOCK:
+        dq = _IE_INF_HIST.setdefault(round_key, collections.deque(maxlen=64))
+        if not dq or (now - dq[-1][0]) >= 5.0 or inf_done != dq[-1][1]:
+            dq.append((now, inf_done))
+        cutoff = now - 600.0
+        while len(dq) > 2 and dq[0][0] < cutoff:
+            dq.popleft()
+        pts = list(dq)
+
+    win_cut = now - 300.0
+    base = pts[0]
+    for p in pts:
+        if p[0] >= win_cut:
+            base = p
+            break
+    span = pts[-1][0] - base[0]
+    delta = pts[-1][1] - base[1]
+    if span >= 15.0 and delta >= 0:
+        return round(delta / span * 60.0, 2)
+    if inf_done > 0 and fallback_start_ts and now > fallback_start_ts:
+        elapsed = max(15.0, now - fallback_start_ts)
+        return round(inf_done / elapsed * 60.0, 2)
+    return None
+
+
+def _pg_internal_payload() -> dict:
+    """Serve live internal_eval queue, active runs, 48h throughput & recent history from PG 16."""
+    global _PG_AB_HAS_EVAL_TYPE
+    now = time.time()
+    ttl = 5.0
+    with _PG_INTERNAL_CACHE_LOCK:
+        cached = _PG_INTERNAL_CACHE.get("payload")
+        if cached is not None and (now - float(_PG_INTERNAL_CACHE.get("ts") or 0.0)) < ttl:
+            return cached
+
+    limits = _load_internal_eval_limits(now)
+    try:
+        import pg_backend
+
+        _, connect_direct, _, _ = pg_backend._ensure_pg()
+        cfg = pg_backend._load_pg_config()
+        with connect_direct(cfg, app_name="dashboard_speed_internal") as conn:
+            with conn.cursor() as cur:
+                if _PG_AB_HAS_EVAL_TYPE is None:
+                    try:
+                        cur.execute(
+                            """
+                            SELECT 1 FROM information_schema.columns
+                            WHERE table_schema = 'public'
+                              AND table_name = 'ab_rounds'
+                              AND column_name = 'eval_type'
+                            LIMIT 1
+                            """
+                        )
+                        _PG_AB_HAS_EVAL_TYPE = bool(cur.fetchone())
+                    except Exception:  # noqa: BLE001
+                        _PG_AB_HAS_EVAL_TYPE = False
+
+                et_expr = (
+                    "COALESCE(NULLIF(r.eval_type, ''), NULLIF(r.extra->>'eval_type', ''), 'rsi')"
+                    if _PG_AB_HAS_EVAL_TYPE
+                    else "COALESCE(NULLIF(r.extra->>'eval_type', ''), 'rsi')"
+                )
+
+                cur.execute(
+                    f"""
+                    WITH active_r AS (
+                        SELECT round_id FROM public.ab_rounds
+                        WHERE status IN ('queued','preparing_bench','dispatching','waiting_inference','evaluating','finalizing','cancelling')
+                    ),
+                    recent_r AS (
+                        SELECT round_id FROM public.ab_rounds
+                        WHERE status NOT IN ('queued','preparing_bench','dispatching','waiting_inference','evaluating','finalizing','cancelling')
+                          AND COALESCE(finished_at, updated_at, created_at) >= now() - interval '7 days'
+                        ORDER BY COALESCE(finished_at, updated_at, created_at) DESC, round_id DESC
+                        LIMIT 30
+                    ),
+                    fallback_r AS (
+                        SELECT round_id FROM public.ab_rounds
+                        WHERE status NOT IN ('queued','preparing_bench','dispatching','waiting_inference','evaluating','finalizing','cancelling')
+                        ORDER BY COALESCE(finished_at, updated_at, created_at) DESC, round_id DESC
+                        LIMIT 10
+                    ),
+                    picked AS (
+                        SELECT round_id FROM active_r
+                        UNION
+                        SELECT round_id FROM recent_r
+                        UNION
+                        SELECT round_id FROM fallback_r
+                    )
+                    SELECT
+                        r.round_id,
+                        r.round_key,
+                        r.model,
+                        {et_expr} AS eval_type,
+                        r.version_tag,
+                        r.title,
+                        r.status,
+                        r.stage,
+                        r.requested_count,
+                        r.actual_count,
+                        r.created_at,
+                        r.finished_at,
+                        r.updated_at,
+                        r.extra
+                    FROM public.ab_rounds r
+                    JOIN picked p ON p.round_id = r.round_id
+                    ORDER BY r.created_at DESC, r.round_id DESC
+                    """
+                )
+                round_rows = cur.fetchall()
+                round_ids = [int(r["round_id"]) for r in round_rows]
+
+                cand_rows: list[dict] = []
+                stage_rows: list[dict] = []
+                event_rows: list[dict] = []
+                if round_ids:
+                    cur.execute(
+                        """
+                        SELECT
+                            c.round_id,
+                            c.candidate_id,
+                            c.candidate_idx,
+                            c.candidate_key,
+                            c.description,
+                            c.is_baseline,
+                            c.source_mode,
+                            COUNT(cc.case_id)::BIGINT AS total_cases,
+                            COUNT(*) FILTER (WHERE cc.status = 'pending')::BIGINT AS pending_cnt,
+                            COUNT(*) FILTER (WHERE cc.status = 'fetched')::BIGINT AS fetched_cnt,
+                            COUNT(*) FILTER (WHERE cc.status = 'prepared')::BIGINT AS prepared_cnt,
+                            COUNT(*) FILTER (WHERE cc.status = 'evaluating')::BIGINT AS evaluating_cnt,
+                            COUNT(*) FILTER (WHERE cc.status = 'evaluated')::BIGINT AS evaluated_cnt,
+                            COUNT(*) FILTER (WHERE cc.status = 'translated')::BIGINT AS translated_cnt,
+                            COUNT(*) FILTER (WHERE cc.status = 'ready')::BIGINT AS ready_cnt,
+                            COUNT(*) FILTER (WHERE cc.status = 'failed')::BIGINT AS failed_cnt,
+                            COUNT(*) FILTER (WHERE cc.status = 'rejected')::BIGINT AS rejected_cnt,
+                            COUNT(*) FILTER (WHERE cc.status = 'ready' AND cc.updated_at >= now() - interval '5 minutes')::BIGINT AS ready_5m,
+                            COUNT(*) FILTER (WHERE cc.status = 'ready' AND cc.updated_at >= now() - interval '1 hour')::BIGINT AS ready_1h,
+                            MAX(cc.updated_at) AS last_case_at
+                        FROM public.ab_candidates c
+                        LEFT JOIN public.ab_candidate_cases cc
+                            ON cc.round_id = c.round_id AND cc.candidate_id = c.candidate_id
+                        WHERE c.round_id = ANY(%s)
+                        GROUP BY c.round_id, c.candidate_id, c.candidate_idx, c.candidate_key,
+                                 c.description, c.is_baseline, c.source_mode
+                        ORDER BY c.round_id, c.candidate_idx ASC
+                        """,
+                        (round_ids,),
+                    )
+                    cand_rows = cur.fetchall()
+
+                    cur.execute(
+                        """
+                        SELECT round_id, stage, MIN(created_at) AS first_at
+                        FROM public.ab_run_events
+                        WHERE round_id = ANY(%s)
+                        GROUP BY round_id, stage
+                        """,
+                        (round_ids,),
+                    )
+                    stage_rows = cur.fetchall()
+
+                    cur.execute(
+                        """
+                        SELECT round_id, event_id, level, stage, event_type, error_code, message, created_at
+                        FROM (
+                            SELECT
+                                round_id, event_id, level, stage, event_type, error_code, message, created_at,
+                                ROW_NUMBER() OVER (PARTITION BY round_id ORDER BY event_id DESC) AS rn
+                            FROM public.ab_run_events
+                            WHERE round_id = ANY(%s)
+                        ) t
+                        WHERE rn <= 15
+                        ORDER BY round_id, event_id DESC
+                        """,
+                        (round_ids,),
+                    )
+                    event_rows = cur.fetchall()
+
+                # 48h minute-bucket live evaluation throughput (exclude zero-copy slice clones)
+                cur.execute(
+                    f"""
+                    SELECT
+                        FLOOR(EXTRACT(EPOCH FROM date_trunc('minute', cc.updated_at)))::BIGINT AS b_s,
+                        {et_expr} AS eval_type,
+                        COUNT(*) FILTER (WHERE cc.status = 'ready')::BIGINT AS ready_cnt,
+                        COUNT(*) FILTER (WHERE cc.status IN ('failed', 'rejected'))::BIGINT AS err_cnt
+                    FROM public.ab_candidate_cases cc
+                    JOIN public.ab_candidates c ON c.candidate_id = cc.candidate_id
+                    JOIN public.ab_rounds r ON r.round_id = cc.round_id
+                    WHERE c.source_mode <> 'slice'
+                      AND cc.status IN ('ready', 'failed', 'rejected')
+                      AND cc.updated_at >= now() - interval '48 hours'
+                    GROUP BY 1, 2
+                    ORDER BY 1 ASC
+                    """
+                )
+                bucket_rows = cur.fetchall()
+
+                # 7-day roll-up stats by eval_type
+                cur.execute(
+                    f"""
+                    SELECT
+                        {et_expr} AS eval_type,
+                        COUNT(*) FILTER (WHERE r.status IN ('succeeded','completed_with_errors','failed','cancelled'))::BIGINT AS finished_runs,
+                        COUNT(*) FILTER (WHERE r.status = 'succeeded')::BIGINT AS succeeded_runs,
+                        COUNT(*) FILTER (WHERE r.status = 'completed_with_errors')::BIGINT AS partial_runs,
+                        COUNT(*) FILTER (WHERE r.status = 'failed')::BIGINT AS failed_runs,
+                        COUNT(*) FILTER (WHERE r.status = 'cancelled')::BIGINT AS cancelled_runs
+                    FROM public.ab_rounds r
+                    WHERE COALESCE(r.finished_at, r.updated_at, r.created_at) >= now() - interval '7 days'
+                    GROUP BY 1
+                    """
+                )
+                week_round_rows = cur.fetchall()
+
+                cur.execute(
+                    f"""
+                    SELECT
+                        {et_expr} AS eval_type,
+                        COUNT(*) FILTER (WHERE cc.status = 'ready')::BIGINT AS ready_7d,
+                        COUNT(*) FILTER (WHERE cc.status IN ('failed', 'rejected'))::BIGINT AS err_7d
+                    FROM public.ab_candidate_cases cc
+                    JOIN public.ab_candidates c ON c.candidate_id = cc.candidate_id
+                    JOIN public.ab_rounds r ON r.round_id = cc.round_id
+                    WHERE c.source_mode <> 'slice'
+                      AND cc.updated_at >= now() - interval '7 days'
+                      AND cc.status IN ('ready', 'failed', 'rejected')
+                    GROUP BY 1
+                    """
+                )
+                week_case_rows = cur.fetchall()
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "available": True,
+            "mode": "pg",
+            "ok": False,
+            "error": str(exc)[:240],
+            "updated_at": _to_iso(now),
+            "slots": {
+                "running": 0,
+                "max_concurrent": limits["max_concurrent_runs"],
+                "queued": 0,
+                "max_queued": limits["max_queued_runs"],
+            },
+            "active_runs": [],
+            "queued_runs": [],
+            "history_runs": [],
+            "eval_types": [],
+            "series": [],
+            "series_by_type": {},
+        }
+
+    cands_by_round: dict[int, list[dict]] = collections.defaultdict(list)
+    for cr in cand_rows:
+        cands_by_round[int(cr["round_id"])].append(cr)
+
+    stages_by_round: dict[int, dict[str, float]] = collections.defaultdict(dict)
+    for sr in stage_rows:
+        ts = _dt_to_epoch(sr.get("first_at"))
+        if ts is not None:
+            stages_by_round[int(sr["round_id"])][str(sr["stage"] or "")] = ts
+
+    events_by_round: dict[int, list[dict]] = collections.defaultdict(list)
+    for er in event_rows:
+        ts = _dt_to_epoch(er.get("created_at"))
+        events_by_round[int(er["round_id"])].append({
+            "event_id": int(er["event_id"]),
+            "level": str(er.get("level") or "info").lower(),
+            "stage": str(er.get("stage") or ""),
+            "event_type": str(er.get("event_type") or ""),
+            "error_code": str(er.get("error_code") or "") or None,
+            "message": str(er.get("message") or ""),
+            "created_at": _to_iso(ts),
+        })
+
+    # Queue positions ordered FIFO by (created_at, round_id)
+    queued_order = sorted(
+        [r for r in round_rows if str(r.get("status") or "") == "queued"],
+        key=lambda r: (_dt_to_epoch(r.get("created_at")) or 0.0, int(r["round_id"])),
+    )
+    queue_pos_map = {int(r["round_id"]): idx + 1 for idx, r in enumerate(queued_order)}
+
+    active_runs: list[dict] = []
+    queued_runs: list[dict] = []
+    history_runs: list[dict] = []
+    seen_eval_types: list[str] = list(limits.get("allowed_eval_types") or ["rsi", "internal_eval"])
+    active_round_keys: set[str] = set()
+
+    for rr in round_rows:
+        rid = int(rr["round_id"])
+        rkey = str(rr["round_key"])
+        status = str(rr.get("status") or "succeeded")
+        stage = str(rr.get("stage") or status)
+        eval_type = str(rr.get("eval_type") or "rsi").strip() or "rsi"
+        if eval_type not in seen_eval_types:
+            seen_eval_types.append(eval_type)
+        extra = rr.get("extra") if isinstance(rr.get("extra"), dict) else {}
+        runtime = extra.get("runtime") if isinstance(extra.get("runtime"), dict) else {}
+        inf_raw = runtime.get("inference") if isinstance(runtime.get("inference"), dict) else {}
+        tm_raw = runtime.get("task_manager") if isinstance(runtime.get("task_manager"), dict) else {}
+
+        created_ts = _dt_to_epoch(rr.get("created_at"))
+        finished_ts = _dt_to_epoch(rr.get("finished_at"))
+        updated_ts = _dt_to_epoch(rr.get("updated_at"))
+        started_ts = _parse_iso_ts(runtime.get("started_at")) or created_ts
+
+        raw_cands = cands_by_round.get(rid, [])
+        candidates = []
+        tot_cases = tot_pending = tot_fetched = tot_prepared = 0
+        tot_evaluating = tot_evaluated = tot_translated = tot_ready = tot_failed = tot_rejected = 0
+        live_total = live_ready = live_done = live_ready_5m = live_ready_1h = live_fetched_or_past = 0
+        has_live = False
+        last_case_ts: float | None = None
+
+        for cr in raw_cands:
+            smode = str(cr.get("source_mode") or "live")
+            c_tot = int(cr.get("total_cases") or 0)
+            c_pend = int(cr.get("pending_cnt") or 0)
+            c_fetc = int(cr.get("fetched_cnt") or 0)
+            c_prep = int(cr.get("prepared_cnt") or 0)
+            c_evaling = int(cr.get("evaluating_cnt") or 0)
+            c_evaled = int(cr.get("evaluated_cnt") or 0)
+            c_trans = int(cr.get("translated_cnt") or 0)
+            c_ready = int(cr.get("ready_cnt") or 0)
+            c_fail = int(cr.get("failed_cnt") or 0)
+            c_rej = int(cr.get("rejected_cnt") or 0)
+            c_done = c_ready + c_fail + c_rej
+            c_in_prog = max(0, c_tot - c_pend - c_done)
+            c_last = _dt_to_epoch(cr.get("last_case_at"))
+            if c_last and (last_case_ts is None or c_last > last_case_ts):
+                last_case_ts = c_last
+
+            tot_cases += c_tot
+            tot_pending += c_pend
+            tot_fetched += c_fetc
+            tot_prepared += c_prep
+            tot_evaluating += c_evaling
+            tot_evaluated += c_evaled
+            tot_translated += c_trans
+            tot_ready += c_ready
+            tot_failed += c_fail
+            tot_rejected += c_rej
+
+            if smode != "slice":
+                has_live = True
+                live_total += c_tot
+                live_ready += c_ready
+                live_done += c_done
+                live_ready_5m += int(cr.get("ready_5m") or 0)
+                live_ready_1h += int(cr.get("ready_1h") or 0)
+                live_fetched_or_past += max(0, c_tot - c_pend)
+
+            candidates.append({
+                "candidate_key": str(cr.get("candidate_key") or ""),
+                "description": str(cr.get("description") or cr.get("candidate_key") or ""),
+                "is_baseline": bool(cr.get("is_baseline")),
+                "source_mode": smode,
+                "total": c_tot,
+                "pending": c_pend,
+                "fetched": c_fetc,
+                "prepared": c_prep,
+                "evaluating": c_evaling,
+                "evaluated": c_evaled,
+                "translated": c_trans,
+                "ready": c_ready,
+                "failed": c_fail,
+                "rejected": c_rej,
+                "in_progress": c_in_prog,
+                "ready_pct": round(c_ready / c_tot * 100.0, 1) if c_tot else 0.0,
+            })
+
+        total_targets = int(rr.get("actual_count") or rr.get("requested_count") or 0)
+        if total_targets <= 0 and candidates:
+            total_targets = max(c["total"] for c in candidates)
+        done_cases = tot_ready + tot_failed + tot_rejected
+        in_progress_cases = max(0, tot_cases - tot_pending - done_cases)
+
+        tm_total = int(inf_raw.get("total_count") or total_targets)
+        tm_completed = int(inf_raw.get("completed_count") or 0)
+        tm_partial = int(inf_raw.get("partial_count") or 0)
+        tm_failed = int(inf_raw.get("failed_count") or 0)
+        tm_active = int(inf_raw.get("active_count") or 0)
+        tm_status = str(inf_raw.get("tm_status") or ("not_needed" if not has_live else "pending"))
+
+        if status in ("succeeded", "completed_with_errors"):
+            inf_pct = 100.0
+            eval_pct = round(tot_ready / tot_cases * 100.0, 1) if tot_cases else 100.0
+        elif not has_live:
+            inf_pct = 100.0 if status != "queued" else 0.0
+            eval_pct = round(done_cases / tot_cases * 100.0, 1) if tot_cases else 0.0
+        else:
+            tm_done_cnt = tm_completed + tm_partial + tm_failed
+            tm_ratio = min(1.0, tm_done_cnt / tm_total) if tm_total > 0 else 0.0
+            fetch_ratio = (live_fetched_or_past / live_total) if live_total > 0 else 0.0
+            inf_pct = round(max(tm_ratio, fetch_ratio) * 100.0, 1)
+            eval_pct = round(live_done / live_total * 100.0, 1) if live_total > 0 else 0.0
+
+        stage_starts = stages_by_round.get(rid, {})
+        stage_timings = _compute_stage_timings(
+            created_ts=created_ts,
+            started_ts=started_ts,
+            finished_ts=finished_ts,
+            status=status,
+            stage_starts=stage_starts,
+            now=now,
+        )
+        end_ref = finished_ts if (status in _IE_TERMINAL_STATUSES and finished_ts) else now
+        total_duration_s = int(round(max(0.0, end_ref - created_ts))) if created_ts else None
+        exec_duration_s = int(round(max(0.0, end_ref - started_ts))) if started_ts else total_duration_s
+
+        # Rate & ETA
+        eval_rate_per_min: float | None = None
+        inf_rate_per_min: float | None = None
+        eta_seconds: int | None = None
+        if status in _IE_RUNNING_STATUSES:
+            active_round_keys.add(rkey)
+            if live_ready_5m > 0:
+                eval_rate_per_min = round(live_ready_5m / 5.0, 2)
+            elif live_ready_1h > 0:
+                eval_rate_per_min = round(live_ready_1h / 60.0, 2)
+            elif live_done > 0 and exec_duration_s and exec_duration_s >= 15:
+                eval_rate_per_min = round(live_done / exec_duration_s * 60.0, 2)
+
+            if has_live:
+                inf_progress_units = max(tm_completed + tm_partial, live_fetched_or_past)
+                inf_start = stage_starts.get("waiting_inference") or stage_starts.get("dispatching") or started_ts
+                inf_rate_per_min = _record_and_rate_inference(
+                    rkey, inf_progress_units, now=now, fallback_start_ts=inf_start,
+                )
+
+            rem_live = max(0, live_total - live_done)
+            if rem_live == 0:
+                eta_seconds = 0
+            elif eval_rate_per_min and eval_rate_per_min > 0.02:
+                eta_seconds = int(round(rem_live / eval_rate_per_min * 60.0))
+        elif status in _IE_TERMINAL_STATUSES and exec_duration_s and exec_duration_s > 0:
+            denom_done = live_ready if live_total > 0 else tot_ready
+            if denom_done > 0:
+                eval_rate_per_min = round(denom_done / exec_duration_s * 60.0, 2)
+
+        ev_list = events_by_round.get(rid, [])
+        warn_err_cnt = sum(1 for e in ev_list if e["level"] in ("warn", "warning", "error"))
+
+        item = {
+            "round_id": rid,
+            "round_key": rkey,
+            "model": str(rr.get("model") or ""),
+            "eval_type": eval_type,
+            "eval_type_label": _IE_EVAL_TYPE_LABELS.get(eval_type, eval_type),
+            "version_tag": str(rr.get("version_tag") or ""),
+            "title": str(rr.get("title") or rr.get("version_tag") or rkey),
+            "status": status,
+            "stage": stage,
+            "current_step": _IE_STEP_NUM.get(status, 1),
+            "queue_position": queue_pos_map.get(rid, 0),
+            "created_at": _to_iso(created_ts),
+            "started_at": _to_iso(started_ts),
+            "finished_at": _to_iso(finished_ts),
+            "updated_at": _to_iso(updated_ts),
+            "last_case_at": _to_iso(last_case_ts),
+            "total_duration_s": total_duration_s,
+            "exec_duration_s": exec_duration_s,
+            "total_targets": total_targets,
+            "candidate_count": len(candidates),
+            "total_cases": tot_cases,
+            "live_cases": live_total,
+            "live_ready": live_ready,
+            "live_done": live_done,
+            "pending": tot_pending,
+            "fetched": tot_fetched,
+            "prepared": tot_prepared,
+            "evaluating": tot_evaluating,
+            "evaluated": tot_evaluated,
+            "translated": tot_translated,
+            "ready": tot_ready,
+            "failed": tot_failed,
+            "rejected": tot_rejected,
+            "in_progress": in_progress_cases,
+            "inf_pct": inf_pct,
+            "eval_pct": eval_pct,
+            "eval_rate_per_min": eval_rate_per_min,
+            "inf_rate_per_min": inf_rate_per_min,
+            "eta_seconds": eta_seconds,
+            "inference": {
+                "tm_task_id": inf_raw.get("tm_task_id") or tm_raw.get("task_id"),
+                "tm_status": tm_status,
+                "total_count": tm_total,
+                "completed_count": tm_completed,
+                "partial_count": tm_partial,
+                "failed_count": tm_failed,
+                "active_count": tm_active,
+                "last_poll_at": inf_raw.get("last_poll_at"),
+            },
+            "candidates": candidates,
+            "stage_timings": stage_timings,
+            "events": ev_list,
+            "warn_error_events": warn_err_cnt,
+        }
+
+        if status in _IE_RUNNING_STATUSES:
+            active_runs.append(item)
+        elif status == "queued":
+            queued_runs.append(item)
+        else:
+            history_runs.append(item)
+
+    # Prune stale inference rate histories for finished runs
+    with _PG_INTERNAL_CACHE_LOCK:
+        for old_k in list(_IE_INF_HIST.keys()):
+            if old_k not in active_round_keys:
+                _IE_INF_HIST.pop(old_k, None)
+
+    queued_runs.sort(key=lambda x: (x["queue_position"] or 999999, x["round_id"]))
+    history_runs.sort(
+        key=lambda x: (_parse_iso_ts(x.get("finished_at") or x.get("updated_at") or x.get("created_at")) or 0.0, x["round_id"]),
+        reverse=True,
+    )
+
+    # Build 48h series (total + per eval_type)
+    tot_buckets: dict[int, list[int]] = {}
+    type_buckets: dict[str, dict[int, list[int]]] = collections.defaultdict(dict)
+    for br in bucket_rows:
+        ts = int(br["b_s"])
+        et = str(br.get("eval_type") or "rsi").strip() or "rsi"
+        if et not in seen_eval_types:
+            seen_eval_types.append(et)
+        rc = int(br.get("ready_cnt") or 0)
+        ec = int(br.get("err_cnt") or 0)
+        rec = tot_buckets.get(ts)
+        if rec is None:
+            tot_buckets[ts] = [rc, ec]
+        else:
+            rec[0] += rc
+            rec[1] += ec
+        trec = type_buckets[et].get(ts)
+        if trec is None:
+            type_buckets[et][ts] = [rc, ec]
+        else:
+            trec[0] += rc
+            trec[1] += ec
+
+    series = [[ts, v[0], v[1]] for ts, v in sorted(tot_buckets.items())]
+    series_by_type = {
+        et: [[ts, v[0], v[1]] for ts, v in sorted(bmap.items())]
+        for et, bmap in type_buckets.items()
+    }
+
+    # Rolling 5m / 1h / 24h throughput from 48h series
+    win_start_ts = (int(now) // 60 - 4) * 60
+    win_min = max(1.0, (now - win_start_ts) / 60.0)
+    cut_1h = now - 3600.0
+    cut_24h = now - 86400.0
+    ev_5m = ev_1h = ev_24h = 0
+    for ts, rc, _ec in series:
+        if ts >= cut_24h:
+            ev_24h += rc
+            if ts >= cut_1h:
+                ev_1h += rc
+                if ts >= win_start_ts:
+                    ev_5m += rc
+
+    eval_rate_5m = round(ev_5m / win_min, 2)
+    eval_rate_1h = round(ev_1h / 60.0, 2)
+    inf_rates = [r["inf_rate_per_min"] for r in active_runs if r.get("inf_rate_per_min") is not None]
+    inf_rate_total = round(sum(inf_rates), 2) if inf_rates else None
+    etas = [r["eta_seconds"] for r in active_runs if isinstance(r.get("eta_seconds"), int)]
+    max_eta_seconds = max(etas) if etas else (0 if not active_runs and not queued_runs else None)
+
+    active_in_progress = sum(r["in_progress"] + r["pending"] for r in active_runs) + sum(r["total_cases"] for r in queued_runs)
+    active_failed = sum(r["failed"] + r["rejected"] for r in active_runs)
+    active_warn_events = sum(r["warn_error_events"] for r in active_runs)
+
+    # 7d summary (total + by eval_type)
+    week_by_type: dict[str, dict] = {}
+    for wr in week_round_rows:
+        et = str(wr.get("eval_type") or "rsi").strip() or "rsi"
+        if et not in seen_eval_types:
+            seen_eval_types.append(et)
+        fin = int(wr.get("finished_runs") or 0)
+        suc = int(wr.get("succeeded_runs") or 0)
+        par = int(wr.get("partial_runs") or 0)
+        fai = int(wr.get("failed_runs") or 0)
+        can = int(wr.get("cancelled_runs") or 0)
+        week_by_type[et] = {
+            "finished_runs": fin,
+            "succeeded_runs": suc,
+            "partial_runs": par,
+            "failed_runs": fai,
+            "cancelled_runs": can,
+            "ready_cases": 0,
+            "error_cases": 0,
+        }
+    for wc in week_case_rows:
+        et = str(wc.get("eval_type") or "rsi").strip() or "rsi"
+        slot = week_by_type.setdefault(et, {
+            "finished_runs": 0, "succeeded_runs": 0, "partial_runs": 0,
+            "failed_runs": 0, "cancelled_runs": 0, "ready_cases": 0, "error_cases": 0,
+        })
+        slot["ready_cases"] += int(wc.get("ready_7d") or 0)
+        slot["error_cases"] += int(wc.get("err_7d") or 0)
+
+    fin_7d = sum(v["finished_runs"] for v in week_by_type.values())
+    suc_7d = sum(v["succeeded_runs"] + v["partial_runs"] for v in week_by_type.values())
+    non_cancel_7d = sum(v["finished_runs"] - v["cancelled_runs"] for v in week_by_type.values())
+    ready_7d = sum(v["ready_cases"] for v in week_by_type.values())
+    err_7d = sum(v["error_cases"] for v in week_by_type.values())
+    success_rate_7d = round(suc_7d / non_cancel_7d, 4) if non_cancel_7d > 0 else None
+
+    eval_type_meta = [
+        {"key": et, "label": _IE_EVAL_TYPE_LABELS.get(et, et)}
+        for et in seen_eval_types
+    ]
+
+    result = {
+        "available": True,
+        "mode": "pg",
+        "ok": True,
+        "error": "",
+        "updated_at": _to_iso(now),
+        "now_epoch": round(now),
+        "slots": {
+            "running": len(active_runs),
+            "max_concurrent": limits["max_concurrent_runs"],
+            "queued": len(queued_runs),
+            "max_queued": limits["max_queued_runs"],
+            "config_source": limits["source"],
+        },
+        "rates": {
+            "eval_5m": eval_rate_5m,
+            "eval_1h": eval_rate_1h,
+            "eval_24h": ev_24h,
+            "inference_per_min": inf_rate_total,
+            "eta_seconds": max_eta_seconds,
+            "window_seconds": int(round(win_min * 60.0)),
+        },
+        "summary": {
+            "active_remaining_cases": active_in_progress,
+            "active_failed_cases": active_failed,
+            "active_warn_events": active_warn_events,
+            "finished_runs_7d": fin_7d,
+            "ready_cases_7d": ready_7d,
+            "error_cases_7d": err_7d,
+            "success_rate_7d": success_rate_7d,
+            "by_eval_type": week_by_type,
+        },
+        "eval_types": eval_type_meta,
+        "active_runs": active_runs,
+        "queued_runs": queued_runs,
+        "history_runs": history_runs,
+        "series": series,
+        "series_by_type": series_by_type,
+    }
+    with _PG_INTERNAL_CACHE_LOCK:
+        _PG_INTERNAL_CACHE["ts"] = now
+        _PG_INTERNAL_CACHE["payload"] = result
+    return result
+
+
+def internal_payload() -> dict:
+    with _LOCK:
+        is_pg_mode = _STATE.get("mode") == "pg"
+    if not is_pg_mode:
+        return {
+            "available": False,
+            "mode": _STATE.get("mode", "disabled"),
+            "ok": False,
+            "error": "",
+            "updated_at": _to_iso(time.time()),
+        }
+    return _pg_internal_payload()
 
 
 def payload() -> dict:
@@ -2992,7 +3851,14 @@ def start(cache_dir: str | Path, overrides: dict | None = None,
 
 def reset_for_test(cache_dir: str | Path | None = None, overrides: dict | None = None) -> None:
     """Reset module state for isolated unit tests."""
-    global _STARTED, _CACHE_FILE, _CONFIG, _IDS_DIR
+    global _STARTED, _CACHE_FILE, _CONFIG, _IDS_DIR, _PG_AB_HAS_EVAL_TYPE
+    with _PG_INTERNAL_CACHE_LOCK:
+        _PG_INTERNAL_CACHE["ts"] = 0.0
+        _PG_INTERNAL_CACHE["payload"] = None
+        _IE_LIMITS_CACHE["ts"] = 0.0
+        _IE_LIMITS_CACHE["data"] = None
+        _IE_INF_HIST.clear()
+        _PG_AB_HAS_EVAL_TYPE = None
     with _LOCK:
         _STARTED = False
         _CONFIG = load_config(overrides)
