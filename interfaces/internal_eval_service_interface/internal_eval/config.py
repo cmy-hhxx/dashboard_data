@@ -312,7 +312,7 @@ class ServiceConfig:
     task_manager_routes: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     # Queue & orchestrator settings
-    max_concurrent_runs: int = 1
+    max_concurrent_runs: int = 3
     max_queued_runs: int = 20
     auto_resume_on_startup: bool = True
     cleanup_work_on_finish: bool = False
@@ -527,7 +527,7 @@ def load_config(
         task_manager_judge_source=judge_source,
         task_manager_drop_wait_timeout_sec=_as_float(merged.get("INTERNAL_EVAL_TASK_MANAGER_DROP_WAIT_TIMEOUT_SEC"), 3600.0, minimum=1.0),
         task_manager_routes=tm_routes,
-        max_concurrent_runs=_as_int(merged.get("INTERNAL_EVAL_MAX_CONCURRENT_RUNS"), 1, minimum=1),
+        max_concurrent_runs=_as_int(merged.get("INTERNAL_EVAL_MAX_CONCURRENT_RUNS"), 3, minimum=1),
         max_queued_runs=_as_int(merged.get("INTERNAL_EVAL_MAX_QUEUED_RUNS"), 20, minimum=0),
         auto_resume_on_startup=_as_bool(merged.get("INTERNAL_EVAL_AUTO_RESUME"), True),
         cleanup_work_on_finish=_as_bool(merged.get("INTERNAL_EVAL_CLEANUP_WORK"), False),
