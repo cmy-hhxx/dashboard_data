@@ -58,4 +58,13 @@ assert(source.includes("list-toolbar"), "samples.js must group sort and filter c
 assert(source.includes("fpanel"), "samples.js must categorize folded filters inside fpanel");
 assert(source.includes("seg-group"), "samples.js must group model filter buttons in seg-group");
 assert(source.includes("sort-wrap"), "samples.js must wrap sort selector in sort-wrap");
+assert.equal(context.api.listHit({ ...taxRows[0], hr: 1 }, { hr: "human_read" }), true, "hr=human_read must match hr rows");
+assert.equal(context.api.listHit({ ...taxRows[0], hr: 0 }, { hr: "human_read" }), false, "hr=human_read must exclude raw rows");
+assert.equal(context.api.listHit({ ...taxRows[0], hr: 0 }, { hr: "raw" }), true, "hr=raw must match raw rows");
+assert.equal(context.api.listHit({ ...taxRows[0], hr: 1 }, { hr: "raw" }), false, "hr=raw must exclude hr rows");
+const hrFnMatch = source.match(/function renderHrBar\([\s\S]*?\n\}/);
+assert(hrFnMatch, "renderHrBar must exist");
+assert(hrFnMatch[0].includes('data-k="hr" data-v="human_read"'), "hr-bar must expose clickable human_read filter button");
+assert(hrFnMatch[0].includes('data-k="hr" data-v="raw"'), "hr-bar must expose clickable raw filter button");
+assert(!hrFnMatch[0].includes("title="), "hr-bar must not attach hover title tooltips");
 console.log("PASS: session severity aggregation, filtering, and independent attribution cards");

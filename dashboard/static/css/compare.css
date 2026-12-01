@@ -350,9 +350,32 @@ html[data-compare="1"] .compare-standalone-head .compare-top-count { margin-left
   display: flex; align-items: flex-start; justify-content: space-between; gap: 8px;
   min-width: 0; min-height: 26px;
 }
+.compare-side-main {
+  display: grid; gap: 4px; min-width: 0; flex: 1 1 auto;
+}
 .compare-side-id {
   display: flex; flex-wrap: wrap; align-items: center; gap: 5px 8px; min-width: 0; padding-top: 2px;
 }
+.compare-side-ids {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 2px 6px;
+  min-width: 0; margin-left: -6px;
+}
+.compare-side-ids:empty { display: none; }
+.cmp-id-copy {
+  display: inline-flex; align-items: baseline; gap: 5px; max-width: 100%; min-width: 0;
+  padding: 1px 6px; border-radius: var(--r-chip);
+  font-size: var(--fs-micro); line-height: 1.45; color: var(--muted); text-align: left;
+  transition: background var(--snap), color var(--snap);
+}
+.cmp-id-copy:hover { background: var(--hover); color: var(--ink-2); }
+.cmp-id-copy.is-copied { background: var(--accent-soft); color: var(--accent); }
+.cmp-id-copy.is-copied .cmp-id-k,
+.cmp-id-copy.is-copied .cmp-id-v { color: var(--accent); }
+.cmp-id-k { flex: none; color: var(--faint); font-weight: var(--w-medium); letter-spacing: 0.01em; }
+.cmp-id-v {
+  font-family: var(--mono); color: var(--muted); overflow-wrap: anywhere; word-break: break-all;
+}
+.cmp-id-copy:hover .cmp-id-v { color: var(--ink-2); }
 .compare-side-name {
   color: var(--ink); font-size: var(--fs-body); font-weight: var(--w-title);
   line-height: 1.35; overflow-wrap: anywhere;

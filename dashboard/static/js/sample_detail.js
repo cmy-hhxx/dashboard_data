@@ -287,6 +287,32 @@ export function humanReadPillHTML({ humanRead = false, canFlip = false, showRaw 
   return `<span class="hr-flip-btn is-static ${cls}"><span class="hr-flip-lab">${label}</span></span>`;
 }
 
+export async function copyText(text) {
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch (e) {}
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.top = "0";
+    ta.style.left = "-9999px";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    ta.setSelectionRange(0, text.length);
+    const ok = document.execCommand("copy");
+    ta.remove();
+    return ok;
+  } catch (e) {
+    return false;
+  }
+}
+
 const clone = (value) => JSON.parse(JSON.stringify(value));
 /* 头部只放能唯一标识这条记录的 ID：case 含义不清已移除；一轮会话只有一个
    trace id，取当前轮；它和 session id 相同时（问财 b_* 等源数据如此）不再重复显示。 */
@@ -1907,32 +1933,6 @@ function rerenderMsg(t, i) {
   // 中间链路盒子高度封顶后，展开/收起某一步不会改变盒子高度（也就不会触发 ResizeObserver），
   // 里面步骤的位置变了，连线得手动重画一次。
   scheduleThreadsCompensate();
-}
-
-async function copyText(text) {
-  try {
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      await navigator.clipboard.writeText(text);
-      return true;
-    }
-  } catch (e) {}
-  try {
-    const ta = document.createElement("textarea");
-    ta.value = text;
-    ta.setAttribute("readonly", "");
-    ta.style.position = "fixed";
-    ta.style.top = "0";
-    ta.style.left = "-9999px";
-    ta.style.opacity = "0";
-    document.body.appendChild(ta);
-    ta.select();
-    ta.setSelectionRange(0, text.length);
-    const ok = document.execCommand("copy");
-    ta.remove();
-    return ok;
-  } catch (e) {
-    return false;
-  }
 }
 
 /* 记录整条带在屏幕上的位置，重排（展开 / 收起）后把它还原，不把人甩到别处。 */

@@ -5,7 +5,7 @@ import test from "node:test";
 // the other front-end tests (core.js reads location.search at import time).
 globalThis.location = { search: "" };
 globalThis.window = {};
-const { parseCompareURL, resolveCompareFace, pickRound, sortPairs, filterPairs, pairDiffKind, pairP0Kind, pairTurnKind, pairModelEntries, roundModelColumns, isSingleModelCompare, rowCountsHTML, severityCountsFromDetail, severityCountsFromRef, severityDistHTML, pagePairs, pairGaps, readyOf, detailReady, timelineModel, splitRoundTitle, timelinePlotHTML, roundEvalType, groupRoundsByTrack } =
+const { parseCompareURL, resolveCompareFace, pickRound, sortPairs, filterPairs, pairDiffKind, pairP0Kind, pairTurnKind, pairModelEntries, roundModelColumns, isSingleModelCompare, rowCountsHTML, severityCountsFromDetail, severityCountsFromRef, severityDistHTML, compareSideIds, compareSideIdsHTML, pagePairs, pairGaps, readyOf, detailReady, timelineModel, splitRoundTitle, timelinePlotHTML, roundEvalType, groupRoundsByTrack } =
   await import("../static/js/compare.js");
 
 const pair = (eq, before, after, q = `题目 ${eq}`) => ({ id: `t${eq}`, eq, q, before: { n: before, detail: "s1" }, after: after == null ? null : { n: after, detail: eq } });
@@ -348,4 +348,28 @@ test("roundModelColumns, rowCountsHTML and single-model filters match exact 1..N
     sides: { before: { traces: 9, problem_traces: 6, hits: 9 }, after: null },
   }], 1200));
   assert.match(tlHtml, /class="compare-tl-pct-k">通过率<\/small> 33\.3%/);
+});
+
+test("compareSideIds and compareSideIdsHTML expose session id and trace id without truncation or hover title", () => {
+  const detail = {
+    ids: { session: "thread_17ba4532ef304091bc2fc0d9104a5cb0", trace: "trace-fallback-0" },
+    input: { traces: [{ trace_id: "e23fc0d4-f5b8-48af-a603-53fc2947fb12" }, { trace_id: "trace-round-2" }] },
+  };
+  assert.deepEqual(compareSideIds(detail, { trace: 0 }), [
+    ["Session ID", "thread_17ba4532ef304091bc2fc0d9104a5cb0"],
+    ["Trace ID", "e23fc0d4-f5b8-48af-a603-53fc2947fb12"],
+  ]);
+  assert.deepEqual(compareSideIds(detail, { trace: 1 }), [
+    ["Session ID", "thread_17ba4532ef304091bc2fc0d9104a5cb0"],
+    ["Trace ID", "trace-round-2"],
+  ]);
+  // Fallback to ref trace before detail finishes loading
+  assert.deepEqual(compareSideIds(null, null, { trace: "f635826f-d415-445e-bc97-fbc2417b5c3b" }), [
+    ["Trace ID", "f635826f-d415-445e-bc97-fbc2417b5c3b"],
+  ]);
+  const html = compareSideIdsHTML(detail, { trace: 0 });
+  assert.match(html, /data-copy="thread_17ba4532ef304091bc2fc0d9104a5cb0"/);
+  assert.match(html, /data-copy="e23fc0d4-f5b8-48af-a603-53fc2947fb12"/);
+  assert.match(html, />thread_17ba4532ef304091bc2fc0d9104a5cb0<\/code>/);
+  assert.doesNotMatch(html, /title=/);
 });

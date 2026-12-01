@@ -615,6 +615,9 @@ function syncFilters() {
 
   const sevHost = $("#sf-sev", root);
   if (sevHost) sevHost.innerHTML = row("sev", WORST.map((w, i) => btn("w", w, SEV_NAME[w], sevColor(i))).join(""));
+  $$('#shr button[data-k="hr"]', root).forEach((b) => {
+    b.setAttribute("aria-pressed", String(f.hr === b.dataset.v));
+  });
 
   const more = (f.model ? 1 : 0)
     + (f.ut ? 1 : 0)
@@ -786,15 +789,14 @@ function renderHrBar(f, stats) {
   const rawPct = total > 0 ? Math.round((100 - pct) * 10) / 10 : 0;
   const fmtPct = (v) => `${v % 1 === 0 ? v.toFixed(0) : v.toFixed(1)}%`;
   const arc = total > 0 ? Math.max(hr > 0 ? 1.5 : 0, Math.min(100, (100 * hr) / total)) : 0;
-  const tip = `human_read ${fmt(hr)} · raw ${fmt(raw)} / ${fmt(total)}`;
-  el.innerHTML = `<span class="hr-ring" title="${tip}">
+  el.innerHTML = `<span class="hr-ring" aria-hidden="true">
       <svg viewBox="0 0 20 20" aria-hidden="true">
         <circle class="hr-ring-track" cx="10" cy="10" r="7.5" pathLength="100"></circle>
         <circle class="hr-ring-arc" cx="10" cy="10" r="7.5" pathLength="100" stroke-dasharray="${arc.toFixed(2)} 100"></circle>
       </svg>
     </span>
-    <span class="hr-stat is-hr" title="${tip}"><i aria-hidden="true"></i><span>human_read</span><b class="num">${fmtPct(pct)}</b></span>
-    <span class="hr-stat is-raw" title="${tip}"><i aria-hidden="true"></i><span>raw</span><b class="num">${fmtPct(rawPct)}</b></span>`;
+    <button type="button" class="hr-stat is-hr" data-k="hr" data-v="human_read" aria-pressed="${f.hr === "human_read"}"><i aria-hidden="true"></i><span>human_read</span><b class="num">${fmtPct(pct)}</b></button>
+    <button type="button" class="hr-stat is-raw" data-k="hr" data-v="raw" aria-pressed="${f.hr === "raw"}"><i aria-hidden="true"></i><span>raw</span><b class="num">${fmtPct(rawPct)}</b></button>`;
 }
 
 function renderList() {

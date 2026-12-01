@@ -202,8 +202,10 @@
   transition: stroke-dasharray 360ms var(--ss-arrive);
 }
 .samples-list-head .hr-stat {
-  display: inline-flex; align-items: center; gap: 4px; height: 22px; padding: 0 2px;
-  font-size: var(--fs-micro); color: var(--muted); white-space: nowrap;
+  display: inline-flex; align-items: center; gap: 4px; height: 22px; padding: 0 7px;
+  border-radius: var(--r-chip); font-size: var(--fs-micro); color: var(--muted); white-space: nowrap;
+  cursor: pointer;
+  transition: background var(--snap), color var(--snap), transform var(--spring);
 }
 .samples-list-head .hr-stat i {
   width: 6px; height: 6px; border-radius: 50%; flex: none;
@@ -213,6 +215,12 @@
 .samples-list-head .hr-stat span { font-family: var(--mono); letter-spacing: 0.01em; }
 .samples-list-head .hr-stat b { font-weight: var(--w-medium); color: var(--ink-2); }
 .samples-list-head .hr-stat.is-raw { margin-left: auto; }
+.samples-list-head .hr-stat:hover { background: var(--well); color: var(--ink-2); }
+.samples-list-head .hr-stat:active { transform: scale(0.96); }
+.samples-list-head .hr-stat.is-hr[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); }
+.samples-list-head .hr-stat.is-hr[aria-pressed="true"] b { color: var(--accent); }
+.samples-list-head .hr-stat.is-raw[aria-pressed="true"] { background: var(--well-2); color: var(--ink); }
+.samples-list-head .hr-stat.is-raw[aria-pressed="true"] b { color: var(--ink); }
 
 /* Active folded filter chips (visible when collapsed or when date jump is applied) */
 .samples-list-head .fchips { display: flex; flex-wrap: wrap; gap: 4px; width: 100%; }

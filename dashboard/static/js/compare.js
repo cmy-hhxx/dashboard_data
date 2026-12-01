@@ -8,7 +8,7 @@
    Sample entries in the A/B panel land here; every other sample entry stays on 具体数据. */
 import { $, $$, esc, fmt, getJSON, hideTip, segmented, REDUCED, SEV, sevColor } from "./core.js";
 import { md } from "./render.js";
-import { createSampleDetail, detailPaneHTML, flash, humanReadPillHTML } from "./sample_detail.js";
+import { createSampleDetail, detailPaneHTML, flash, humanReadPillHTML, copyText } from "./sample_detail.js";
 import { mountAB } from "./abtest.js";
 import { mountABCellTrend } from "./sample_drawer.js";
 
@@ -876,6 +876,23 @@ function wireSkeleton(host) {
       if (!sideEl || !sev) return;
       const card = sideEl.querySelector(`.pcard[data-sev="${sev}"]`);
       if (card) flash(card, true);
+      return;
+    }
+    const copyBtn = e.target.closest(".compare-side-head [data-copy]");
+    if (copyBtn) {
+      const value = copyBtn.dataset.copy || "";
+      if (!value) return;
+      const valEl = copyBtn.querySelector(".cmp-id-v");
+      if (copyBtn._copyTimer) clearTimeout(copyBtn._copyTimer);
+      copyText(value).then((ok) => {
+        if (valEl) valEl.textContent = ok ? "已复制" : "复制失败";
+        copyBtn.classList.add("is-copied");
+        copyBtn._copyTimer = setTimeout(() => {
+          if (valEl) valEl.textContent = value;
+          copyBtn.classList.remove("is-copied");
+          copyBtn._copyTimer = 0;
+        }, 1200);
+      });
     }
   });
   $(".compare-list-head", host).addEventListener("click", (e) => {
@@ -1272,7 +1289,34 @@ export function severityDistHTML(counts) {
   return `<div class="cmp-sev-dist" aria-label="P0-P4 严重度分布"><div class="cmp-sev-slots">${items}</div>${summary}</div>`;
 }
 
-function paneHeadHTML(label, model, { dot = "", badge = "", distHTML = "", expanded = false, canExpand = true, hrSlot = true } = {}) {
+export function compareSideIds(D, state = null, ref = null) {
+  const traceIndex = Number.isInteger(state?.trace) ? state.trace : 0;
+  const round = (D?.rounds || []).find((r) => r.trace === traceIndex);
+  const session = String(D?.ids?.session || D?.session_meta?.session_id || ref?.session || "").trim();
+  const trace = String(
+    D?.input?.traces?.[traceIndex]?.trace_id
+    || round?.tid
+    || D?.ids?.trace
+    || D?.ab?.side_trace
+    || D?.ab?.trace
+    || ref?.trace
+    || "",
+  ).trim();
+  const items = [];
+  if (session) items.push(["Session ID", session]);
+  if (trace) items.push(["Trace ID", trace]);
+  return items;
+}
+
+export function compareSideIdsHTML(D, state = null, ref = null) {
+  const items = compareSideIds(D, state, ref);
+  if (!items.length) return "";
+  return items
+    .map(([k, v]) => `<button type="button" class="cmp-id-copy" data-copy="${esc(v)}" aria-label="${esc(`复制 ${k} ${v}`)}"><span class="cmp-id-k">${esc(k)}</span><code class="cmp-id-v num">${esc(v)}</code></button>`)
+    .join("");
+}
+
+function paneHeadHTML(label, model, { dot = "", badge = "", distHTML = "", idsHTML = "", expanded = false, canExpand = true, hrSlot = true } = {}) {
   const tag = model ? `<small class="compare-model-tag">${esc(model)}</small>` : "";
   const title = expanded ? "恢复多列对比" : `单列查看${label}`;
   const expandBtn = canExpand
@@ -1280,7 +1324,10 @@ function paneHeadHTML(label, model, { dot = "", badge = "", distHTML = "", expan
     : "";
   return `<div class="pane-head compare-side-head">
     <div class="compare-side-top">
-      <span class="compare-side-id">${dot ? `<i class="cmp-dot" style="--dot:${dot}" aria-hidden="true"></i>` : ""}<span class="compare-side-name">${esc(label)}</span>${tag}${hrSlot ? `<span class="compare-hr-slot"></span>` : ""}${badge || ""}</span>
+      <div class="compare-side-main">
+        <span class="compare-side-id">${dot ? `<i class="cmp-dot" style="--dot:${dot}" aria-hidden="true"></i>` : ""}<span class="compare-side-name">${esc(label)}</span>${tag}${hrSlot ? `<span class="compare-hr-slot"></span>` : ""}${badge || ""}</span>
+        <div class="compare-side-ids" aria-label="Session ID 与 Trace ID">${idsHTML}</div>
+      </div>
       ${expandBtn}
     </div>
     ${distHTML ? `<div class="compare-side-dist">${distHTML}</div>` : ""}
@@ -1289,8 +1336,9 @@ function paneHeadHTML(label, model, { dot = "", badge = "", distHTML = "", expan
 
 function sideHTML(prefix, label, ref, gap, model, withThreads = true, dot = "", canExpand = true) {
   const distHTML = gap ? "" : severityDistHTML(severityCountsFromRef(ref));
+  const idsHTML = gap ? "" : compareSideIdsHTML(null, null, ref);
   const body = gap ? `<div class="empty">这一侧没有可用的评测详情</div>` : detailPaneHTML(prefix, withThreads);
-  return `<section class="pane pane-out pane-sticky compare-side${gap ? " is-gap" : ""}" data-side="${prefix}" aria-label="${esc(label)}">${paneHeadHTML(label, model, { dot, distHTML, expanded: withThreads, canExpand, hrSlot: !gap })}${body}</section>`;
+  return `<section class="pane pane-out pane-sticky compare-side${gap ? " is-gap" : ""}" data-side="${prefix}" aria-label="${esc(label)}">${paneHeadHTML(label, model, { dot, distHTML, idsHTML, expanded: withThreads, canExpand, hrSlot: !gap })}${body}</section>`;
 }
 
 /* GPT 只有一段回答，没有归因 / 轨迹可挂：一列纯回答，头部保留单列切换键，正文懒加载。 */
@@ -1328,7 +1376,14 @@ async function mountGpt(host, round, pair, ref) {
   const body = $("#gptbody", host);
   try {
     const data = await getJSON(`gpt_samples/${encodeURIComponent(round.id)}/${encodeURIComponent(ref.key)}.json`);
+    const idsHost = host.querySelector(".compare-side-ids");
+    if (idsHost) {
+      idsHost.innerHTML = compareSideIdsHTML({
+        ids: { session: data?.session_id || "", trace: data?.trace_id || "" },
+      }, null, ref);
+    }
     if (body) body.innerHTML = gptBodyHTML(data, verifyHTML(round, pair, "g"));
+    alignCompareHeads($("#cmppanes", C.root));
   } catch (err) {
     if (body) body.innerHTML = `<div class="empty">GPT 回答读取失败</div>`;
   }
@@ -1469,6 +1524,8 @@ async function mountDetail(host, spec) {
       if (distHost) distHost.innerHTML = severityDistHTML(severityCountsFromDetail(D, state));
       const hrHost = host?.querySelector?.(".compare-hr-slot");
       if (hrHost) hrHost.innerHTML = humanReadPillHTML(state);
+      const idsHost = host?.querySelector?.(".compare-side-ids");
+      if (idsHost) idsHost.innerHTML = compareSideIdsHTML(D, state, spec.ref);
       alignCompareHeads($("#cmppanes", C.root));
     },
   });
@@ -1569,6 +1626,7 @@ async function paintSides(round, pair) {
     if (column.gap || !column.ref) return;
     jobs.push(mountDetail(panes.querySelector(`[data-side="${column.prefix}"]`), {
       prefix: column.prefix,
+      ref: column.ref,
       session: candidateSession(round, pair, column.ref),
       focus: {},
       compareFolds: folds,
