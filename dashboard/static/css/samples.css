@@ -563,17 +563,11 @@
 /* 多轮前置对话上下文：前几轮只保留干净的 QA 对，默认收起包在一起，使两侧当前被评测轮对齐。 */
 .hist-box { padding-left: 28px; }
 .hist-card { transition: background var(--snap), border-color var(--snap); }
-.hist-box.is-open > .hist-card {
-  border-radius: var(--r-well); background: color-mix(in oklab, var(--well) 70%, transparent);
-  border: 1px solid color-mix(in oklab, var(--ink) 7%, transparent);
-  overflow: hidden;
-}
 .hist-head {
   display: flex; align-items: center; gap: 7px; width: 100%; min-height: 28px; padding: 4px 6px;
   border-radius: 8px; text-align: left; font-size: var(--fs-meta); color: var(--muted);
   transition: background var(--snap), color var(--snap);
 }
-.hist-box.is-open > .hist-card > .hist-head { padding: 6px 10px; border-radius: 0; }
 .hist-head:hover { background: var(--hover); color: var(--ink); }
 .hist-title { font-weight: var(--w-medium); color: var(--ink-2); white-space: nowrap; }
 .hist-badge { color: var(--muted); font-size: var(--fs-meta); white-space: nowrap; }
@@ -583,8 +577,9 @@
 .hist-head:hover .hist-act { color: var(--accent); }
 .hist-box:not(.is-open) .hist-body { display: none; }
 .hist-body {
-  padding: 10px 12px 12px; border-top: 1px solid color-mix(in oklab, var(--ink) 7%, transparent);
-  background: color-mix(in oklab, var(--card) 65%, var(--well));
+  margin: 4px 0 6px 14px; padding: 4px 0 4px 14px;
+  border-left: 2px solid color-mix(in oklab, var(--ink) 8%, transparent);
+  background: transparent;
 }
 .hist-list { display: grid; gap: 12px; }
 .hist-turn { display: grid; gap: 6px; padding-top: 10px; }
@@ -671,17 +666,11 @@
 /* 用户问句附带的系统注入上下文：抽离蓝色用户气泡，独立默认收起在问句与中间链路之间。 */
 .user-ctx { padding-left: 28px; scroll-margin-top: 90px; transition: opacity 180ms ease; }
 .uctx-card { transition: background var(--snap), border-color var(--snap); }
-.user-ctx.is-open > .uctx-card {
-  border-radius: var(--r-well); background: color-mix(in oklab, var(--well) 70%, transparent);
-  border: 1px solid color-mix(in oklab, var(--ink) 7%, transparent);
-  overflow: hidden;
-}
 .uctx-head {
   display: flex; align-items: center; gap: 7px; width: 100%; min-height: 28px; padding: 4px 6px;
   border-radius: 8px; text-align: left; font-size: var(--fs-meta); color: var(--muted);
   transition: background var(--snap), color var(--snap);
 }
-.user-ctx.is-open > .uctx-card > .uctx-head { padding: 6px 10px; border-radius: 0; }
 .uctx-head:hover { background: var(--hover); color: var(--ink); }
 .uctx-title { font-weight: var(--w-medium); color: var(--ink-2); white-space: nowrap; }
 .uctx-badge.is-att {
@@ -693,7 +682,12 @@
 .uctx-head .evs i, .uctx-sec-head .evs i, .uctx-sub-head .evs i { width: 10px; height: 10px; border-radius: 2px; background: var(--c); }
 .uctx-act { margin-left: auto; font-size: var(--fs-meta); color: var(--faint); white-space: nowrap; }
 .uctx-head:hover .uctx-act, .uctx-sub-head:hover .uctx-act { color: var(--accent); }
-.uctx-body { display: grid; gap: 10px; padding: 2px 12px 12px; border-top: 1px solid var(--well-2); }
+.uctx-body {
+  display: grid; gap: 10px;
+  margin: 4px 0 6px 14px; padding: 4px 0 4px 14px;
+  border-left: 2px solid color-mix(in oklab, var(--ink) 8%, transparent);
+  background: transparent;
+}
 .uctx-sec { display: grid; gap: 6px; padding-top: 8px; min-width: 0; }
 .uctx-sec + .uctx-sec { border-top: 1px dashed var(--t4); }
 .uctx-sec-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: var(--fs-meta); }
@@ -718,17 +712,11 @@
 /* ---------------------------------------------------------------- compact folds (unified) */
 /* 版本对比与多轮上下文共用统一折叠条与圆角徽章箭头：状态一致、视觉轻盈。 */
 .fold-card { width: 100%; transition: background var(--snap), border-color var(--snap); }
-.traj-fold:not(.is-collapsed) > .fold-card {
-  border-radius: var(--r-well); background: color-mix(in oklab, var(--well) 65%, transparent);
-  border: 1px solid color-mix(in oklab, var(--ink) 7%, transparent);
-  overflow: hidden;
-}
 .fold-bar {
   display: flex; align-items: center; gap: 7px; width: 100%; min-height: 28px; padding: 4px 6px;
   border: 0; border-radius: 8px; background: none; text-align: left; font: inherit; font-size: var(--fs-meta); color: var(--muted);
   cursor: pointer; transition: background var(--snap), color var(--snap);
 }
-.traj-fold:not(.is-collapsed) > .fold-card > .fold-bar { padding: 6px 10px; border-radius: 0; }
 .fold-bar:hover:not(.is-static) { background: var(--hover); color: var(--ink); }
 .fold-bar.is-static { cursor: default; color: var(--muted); }
 .fold-bar-title { font-weight: var(--w-medium); color: var(--ink-2); white-space: nowrap; }
@@ -783,8 +771,9 @@
 .traj-fold.is-collapsed .traj-fold-body { display: none; }
 .traj-fold-body {
   display: grid; gap: 10px;
-  padding: 10px 12px 12px; border-top: 1px solid color-mix(in oklab, var(--ink) 7%, transparent);
-  background: var(--card);
+  margin: 4px 0 8px 14px; padding: 4px 0 4px 14px;
+  border-left: 2px solid color-mix(in oklab, var(--ink) 8%, transparent);
+  background: transparent;
 }
 .chain-box.is-collapsible > .chain-head { padding: 0 0 0 28px; align-items: center; }
 .chain-box.is-collapsible > .chain-head > .fold-card { flex: 1 1 auto; min-width: 0; }
