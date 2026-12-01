@@ -24,6 +24,6 @@ def build_mounted_app(*, log=print) -> InternalEvalApp | None:
     log(
         f"[internal-eval] mounted on {cfg.api_prefix} "
         f"(backend=pg_data_core, data_root={cfg.data_root}, collector={cfg.collector_mode}, "
-        f"queue={cfg.max_concurrent_runs}+{cfg.max_queued_runs}, auth=DATA_CORE_API_TOKENS)"
+        f"concurrency={cfg.max_concurrent_runs}, queue=unbounded, auth=DATA_CORE_API_TOKENS)"
     )
     return app

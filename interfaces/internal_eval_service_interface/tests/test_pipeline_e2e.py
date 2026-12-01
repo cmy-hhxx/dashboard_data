@@ -19,7 +19,7 @@ if str(PKG_ROOT) not in sys.path:
 from internal_eval.collectors import MockCollectorAdapter
 from internal_eval.config import load_config
 from internal_eval.engines import EngineBackend, extract_case_key, extract_trace_identity
-from internal_eval.pipeline import PipelineManager, RunQueueFullError
+from internal_eval.pipeline import PipelineManager
 from internal_eval.store import InMemoryRunStore
 
 
@@ -258,7 +258,7 @@ class TestPipelineE2E(unittest.TestCase):
             wh_srv.shutdown()
             wh_srv.server_close()
 
-    def test_queuing_fifo_and_queue_full_limit(self) -> None:
+    def test_queuing_fifo_unbounded(self) -> None:
         cfg = load_config(
             env={
                 "INTERNAL_EVAL_WORK_ROOT": self.tmp.name,
@@ -272,24 +272,23 @@ class TestPipelineE2E(unittest.TestCase):
         collector = MockCollectorAdapter(cfg, trace_delay_sec=0.02)
         pm = PipelineManager(cfg, self.store, engine=engine, collector=collector, start_worker=False)
 
-        # Submit 3 runs on same day for same model -> all accepted (no 409!)
+        # Submit 4 runs on same day for same model -> all accepted (no 409 and no queue-full limit)
         r1, _ = pm.submit_run({"eval_type": "internal_eval", "bench_key": "aime_bench_v2", "ratio": 0.5, "seed": 1, "agent_id": "a1", "description": "run1"})
         r2, _ = pm.submit_run({"eval_type": "internal_eval", "bench_key": "aime_bench_v2", "ratio": 0.5, "seed": 2, "agent_id": "a2", "description": "run2"})
         r3, _ = pm.submit_run({"eval_type": "internal_eval", "bench_key": "aime_bench_v2", "ratio": 0.5, "seed": 3, "agent_id": "a3", "description": "run3"})
+        r4, _ = pm.submit_run({"eval_type": "internal_eval", "bench_key": "aime_bench_v2", "ratio": 0.5, "seed": 4, "agent_id": "a4", "description": "run4"})
 
         p2 = self.store.get_run_progress(r2["run_id"])
         p3 = self.store.get_run_progress(r3["run_id"])
+        p4 = self.store.get_run_progress(r4["run_id"])
         self.assertEqual(p2["queue"]["queue_position"], 2)
         self.assertEqual(p3["queue"]["queue_position"], 3)
+        self.assertEqual(p4["queue"]["queue_position"], 4)
 
-        # 4th run exceeds 1 + 2 -> RunQueueFullError
-        with self.assertRaises(RunQueueFullError):
-            pm.submit_run({"eval_type": "internal_eval", "bench_key": "aime_bench_v2", "ratio": 0.5, "seed": 4, "agent_id": "a4", "description": "run4"})
-
-        # Start scheduler -> all 3 execute sequentially and succeed
+        # Start scheduler -> all 4 execute sequentially and succeed
         pm.start()
         try:
-            for r in (r1, r2, r3):
+            for r in (r1, r2, r3, r4):
                 done = self._wait_terminal(self.store, r["run_id"], timeout=10.0)
                 self.assertEqual(done["status"], "succeeded")
         finally:

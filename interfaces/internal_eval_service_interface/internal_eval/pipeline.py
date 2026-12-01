@@ -221,7 +221,7 @@ class RunQueueFullError(RuntimeError):
 
 
 class PipelineManager:
-    """Manages bounded queue, 6-step execution, streaming eval/translate/cluster, and PG recovery."""
+    """Manages unbounded FIFO queue, 6-step execution, streaming eval/translate/cluster, and PG recovery."""
 
     def __init__(
         self,
@@ -373,17 +373,6 @@ class PipelineManager:
                 if missing_tids:
                     raise ValueError(f"以下 {len(missing_tids)} 条 extra_traces 在 PG 中不存在：{missing_tids[:20]}")
 
-            running_runs = self.store.list_runs_by_statuses(tuple(RUNNING_STATUSES))
-            queued_runs = self.store.list_runs_by_statuses(("queued",))
-            max_total = self.cfg.max_concurrent_runs + self.cfg.max_queued_runs
-            if len(running_runs) + len(queued_runs) >= max_total:
-                raise RunQueueFullError(
-                    active_run_ids=[r["run_id"] for r in running_runs],
-                    queued_run_ids=[r["run_id"] for r in queued_runs],
-                    max_concurrent_runs=self.cfg.max_concurrent_runs,
-                    max_queued_runs=self.cfg.max_queued_runs,
-                )
-
             round_key = _build_round_key(model, round_tag)
             if self.store.get_run(round_key) is not None:
                 raise FileExistsError(f"轮次标识已存在：{round_key}，请更换 round_tag")
@@ -445,15 +434,6 @@ class PipelineManager:
                 raise KeyError(run_id)
             if run["status"] in ACTIVE_RUN_STATUSES:
                 raise RuntimeError(f"任务当前处于 {run['status']} 状态，请等待结束或先取消后再补跑")
-            running_runs = self.store.list_runs_by_statuses(tuple(RUNNING_STATUSES))
-            queued_runs = self.store.list_runs_by_statuses(("queued",))
-            if len(running_runs) + len(queued_runs) >= self.cfg.max_concurrent_runs + self.cfg.max_queued_runs:
-                raise RunQueueFullError(
-                    active_run_ids=[r["run_id"] for r in running_runs],
-                    queued_run_ids=[r["run_id"] for r in queued_runs],
-                    max_concurrent_runs=self.cfg.max_concurrent_runs,
-                    max_queued_runs=self.cfg.max_queued_runs,
-                )
             res = self.store.reset_failed_cases_for_retry(run_id, stages=stages, candidate_keys=candidate_keys)
         if res.get("resume_total", res["reset_total"]) > 0:
             self._wake.set()
@@ -490,16 +470,6 @@ class PipelineManager:
                 default_baseline=False,
                 default_key_prefix=key_prefix,
             )
-
-            running_runs = self.store.list_runs_by_statuses(tuple(RUNNING_STATUSES))
-            queued_runs = self.store.list_runs_by_statuses(("queued",))
-            if len(running_runs) + len(queued_runs) >= self.cfg.max_concurrent_runs + self.cfg.max_queued_runs:
-                raise RunQueueFullError(
-                    active_run_ids=[r["run_id"] for r in running_runs],
-                    queued_run_ids=[r["run_id"] for r in queued_runs],
-                    max_concurrent_runs=self.cfg.max_concurrent_runs,
-                    max_queued_runs=self.cfg.max_queued_runs,
-                )
 
             added = self.store.append_candidates(run_id, new_cands)
         self._wake.set()
