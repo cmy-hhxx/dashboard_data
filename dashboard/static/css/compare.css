@@ -237,6 +237,7 @@ html[data-compare="1"] .compare-standalone-head .compare-top-count { margin-left
 .compare-side-row:not(.is-single) .traj > .out.traj-empty-note { padding: 8px var(--col-pad) 0 calc(var(--col-pad) + 28px); }
 .compare-side-row.is-single .threads { display: block; }
 .compare-side-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 12px 16px 10px; }
+.compare-side-row:not(.is-single) .compare-side-head { padding: 12px calc(var(--col-pad) + 8px) 10px calc(var(--col-pad) + 36px); }
 .compare-side-head > .cg { min-width: 0; display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px; }
 .compare-model-tag { color: var(--faint); font-size: var(--fs-meta); font-weight: var(--w-body); }
 .compare-expand { margin-left: auto; }
@@ -247,17 +248,12 @@ html[data-compare="1"] .compare-standalone-head .compare-top-count { margin-left
 .compare-side.is-gap > .empty { padding: 24px 16px; }
 .compare-panes .pane-scroll { overscroll-behavior: auto; }
 
-/* 单侧全屏：面板贴视口，背后一层薄遮罩，Esc / 同一按钮退出。 */
-.compare-full-backdrop { position: fixed; inset: 0; z-index: 60; background: color-mix(in oklab, var(--ink) 22%, transparent); }
-.compare-side.is-full {
-  position: fixed; inset: 16px; z-index: 61; height: auto; max-height: none;
-  border-radius: var(--r-card); background: var(--card); box-shadow: var(--shadow-pop);
-}
-.compare-side.is-full > .pane-scroll { flex: 1 1 auto; min-height: 0; }
-html[data-compare-full="1"], html[data-compare-full="1"] body { overflow: hidden; }
-
-/* 事实核验：侧栏顶部一块独立区域，把模型答案和实际结果按 fact 对齐。 */
+/* 事实核验与点评头部：在多列对比中与下方的轨迹 / 上下文 / 对话卡片保持左右两端严格对齐。 */
 .compare-side .sample-head.is-compare { padding: 10px calc(var(--col-pad) + 8px) 10px; gap: 8px; }
+.compare-side-row:not(.is-single) .sample-head.is-compare { padding: 10px var(--col-pad) 8px calc(var(--col-pad) + 28px); gap: 8px; }
+.compare-side-row:not(.is-single) .sample-head.is-compare .sum-box {
+  max-height: 220px; overflow: auto; overscroll-behavior: contain; scrollbar-width: thin;
+}
 .compare-verify {
   display: grid; gap: 6px; padding: 10px 12px; border-radius: var(--r-well);
   background: var(--well); max-height: clamp(200px, 38vh, 420px); overflow: auto;
@@ -295,7 +291,7 @@ html[data-compare-full="1"], html[data-compare-full="1"] body { overflow: hidden
 .cv-tally-item.is-bad { color: var(--sev-0); }
 
 /* 多列对比的归因卡：每列都很窄，多列并排读，比一条长列表省高度。 */
-.compare-side-row:not(.is-single) .tgroup { grid-template-columns: repeat(auto-fit, minmax(min(230px, 100%), 1fr)); gap: 8px; }
+.compare-side-row:not(.is-single) .tgroup { grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr)); gap: 8px; }
 .compare-side-row:not(.is-single) .pcard { padding: 8px 10px; gap: 4px; border-radius: 10px; }
 .compare-side-row:not(.is-single) .pcard h3 { font-size: var(--fs-small); line-height: 1.45; }
 .compare-side-row:not(.is-single) .sev-badge { font-size: var(--fs-meta); }
@@ -310,9 +306,26 @@ html[data-compare-full="1"], html[data-compare-full="1"] body { overflow: hidden
 .compare-side .pcard-more dd,
 .compare-side .evbtn,
 .compare-side .evbtn .qt { min-width: 0; overflow-wrap: anywhere; }
-.compare-side-row:not(.is-single) .timeline { padding: 12px var(--col-pad) 16px; }
+.compare-side-row:not(.is-single) .timeline { padding: 8px var(--col-pad) 14px; }
+.compare-side-row:not(.is-single) .aprobs > .out { padding: 6px var(--col-pad) var(--py-lg) calc(var(--col-pad) + 28px); }
+.compare-side-row:not(.is-single) .fold-bar,
+.compare-side-row:not(.is-single) .hist-head,
+.compare-side-row:not(.is-single) .uctx-head { padding: 4px 0; }
 .compare-side-row:not(.is-single) .msg.is-chat { padding-left: 28px; }
-.compare-side-row:not(.is-single) .msg.k-user .msg-body { width: 100%; max-width: none; justify-self: stretch; }
+.compare-side-row:not(.is-single) .msg.k-user .msg-body {
+  width: 100%; max-width: 100%; max-height: clamp(180px, 34vh, 320px); justify-self: stretch;
+  overflow: auto; overscroll-behavior: contain; scrollbar-width: thin;
+}
+.compare-side-row:not(.is-single) .msg.k-answer .msg-body {
+  max-width: 100%; max-height: clamp(220px, 42vh, 420px);
+  overflow: auto; overscroll-behavior: contain; scrollbar-width: thin;
+}
+.compare-side-row:not(.is-single) .chain-box.is-collapsible > .chain-body {
+  max-height: clamp(220px, 42vh, 420px); min-width: 0; max-width: 100%;
+  overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; padding-right: 4px;
+}
+.compare-side .msg-body pre,
+.compare-side .msg-body table { max-width: 100%; overflow-x: auto; }
 .compare-side-row:not(.is-single) .msg-top { gap: 6px; }
 .compare-side .ov-n { font-size: var(--fs-meta); }
 .compare-side .sev-badge { font-size: var(--fs-meta); }

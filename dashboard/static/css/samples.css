@@ -577,12 +577,14 @@
 .hist-head:hover .hist-act { color: var(--accent); }
 .hist-box:not(.is-open) .hist-body { display: none; }
 .hist-body {
-  margin: 4px 0 6px 14px; padding: 4px 0 4px 14px;
+  margin: 4px 0 6px 10px; padding: 6px 6px 6px 14px;
   border-left: 2px solid color-mix(in oklab, var(--ink) 8%, transparent);
   background: transparent;
+  max-height: clamp(240px, 46vh, 440px); min-width: 0; max-width: 100%;
+  overflow: auto; overscroll-behavior: contain; scrollbar-width: thin;
 }
-.hist-list { display: grid; gap: 12px; }
-.hist-turn { display: grid; gap: 6px; padding-top: 10px; }
+.hist-list { display: grid; gap: 12px; min-width: 0; }
+.hist-turn { display: grid; gap: 6px; padding-top: 10px; min-width: 0; }
 .hist-turn:first-child { padding-top: 0; }
 .hist-turn + .hist-turn { border-top: 1px dashed color-mix(in oklab, var(--ink) 12%, transparent); }
 .hist-turn-meta { display: flex; align-items: center; gap: 8px; }
@@ -590,8 +592,11 @@
   display: inline-flex; align-items: center; height: 18px; padding: 0 7px; border-radius: var(--r-chip);
   background: var(--well-2); color: var(--ink-2); font-size: var(--fs-micro); font-weight: var(--w-medium);
 }
-.hist-q, .hist-a { grid-template-columns: minmax(0, 1fr); padding-left: 0; }
-.hist-q .msg-body, .hist-a .msg-body { width: 100%; max-width: none; justify-self: stretch; border-radius: 10px; }
+.hist-q, .hist-a { grid-template-columns: minmax(0, 1fr); padding-left: 0; min-width: 0; }
+.hist-q .msg-body, .hist-a .msg-body {
+  width: 100%; min-width: 0; max-width: 100%; max-height: 220px; justify-self: stretch;
+  border-radius: 10px; overflow: auto; overflow-wrap: anywhere; scrollbar-width: thin;
+}
 .hist-q .msg-body { padding: 8px 12px; }
 .hist-a .msg-body {
   padding: 9px 12px; background: var(--card);
@@ -684,9 +689,11 @@
 .uctx-head:hover .uctx-act, .uctx-sub-head:hover .uctx-act { color: var(--accent); }
 .uctx-body {
   display: grid; gap: 10px;
-  margin: 4px 0 6px 14px; padding: 4px 0 4px 14px;
+  margin: 4px 0 6px 10px; padding: 6px 6px 6px 14px;
   border-left: 2px solid color-mix(in oklab, var(--ink) 8%, transparent);
   background: transparent;
+  max-height: clamp(200px, 38vh, 360px); min-width: 0; max-width: 100%;
+  overflow: auto; overscroll-behavior: contain; scrollbar-width: thin;
 }
 .uctx-sec { display: grid; gap: 6px; padding-top: 8px; min-width: 0; }
 .uctx-sec + .uctx-sec { border-top: 1px dashed var(--t4); }
@@ -771,9 +778,11 @@
 .traj-fold.is-collapsed .traj-fold-body { display: none; }
 .traj-fold-body {
   display: grid; gap: 10px;
-  margin: 4px 0 8px 14px; padding: 4px 0 4px 14px;
+  margin: 4px 0 8px 10px; padding: 6px 6px 6px 14px;
   border-left: 2px solid color-mix(in oklab, var(--ink) 8%, transparent);
   background: transparent;
+  max-height: clamp(220px, 42vh, 400px); min-width: 0; max-width: 100%;
+  overflow: auto; overscroll-behavior: contain; scrollbar-width: thin;
 }
 .chain-box.is-collapsible > .chain-head { padding: 0 0 0 28px; align-items: center; }
 .chain-box.is-collapsible > .chain-head > .fold-card { flex: 1 1 auto; min-width: 0; }

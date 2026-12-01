@@ -608,83 +608,41 @@ function skeleton(host, round, hasAB = false) {
   wireSkeleton(host);
 }
 
-/* 单侧全屏：先收起另一侧，让这一侧按单模型工作台重新挂载（轨迹 / 链路 / threads / 归因列），
-   再把这个 pane 固定到视口。关闭时恢复原来的双侧状态。 */
-let fullSide = null;
-let fullBackdrop = null;
+/* 单侧展开：直接切为单列工作台（与在顶部只选单个模型效果一致），再次点击或按 Esc 恢复多列。 */
 let fullRestore = null;
 
 function closeSideFull(restoreView = true) {
-  const side = fullSide;
   const restore = fullRestore;
-  fullSide = null;
   fullRestore = null;
-  if (side) {
-    side.classList.remove("is-full");
-    side.querySelector(".compare-expand")?.setAttribute("aria-pressed", "false");
-  }
-  fullBackdrop?.remove();
-  fullBackdrop = null;
-  if (document.documentElement.dataset.compareFull) delete document.documentElement.dataset.compareFull;
-  if (restore) C.sides = restore;
-  if (restoreView && restore) {
+  const fallback = { b: true, a: true, g: !!C.round?.gpt };
+  C.sides = restore || fallback;
+  if (restoreView) {
     C.sidesKey = "";
     const pair = (C.pairs || []).find((item) => String(item.id) === String(C.pairId));
     if (pair) paintSides(C.round, pair);
   }
-  realignDetails();
-}
-
-function realignDetails() {
-  const details = (C.details || []).slice();
-  const run = () => details.forEach((detail) => {
-    try { detail.refreshThreads?.(); } catch (err) { /* detached */ }
-  });
-  requestAnimationFrame(run);
-  setTimeout(run, 180);
-}
-
-function enterFull(side) {
-  if (!side) return;
-  fullSide = side;
-  side.classList.add("is-full");
-  side.querySelector(".compare-expand")?.setAttribute("aria-pressed", "true");
-  fullBackdrop = document.createElement("div");
-  fullBackdrop.className = "compare-full-backdrop";
-  fullBackdrop.addEventListener("click", () => closeSideFull());
-  side.parentElement?.append(fullBackdrop);
-  document.documentElement.dataset.compareFull = "1";
-  realignDetails();
 }
 
 async function toggleSideFull(side) {
   if (!side) return;
-  if (fullSide === side) {
-    closeSideFull();
-    return;
-  }
-  if (fullSide) closeSideFull(false);
   const prefix = side.dataset.side;
   const pair = (C.pairs || []).find((item) => String(item.id) === String(C.pairId));
-  const available = !pair ? [] : [
-    ...(pair.before ? ["b"] : []),
-    ...(pair.after ? ["a"] : []),
-    ...(C.round?.gpt ? ["g"] : []),
-  ].filter((key) => C.sides[key] !== false);
-  if (available.length <= 1) {
-    enterFull(side);
+  if (!pair) return;
+  const allKeys = ["b", "a", ...(C.round?.gpt ? ["g"] : [])];
+  const activeKeys = allKeys.filter((key) => C.sides[key] !== false);
+  if (activeKeys.length <= 1) {
+    closeSideFull(true);
     return;
   }
   fullRestore = { ...C.sides };
   C.sides = { b: prefix === "b", a: prefix === "a", g: prefix === "g" };
   C.sidesKey = "";
   await paintSides(C.round, pair);
-  enterFull($(`.compare-side[data-side="${prefix}"]`, C.root));
 }
 
 if (typeof document !== "undefined") {
   document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape" && fullSide) closeSideFull();
+    if (event.key === "Escape" && fullRestore) closeSideFull(true);
   });
 }
 
@@ -797,6 +755,7 @@ function wireSkeleton(host) {
       const next = { ...C.sides, [side]: !C.sides[side] };
       const gpt = !!C.round?.gpt;
       if (!next.b && !next.a && (!gpt || !next.g)) return;
+      fullRestore = null;
       C.sides = next;
       C.sidesKey = "";
       const pair = (C.pairs || []).find((item) => String(item.id) === String(C.pairId));
@@ -1008,32 +967,33 @@ function verifyHTML(round, pair, side) {
   </section>`;
 }
 
-function paneHeadHTML(label, model, badge) {
+function paneHeadHTML(label, model, badge, expanded = false) {
   const tag = model ? `<small class="compare-model-tag">${esc(model)}</small>` : "";
+  const title = expanded ? "恢复多列对比" : `单列查看${label}`;
   return `<div class="pane-head compare-side-head">
     <span class="cg"><span class="cg-k">${esc(label)}</span>${tag}${badge || ""}</span>
-    <button type="button" class="compare-icon-btn compare-expand" data-act="expand" aria-pressed="false" title="全屏显示${esc(label)}" aria-label="全屏显示${esc(label)}"><span class="ico-expand">${EXPAND_ICON}</span><span class="ico-collapse">${COLLAPSE_ICON}</span></button>
+    <button type="button" class="compare-icon-btn compare-expand" data-act="expand" aria-pressed="${expanded}" title="${esc(title)}" aria-label="${esc(title)}"><span class="ico-expand">${EXPAND_ICON}</span><span class="ico-collapse">${COLLAPSE_ICON}</span></button>
   </div>`;
 }
 
-function sideHeadHTML(label, n, model) {
+function sideHeadHTML(label, n, model, expanded = false) {
   const count = n == null ? "" : `<span class="pill">${fmt(n)} 个落点</span>`;
-  return paneHeadHTML(label, model, count);
+  return paneHeadHTML(label, model, count, expanded);
 }
 
 function sideHTML(prefix, label, ref, gap, model, withThreads = true) {
   const n = ref && !gap ? Number(ref.n || 0) : null;
   const body = gap ? `<div class="empty">这一侧没有可用的评测详情</div>` : detailPaneHTML(prefix, withThreads);
-  return `<section class="pane pane-out pane-sticky compare-side${gap ? " is-gap" : ""}" data-side="${prefix}" aria-label="${esc(label)}">${sideHeadHTML(label, n, model)}${body}</section>`;
+  return `<section class="pane pane-out pane-sticky compare-side${gap ? " is-gap" : ""}" data-side="${prefix}" aria-label="${esc(label)}">${sideHeadHTML(label, n, model, withThreads)}${body}</section>`;
 }
 
-/* GPT 只有一段回答，没有归因 / 轨迹可挂：一列纯回答，头部保留全屏键，正文懒加载。 */
-function gptPaneHTML(label, ref, model) {
+/* GPT 只有一段回答，没有归因 / 轨迹可挂：一列纯回答，头部保留单列切换键，正文懒加载。 */
+function gptPaneHTML(label, ref, model, expanded = false) {
   const badge = ref?.has ? "" : `<span class="pill">待补</span>`;
   const body = ref?.has
     ? `<div class="empty">正在读取 GPT 回答…</div>`
     : `<div class="empty">这道题的 GPT 回答待补</div>`;
-  return `<section class="pane pane-out pane-sticky compare-side compare-gpt" data-side="g" aria-label="${esc(label)}">${paneHeadHTML(label, model, badge)}<div class="pane-scroll" id="gptscroll"><div id="gptbody">${body}</div></div></section>`;
+  return `<section class="pane pane-out pane-sticky compare-side compare-gpt" data-side="g" aria-label="${esc(label)}">${paneHeadHTML(label, model, badge, expanded)}<div class="pane-scroll" id="gptscroll"><div id="gptbody">${body}</div></div></section>`;
 }
 
 function gptBodyHTML(data, verify) {
@@ -1189,19 +1149,68 @@ function afterSession(round, pair, ref) {
   };
 }
 
+let bandSyncFrame = 0;
 function alignCompareHeads(panes) {
   if (!panes) return;
   const row = panes.querySelector(".compare-side-row");
   if (!row) return;
-  const heads = [...row.querySelectorAll(":scope > .compare-side:not(.is-gap) .sample-head")];
-  heads.forEach((h) => { h.style.minHeight = ""; });
-  if (row.classList.contains("is-single") || heads.length < 2) return;
-  requestAnimationFrame(() => {
-    if (!row.isConnected) return;
-    heads.forEach((h) => { h.style.minHeight = ""; });
-    const maxH = Math.max(...heads.map((h) => h.getBoundingClientRect().height));
-    if (maxH > 0) heads.forEach((h) => { h.style.minHeight = `${Math.ceil(maxH)}px`; });
+  const sides = [...row.querySelectorAll(":scope > .compare-side:not(.is-gap):not(.compare-gpt)")];
+  const selectors = [
+    ".sample-head",
+    ".traj > .out",
+    ".timeline > .hist-box",
+    ".timeline > .msg.k-user",
+    ".timeline > .chain-box",
+    ".timeline",
+  ];
+  const clearAll = () => {
+    sides.forEach((s) => {
+      selectors.forEach((sel) => {
+        const el = s.querySelector(sel);
+        if (el) el.style.minHeight = "";
+      });
+    });
+  };
+  clearAll();
+  if (row.classList.contains("is-single") || sides.length < 2) return;
+  if (bandSyncFrame) cancelAnimationFrame(bandSyncFrame);
+  bandSyncFrame = requestAnimationFrame(() => {
+    bandSyncFrame = 0;
+    if (!row.isConnected || row.classList.contains("is-single")) return;
+    clearAll();
+    selectors.forEach((sel) => {
+      const els = sides.map((s) => s.querySelector(sel));
+      if (els.some((el) => !el)) return;
+      const maxH = Math.max(...els.map((el) => el.getBoundingClientRect().height));
+      if (maxH > 0) {
+        const target = `${Math.ceil(maxH)}px`;
+        els.forEach((el) => { el.style.minHeight = target; });
+      }
+    });
   });
+}
+
+function wireBandSync(panes) {
+  if (!panes || panes.dataset.bandSyncBound === "1") return;
+  panes.dataset.bandSyncBound = "1";
+  const resync = () => alignCompareHeads(panes);
+  panes.addEventListener("click", (e) => {
+    if (e.target.closest("[data-traj-fold], [data-hist-toggle], [data-chain-fold], [data-fold], [data-uctx-toggle], .pcard-more")) {
+      setTimeout(resync, 0);
+    }
+  });
+  panes.addEventListener("toggle", () => setTimeout(resync, 0), true);
+  if (typeof ResizeObserver === "function") {
+    let lastW = 0;
+    const ro = new ResizeObserver((entries) => {
+      const w = Math.round(entries[0]?.contentRect?.width || 0);
+      if (w && w !== lastW) {
+        lastW = w;
+        resync();
+      }
+    });
+    ro.observe(panes);
+  }
 }
 
 async function paintSides(round, pair) {
@@ -1250,7 +1259,7 @@ async function paintSides(round, pair) {
       <div class="compare-cap-row" style="--cols:${columns.length}">${caps}</div>
     </div>` : ""}
     <div class="compare-side-row${columns.length === 1 ? " is-single" : ""}" style="--cols:${columns.length}">${columns.map((column) => (column.gpt
-      ? gptPaneHTML(column.label, column.ref, column.model)
+      ? gptPaneHTML(column.label, column.ref, column.model, !folds)
       : sideHTML(column.prefix, column.label, column.ref, column.gap, column.model, !folds))).join("")}</div>`;
   applyLayout();
   const jobs = [];
@@ -1281,6 +1290,7 @@ async function paintSides(round, pair) {
     jobs.push(mountGpt(panes.querySelector('[data-side="g"]'), round, pair, gptRef));
   }
   wireSyncScroll();
+  wireBandSync(panes);
   await Promise.all(jobs);
   if (token !== C.token) return;
   alignCompareHeads(panes);
@@ -1372,7 +1382,7 @@ async function mountBackDetail(backHost, ctx, payload, round, url, hasAB) {
 
 /* ---------------------------------------------------------------- render */
 export async function render(root, ctx) {
-  if (fullSide || fullRestore) closeSideFull(false);
+  fullRestore = null;
   stopPickerObserver();
   document.body.classList.remove("is-ab-full");
   C.root = root;
