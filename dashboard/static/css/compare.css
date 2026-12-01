@@ -345,6 +345,9 @@ html[data-compare="1"] .compare-standalone-head .compare-top-count { margin-left
 .compare-side-row:not(.is-single) .hist-head,
 .compare-side-row:not(.is-single) .uctx-head { padding: 4px 0; }
 .compare-side-row:not(.is-single) .msg.is-chat { padding-left: 28px; }
+.compare-side-row:not(.is-single) .chain-box.is-collapsible:not(.is-collapsed) > .chain-head {
+  position: sticky; top: 0; z-index: 5; background: var(--card); padding: 4px 0 4px 28px;
+}
 .compare-side-row:not(.is-single) .msg.k-user .msg-body {
   width: 100%; max-width: 100%; max-height: clamp(200px, 38vh, 360px); justify-self: stretch;
   overflow-y: auto; overflow-x: hidden; overscroll-behavior: auto;
@@ -352,6 +355,10 @@ html[data-compare="1"] .compare-standalone-head .compare-top-count { margin-left
 .compare-side-row:not(.is-single) .msg.k-answer .msg-body {
   max-width: 100%; max-height: clamp(240px, 46vh, 460px);
   overflow-y: auto; overflow-x: hidden; overscroll-behavior: auto;
+}
+.compare-side-row:not(.is-single) .msg.k-answer:not(.is-folded) .msg-top {
+  position: sticky; top: -10px; z-index: 4; background: var(--lift);
+  padding: 10px 14px 6px; margin: -10px -14px 4px; border-radius: 14px 14px 0 0;
 }
 .compare-side-row:not(.is-single) .chain-box.is-collapsible > .chain-body {
   max-height: clamp(220px, 42vh, 420px); min-width: 0; max-width: 100%;

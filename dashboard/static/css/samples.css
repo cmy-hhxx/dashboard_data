@@ -564,6 +564,9 @@
 .hist-box { padding-left: 28px; min-width: 0; max-width: 100%; }
 .hist-card { min-width: 0; max-width: 100%; }
 .hist-head-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.hist-box.is-open > .hist-card > .hist-head-row {
+  position: sticky; top: 0; z-index: 5; background: var(--card); padding: 2px 0;
+}
 .hist-head-row > .hist-head { flex: 1 1 auto; min-width: 0; }
 .hist-actions { display: inline-flex; align-items: center; gap: 4px; flex: none; }
 .hist-actions[hidden] { display: none; }
@@ -615,7 +618,10 @@
   flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   font-size: var(--fs-meta); color: var(--ink-2);
 }
-.hist-turn.is-open > .hist-turn-head .hist-turn-preview { color: var(--muted); }
+.hist-turn.is-open > .hist-turn-head {
+  position: sticky; top: -6px; z-index: 4; height: 28px; padding: 0; background: var(--card);
+}
+.hist-turn.is-open > .hist-turn-head .hist-turn-preview { visibility: hidden; pointer-events: none; user-select: none; }
 .hist-turn-head .evs { flex: none; display: inline-flex; gap: 3px; align-items: center; }
 .hist-turn-head .evs i { width: 8px; height: 8px; border-radius: 2px; background: var(--c); }
 .hist-turn-act { flex: none; font-size: var(--fs-micro); color: var(--faint); white-space: nowrap; }
@@ -635,9 +641,17 @@
 .hist-a pre, .hist-a code { white-space: pre-wrap; word-break: break-word; max-width: 100%; }
 .hist-a table { display: block; max-width: 100%; overflow-x: auto; }
 .hist-q .msg-body { padding: 8px 12px; }
+.hist-q:not(.is-folded) .msg-top {
+  position: sticky; top: 22px; z-index: 3; background: var(--accent-soft);
+  padding: 8px 12px 6px; margin: -8px -12px 4px; border-radius: 10px 10px 0 0;
+}
 .hist-a .msg-body {
   padding: 9px 12px; background: var(--card);
   border: 1px solid color-mix(in oklab, var(--ink) 7%, transparent); box-shadow: none;
+}
+.hist-a:not(.is-folded) .msg-top {
+  position: sticky; top: 22px; z-index: 3; background: var(--card);
+  padding: 9px 12px 6px; margin: -9px -12px 4px; border-radius: 10px 10px 0 0;
 }
 /* Round / sample switch: the three columns settle in together. */
 .anatomy.is-enter > .traj, .anatomy.is-enter > .timeline { animation: rise 320ms cubic-bezier(0.16, 1, 0.3, 1) both; }
@@ -817,6 +831,9 @@
 }
 .traj-fold { gap: 6px; }
 .traj-fold-head { margin: 0; }
+.traj-fold:not(.is-collapsed) > .fold-card > .fold-bar {
+  position: sticky; top: 0; z-index: 5; background: var(--card); padding: 6px 0;
+}
 .traj-fold.is-collapsed .traj-fold-body { display: none; }
 .traj-fold-body {
   display: grid; gap: 10px;
