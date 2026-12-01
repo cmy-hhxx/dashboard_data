@@ -33,8 +33,8 @@ from daytime import iso_now, local_day
 
 PG_BACKEND_VERSION = "2026-12-01.1"
 AB_EVAL_TYPE_LABELS: dict[str, str] = {
-    "rsi": "RSI 发版评测",
-    "internal_eval": "内部评估",
+    "rsi": "RSI迭代评测",
+    "internal_eval": "训练中评测",
 }
 _TERMINAL_AB_STATUSES = frozenset({"succeeded", "completed_with_errors", "failed", "cancelled"})
 SLUG_RE = re.compile(r"^[0-9a-f]{10}$")

@@ -8,7 +8,7 @@
    The matrix reads 同题变化 (fixed set alone), 发版前, 发版后同题 or 发版后线上, matching the
    orbit tree's release side.  State lives in data.js's u.ab so an in-place dashboard refresh
    returns to the same round, summary / matrix step, metric and selected cell. */
-import { bindTips, compact, esc, fmt, pct, REDUCED, segmented } from "./core.js";
+import { bindTips, compact, esc, fmt, hideTip, pct, REDUCED, segmented } from "./core.js";
 import { patternOf } from "./taxonomy.js";
 import { sunburst } from "./sunburst.js";
 import { createKlineChart } from "./kline_chart.js";
@@ -46,6 +46,10 @@ const OVERVIEW_CARDS = ["orbit", "change", "ranks"];
 const PUSH_ICON = `<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M2.5 8h3.2M2.5 8 5.1 5.4M2.5 8 5.1 10.6M13.5 8H10.3M13.5 8l-2.6-2.6M13.5 8l-2.6 2.6" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
 // An open card folds back with the same left-pointing arrow every 收起 uses.
 const BACK_ICON = `<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M10 3.5 5.5 8l4.5 4.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+const FILTER_ICON = `<svg class="ab-round-ico" viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true"><path d="M2.5 4h11M4.5 8h7M6.5 12h3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>`;
+const CHEV_DOWN_ICON = `<svg class="ab-round-chev" viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true"><path d="M4.25 6.25 8 10l3.75-3.75" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+const CHECK_ICON = `<svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true"><path d="M3.5 8.5 6.5 11.5 12.5 4.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+const SEARCH_ICON = `<svg class="ab-round-search-ico" viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true"><circle cx="7.2" cy="7.2" r="4.4" stroke="currentColor" stroke-width="1.4"/><path d="m10.5 10.5 2.8 2.8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>`;
 
 const sideReady = (rnd, side) => !!(rnd.sides && rnd.sides[side]);
 const metricReady = (rnd, metric) => metric === "paired"
@@ -89,15 +93,69 @@ export function abTrendKline(rounds, values, metric, label) {
   return { spec, picks };
 }
 
-/* The comparison records live in the card head, so a new AB round is one more chip there instead of
-   another row above the charts.  The model tag stays the only thing a round adds to its label. */
+/* The comparison records live in one compact filterable selector in the card head, so any
+   number of releases / eval rounds stays quiet and scannable instead of tiling across the bar. */
 export function abRoundsHTML(rounds, active) {
-  return (Array.isArray(rounds) ? rounds : []).map((r, i) => {
+  const list = Array.isArray(rounds) ? rounds : [];
+  if (!list.length) return "";
+  const activeIdx = active >= 0 && active < list.length ? Number(active) : list.length - 1;
+  const cur = list[activeIdx];
+  const curLabel = roundLabel(cur, activeIdx);
+  const curBadge = modelBadge(cur);
+  const curTip = cur.title && cur.title !== curLabel ? cur.title : curLabel;
+  const distinctModels = [...new Set(list.map((r) => modelBadge(r)).filter(Boolean))];
+  const modelFilterHTML = distinctModels.length >= 2
+    ? `<div class="ab-round-mfilters" role="group" aria-label="按模型筛选">
+        <button type="button" class="ab-round-mf" data-act="round-model" data-model="" aria-pressed="true">全部</button>
+        ${distinctModels.map((m) => `<button type="button" class="ab-round-mf" data-act="round-model" data-model="${esc(m)}" aria-pressed="false">${esc(m)}</button>`).join("")}
+      </div>`
+    : "";
+  const order = list.map((_, i) => i).reverse();
+  const optionsHTML = order.map((i) => {
+    const r = list[i];
     const badge = modelBadge(r);
     const label = roundLabel(r, i);
     const tip = r.title && r.title !== label ? r.title : label;
-    return `<button type="button" class="ab-round" data-act="round" data-i="${i}" aria-pressed="${i === active}" title="${esc(tip)}${badge ? ` · ${badge}` : ""}"><b>${esc(label)}</b>${badge ? `<small class="ab-model">${esc(badge)}</small>` : ""}</button>`;
+    const date = String(roundDate(r) || "").slice(0, 10);
+    const qCount = Number(r?.common?.total) || (Array.isArray(r?.pairs) ? r.pairs.length : 0) || Number(r?.targets) || 0;
+    const subParts = [date, qCount ? `${fmt(qCount)} 题` : ""].filter(Boolean);
+    const searchText = [label, r.title || "", date, badge].filter(Boolean).join(" ").toLowerCase();
+    const isSel = i === activeIdx;
+    return `<button type="button" class="ab-round ab-round-opt" data-act="round" data-i="${i}" data-model="${esc(badge)}" data-search="${esc(searchText)}" role="option" aria-pressed="${isSel}" aria-selected="${isSel}" title="${esc(tip)}${badge ? ` · ${badge}` : ""}">
+      <span class="ab-round-check" aria-hidden="true">${isSel ? CHECK_ICON : ""}</span>
+      <span class="ab-round-main">
+        <b class="ab-round-name">${esc(label)}</b>
+        ${subParts.length ? `<span class="ab-round-sub num">${esc(subParts.join(" · "))}</span>` : ""}
+      </span>
+      <span class="ab-round-end">
+        ${r?.in_progress ? `<span class="ab-round-live">评测中</span>` : ""}
+        ${badge ? `<small class="ab-model">${esc(badge)}</small>` : ""}
+      </span>
+    </button>`;
   }).join("");
+  const multi = list.length > 1;
+  return `<div class="ab-round-picker" data-count="${list.length}">
+    <button type="button" class="ab-round-trigger" data-act="round-menu" aria-haspopup="listbox" aria-expanded="false" aria-label="筛选期次：${esc(curLabel)}">
+      ${FILTER_ICON}
+      <b class="ab-round-cur">${esc(curLabel)}</b>
+      ${curBadge ? `<small class="ab-model">${esc(curBadge)}</small>` : ""}
+      ${multi ? `<span class="ab-round-total num">${list.length} 期</span>` : ""}
+      ${CHEV_DOWN_ICON}
+    </button>
+    <div class="ab-round-menu" role="dialog" aria-label="筛选评测期次" hidden>
+      ${multi ? `<div class="ab-round-menu-top">
+        <label class="ab-round-search-wrap">
+          ${SEARCH_ICON}
+          <input type="search" class="ab-round-search" data-round-search placeholder="筛选期次或日期" autocomplete="off" aria-label="筛选期次">
+        </label>
+        ${modelFilterHTML}
+      </div>` : ""}
+      <div class="ab-round-list" role="listbox" aria-label="可选期次">
+        ${optionsHTML}
+        <div class="ab-round-empty" hidden>没有匹配的期次</div>
+      </div>
+    </div>
+  </div>`;
 }
 
 /* 三批问题数量收成一行读数：变化构成的卡头不再重复画一组柱子，每一批只留问题数与其体量。
@@ -510,12 +568,129 @@ export function mountAB(host, data, state, tax, product = null, actions = {}) {
   }
 
   let onRoundsClick = null;
+  let onRoundsInput = null;
+  let onRoundsKeydown = null;
+  let onDocPointerDown = null;
+  let onDocKeydown = null;
+  let roundModelFilter = "";
+
+  const setRoundMenuOpen = (open, { focusSearch = false, focusTrigger = false } = {}) => {
+    if (!roundsHost) return;
+    const picker = roundsHost.querySelector(".ab-round-picker");
+    const trigger = roundsHost.querySelector(".ab-round-trigger");
+    const menu = roundsHost.querySelector(".ab-round-menu");
+    if (!picker || !trigger || !menu) return;
+    picker.classList.toggle("is-open", open);
+    trigger.setAttribute("aria-expanded", String(open));
+    menu.hidden = !open;
+    if (open) {
+      hideTip();
+      roundModelFilter = "";
+      const input = menu.querySelector("[data-round-search]");
+      if (input) input.value = "";
+      menu.querySelectorAll('[data-act="round-model"]').forEach((b) => {
+        b.setAttribute("aria-pressed", String(!b.dataset.model));
+      });
+      filterRoundMenu();
+      // Keep the popover inside the viewport horizontally on narrower layouts.
+      menu.classList.remove("is-right");
+      if (typeof window !== "undefined") {
+        const rect = menu.getBoundingClientRect();
+        if (rect.right > window.innerWidth - 12) menu.classList.add("is-right");
+      }
+      if (focusSearch && input) input.focus();
+    } else if (focusTrigger) {
+      trigger.focus();
+    }
+  };
+
+  const filterRoundMenu = () => {
+    if (!roundsHost) return;
+    const menu = roundsHost.querySelector(".ab-round-menu");
+    if (!menu) return;
+    const q = String(menu.querySelector("[data-round-search]")?.value || "").trim().toLowerCase();
+    let visible = 0;
+    menu.querySelectorAll(".ab-round-opt").forEach((opt) => {
+      const hay = opt.dataset.search || "";
+      const model = opt.dataset.model || "";
+      const ok = (!q || hay.includes(q)) && (!roundModelFilter || model === roundModelFilter);
+      opt.hidden = !ok;
+      if (ok) visible += 1;
+    });
+    const emptyEl = menu.querySelector(".ab-round-empty");
+    if (emptyEl) emptyEl.hidden = visible > 0;
+  };
+
   if (roundsHost) {
     onRoundsClick = (e) => {
+      const trigger = e.target.closest('[data-act="round-menu"]');
+      if (trigger) {
+        const picker = roundsHost.querySelector(".ab-round-picker");
+        const nextOpen = !picker?.classList.contains("is-open");
+        setRoundMenuOpen(nextOpen, { focusSearch: nextOpen });
+        return;
+      }
+      const mBtn = e.target.closest('[data-act="round-model"]');
+      if (mBtn) {
+        roundModelFilter = mBtn.dataset.model || "";
+        roundsHost.querySelectorAll('[data-act="round-model"]').forEach((b) => {
+          b.setAttribute("aria-pressed", String((b.dataset.model || "") === roundModelFilter));
+        });
+        filterRoundMenu();
+        return;
+      }
       const btn = e.target.closest('[data-act="round"]');
-      if (btn) pickRound(Number(btn.dataset.i));
+      if (btn) {
+        const idx = Number(btn.dataset.i);
+        setRoundMenuOpen(false);
+        pickRound(idx);
+      }
+    };
+    onRoundsInput = (e) => {
+      if (e.target.closest?.("[data-round-search]")) filterRoundMenu();
+    };
+    onRoundsKeydown = (e) => {
+      const picker = roundsHost.querySelector(".ab-round-picker");
+      if (!picker?.classList.contains("is-open")) return;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setRoundMenuOpen(false, { focusTrigger: true });
+        return;
+      }
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        const opts = [...roundsHost.querySelectorAll(".ab-round-opt")].filter((el) => !el.hidden);
+        if (!opts.length) return;
+        e.preventDefault();
+        const idx = opts.indexOf(document.activeElement);
+        const next = idx < 0
+          ? (e.key === "ArrowDown" ? opts[0] : opts[opts.length - 1])
+          : opts[(idx + (e.key === "ArrowDown" ? 1 : -1) + opts.length) % opts.length];
+        next?.focus();
+      }
     };
     roundsHost.addEventListener("click", onRoundsClick);
+    roundsHost.addEventListener("input", onRoundsInput);
+    roundsHost.addEventListener("keydown", onRoundsKeydown);
+    if (typeof document !== "undefined") {
+      onDocPointerDown = (e) => {
+        if (!roundsHost.isConnected) return;
+        const picker = roundsHost.querySelector(".ab-round-picker");
+        if (picker?.classList.contains("is-open") && !roundsHost.contains(e.target)) {
+          setRoundMenuOpen(false);
+        }
+      };
+      onDocKeydown = (e) => {
+        if (e.key !== "Escape" || !roundsHost.isConnected) return;
+        const picker = roundsHost.querySelector(".ab-round-picker");
+        if (picker?.classList.contains("is-open")) {
+          e.stopPropagation();
+          setRoundMenuOpen(false, { focusTrigger: true });
+        }
+      };
+      document.addEventListener("pointerdown", onDocPointerDown);
+      document.addEventListener("keydown", onDocKeydown, true);
+    }
   }
 
   /* The leaf list is the current round's own batch, not the main taxonomy's examples: a
@@ -1352,6 +1527,12 @@ function trend(rnd, selectedCell, metric) {
       window.removeEventListener("resize", onResize);
       if (ro) ro.disconnect();
       if (roundsHost && onRoundsClick) roundsHost.removeEventListener("click", onRoundsClick);
+      if (roundsHost && onRoundsInput) roundsHost.removeEventListener("input", onRoundsInput);
+      if (roundsHost && onRoundsKeydown) roundsHost.removeEventListener("keydown", onRoundsKeydown);
+      if (typeof document !== "undefined") {
+        if (onDocPointerDown) document.removeEventListener("pointerdown", onDocPointerDown);
+        if (onDocKeydown) document.removeEventListener("keydown", onDocKeydown, true);
+      }
       cellTrendDrawer?.destroy();
     },
   };

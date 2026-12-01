@@ -2465,6 +2465,7 @@ function renderOut() {
   const anatomy = $(`#${prefix}sanatomy`, root);
   anatomy?.classList.toggle("is-traj-collapsed", compareFolds && hasCompact && !S.folds.traj);
   anatomy?.classList.toggle("is-no-traj", !compareFolds && !hasCompact);
+  opts.onRender?.(D, { round: S.round, turn: S.turn, sessionView: S.sessionView });
   requestAnimationFrame(markCmapScroll);
   scheduleThreadsCompensate();
 }

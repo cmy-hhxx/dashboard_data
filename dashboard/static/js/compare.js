@@ -6,9 +6,9 @@
 
    Route: ?view=compare&product=…&round=<roundId>&pair=<口径① trace>[&online=<slug>]
    Sample entries in the A/B panel land here; every other sample entry stays on 具体数据. */
-import { $, $$, esc, fmt, getJSON, segmented, REDUCED } from "./core.js";
+import { $, $$, esc, fmt, getJSON, hideTip, segmented, REDUCED, SEV, sevColor } from "./core.js";
 import { md } from "./render.js";
-import { createSampleDetail, detailPaneHTML } from "./sample_detail.js";
+import { createSampleDetail, detailPaneHTML, flash } from "./sample_detail.js";
 import { mountAB } from "./abtest.js";
 import { mountABCellTrend } from "./sample_drawer.js";
 
@@ -71,10 +71,10 @@ const roundName = (round, i = 0) => round?.label || round?.title || round?.versi
 const roundDate = (round) => String(round?.released_at || round?.release_label || "").slice(0, 10);
 
 export const DEFAULT_EVAL_TYPES = [
-  { key: "rsi", label: "RSI 发版评测" },
-  { key: "internal_eval", label: "内部评估" },
+  { key: "rsi", label: "RSI迭代评测" },
+  { key: "internal_eval", label: "训练中评测" },
 ];
-const EVAL_TYPE_LABEL = { rsi: "RSI 发版评测", internal_eval: "内部评估" };
+const EVAL_TYPE_LABEL = { rsi: "RSI迭代评测", internal_eval: "训练中评测" };
 
 export function roundEvalType(round) {
   const raw = String(round?.eval_type || "rsi").trim().toLowerCase();
@@ -83,11 +83,12 @@ export function roundEvalType(round) {
 
 export function evalTypeLabel(key, evalTypes = null) {
   const norm = String(key || "rsi").trim().toLowerCase() || "rsi";
+  if (EVAL_TYPE_LABEL[norm]) return EVAL_TYPE_LABEL[norm];
   if (Array.isArray(evalTypes)) {
     const hit = evalTypes.find((t) => String(t?.key || "").toLowerCase() === norm);
     if (hit?.label) return String(hit.label);
   }
-  return EVAL_TYPE_LABEL[norm] || norm;
+  return norm;
 }
 
 /* Group rounds into ordered tracks: RSI always on top, internal_eval right below, and any future
@@ -705,6 +706,7 @@ function wireSkeleton(host) {
   $(".bench-compare", host).addEventListener("click", (e) => {
     const act = e.target.closest("[data-act]");
     if (act?.dataset.act === "to-ab") {
+      hideTip();
       C.ctx?.navigate({ face: "ab", round: C.round?.id || null, pair: null });
       return;
     }
@@ -715,6 +717,14 @@ function wireSkeleton(host) {
     }
     if (act?.dataset.act === "expand") {
       toggleSideFull(act.closest(".compare-side"));
+      return;
+    }
+    if (act?.dataset.act === "jump-sev") {
+      const sideEl = act.closest(".compare-side");
+      const sev = act.dataset.sev;
+      if (!sideEl || !sev) return;
+      const card = sideEl.querySelector(`.pcard[data-sev="${sev}"]`);
+      if (card) flash(card, true);
     }
   });
   $(".compare-list-head", host).addEventListener("click", (e) => {
@@ -851,10 +861,14 @@ function rowHTML(pair) {
     : p0Kind === "clear" ? `<span class="cmp-p0 is-clear">消P0</span>`
       : p0Kind === "keep" || anyP0 ? `<span class="cmp-p0 is-keep">P0</span>`
         : "";
+  const verifyBadge = verified ? `<span class="srow-verify" role="img" aria-label="事实核验" title="事实核验">${VERIFY_ICON}</span>` : "";
+  const endTags = verifyBadge || p0HTML || deltaHTML
+    ? `<span class="cmp-row-end">${verifyBadge}${p0HTML}${deltaHTML}</span>`
+    : "";
   return `<button type="button" class="srow" data-pair="${esc(pair.id)}" style="--c:${barColor}">
     <span class="bar"></span>
     <span class="srow-body"><span class="q">${esc(pair.q || "（无提问）")}</span>
-    <span class="m num" title="${esc(counts.tip)}">${counts.html}${deltaHTML}${p0HTML}${verified ? `<span class="srow-verify" role="img" aria-label="事实核验" title="事实核验">${VERIFY_ICON}</span>` : ""}</span></span>
+    <span class="m num" title="${esc(counts.tip)}">${counts.html}${endTags}</span></span>
   </button>`;
 }
 
@@ -1012,33 +1026,106 @@ function verifyHTML(round, pair, side) {
   </section>`;
 }
 
-function paneHeadHTML(label, model, badge, expanded = false) {
+/* 从单侧详情提取当前轮的 P0-P4 严重度分布，与归因卡片完全同口径。 */
+export function severityCountsFromDetail(D, { round = null, turn = null, sessionView = false } = {}) {
+  const counts = { P0: 0, P1: 0, P2: 0, P3: 0, P4: 0 };
+  const attr = D?.attribution;
+  const problems = Array.isArray(attr?.problems) ? attr.problems : [];
+  let list = [];
+  if (sessionView) {
+    list = (Array.isArray(attr?.session_problems) ? attr.session_problems : []).map((i) => problems[i]).filter(Boolean);
+  } else {
+    const turns = Array.isArray(attr?.turns) ? attr.turns : [];
+    if (turns.length) {
+      const roundIdx = round != null ? round : 0;
+      const turnIdx = turn != null ? turn : (D?.rounds?.[roundIdx]?.turn ?? roundIdx);
+      const cur = turns[Math.max(0, Math.min(turnIdx, turns.length - 1))];
+      list = (Array.isArray(cur?.problems) ? cur.problems : []).map((i) => problems[i]).filter(Boolean);
+    } else {
+      list = problems;
+    }
+  }
+  let other = 0;
+  list.forEach((p) => {
+    const sev = String(p?.sev || "").toUpperCase();
+    if (sev in counts) counts[sev] += 1;
+    else other += 1;
+  });
+  const total = SEV.reduce((s, k) => s + counts[k], 0) + other;
+  return { ...counts, total, known: true };
+}
+
+export function severityCountsFromRef(ref) {
+  if (!ref) return null;
+  const sv = ref.sv;
+  if (Array.isArray(sv) && sv.length >= 5) {
+    const counts = {
+      P0: Number(sv[0]) || 0,
+      P1: Number(sv[1]) || 0,
+      P2: Number(sv[2]) || 0,
+      P3: Number(sv[3]) || 0,
+      P4: Number(sv[4]) || 0,
+    };
+    const total = SEV.reduce((s, k) => s + counts[k], 0);
+    return { ...counts, total, known: true };
+  }
+  if (sv && typeof sv === "object") {
+    const counts = Object.fromEntries(SEV.map((k) => [k, Number(sv[k] ?? sv[k.toLowerCase()] ?? 0) || 0]));
+    const total = SEV.reduce((s, k) => s + counts[k], 0);
+    return { ...counts, total, known: true };
+  }
+  const n = ref.n != null ? Number(ref.n) : null;
+  if (n === 0) return { P0: 0, P1: 0, P2: 0, P3: 0, P4: 0, total: 0, known: true };
+  return { P0: null, P1: null, P2: null, P3: null, P4: null, total: n, known: false };
+}
+
+export function severityDistHTML(counts) {
+  if (!counts) return "";
+  const known = counts.known !== false;
+  const total = counts.total != null ? Number(counts.total) : null;
+  const items = SEV.map((sev, idx) => {
+    const val = known ? Number(counts[sev] || 0) : null;
+    const has = val != null && val > 0;
+    const tone = idx <= 1 ? "is-high" : idx === 2 ? "is-mid" : "is-low";
+    const body = `<i class="cmp-sev-dot" aria-hidden="true"></i><span class="cmp-sev-k">${sev}</span><b class="cmp-sev-v num">${val == null ? "—" : fmt(val)}</b>`;
+    if (has) {
+      return `<button type="button" class="cmp-sev-item has-val ${tone}" data-act="jump-sev" data-sev="${sev}" style="--sc:${sevColor(idx)}" title="定位到 ${sev} 问题（${fmt(val)} 项）">${body}</button>`;
+    }
+    return `<span class="cmp-sev-item ${val == null ? "is-pending" : "is-zero"} ${tone}" data-sev="${sev}" style="--sc:${sevColor(idx)}">${body}</span>`;
+  }).join("");
+  const summary = total === 0
+    ? `<span class="cmp-sev-total is-clean">无问题</span>`
+    : total != null
+      ? `<span class="cmp-sev-total num">共 ${fmt(total)} 项</span>`
+      : "";
+  return `<div class="cmp-sev-dist" aria-label="P0-P4 严重度分布"><div class="cmp-sev-slots">${items}</div>${summary}</div>`;
+}
+
+function paneHeadHTML(label, model, { dot = "", badge = "", distHTML = "", expanded = false } = {}) {
   const tag = model ? `<small class="compare-model-tag">${esc(model)}</small>` : "";
   const title = expanded ? "恢复多列对比" : `单列查看${label}`;
   return `<div class="pane-head compare-side-head">
-    <span class="cg"><span class="cg-k">${esc(label)}</span>${tag}${badge || ""}</span>
-    <button type="button" class="compare-icon-btn compare-expand" data-act="expand" aria-pressed="${expanded}" title="${esc(title)}" aria-label="${esc(title)}"><span class="ico-expand">${EXPAND_ICON}</span><span class="ico-collapse">${COLLAPSE_ICON}</span></button>
+    <div class="compare-side-top">
+      <span class="compare-side-id">${dot ? `<i class="cmp-dot" style="--dot:${dot}" aria-hidden="true"></i>` : ""}<span class="compare-side-name">${esc(label)}</span>${tag}${badge || ""}</span>
+      <button type="button" class="compare-icon-btn compare-expand" data-act="expand" aria-pressed="${expanded}" title="${esc(title)}" aria-label="${esc(title)}"><span class="ico-expand">${EXPAND_ICON}</span><span class="ico-collapse">${COLLAPSE_ICON}</span></button>
+    </div>
+    ${distHTML ? `<div class="compare-side-dist">${distHTML}</div>` : ""}
   </div>`;
 }
 
-function sideHeadHTML(label, n, model, expanded = false) {
-  const count = n == null ? "" : `<span class="pill">${fmt(n)} 个落点</span>`;
-  return paneHeadHTML(label, model, count, expanded);
-}
-
-function sideHTML(prefix, label, ref, gap, model, withThreads = true) {
-  const n = ref && !gap ? Number(ref.n || 0) : null;
+function sideHTML(prefix, label, ref, gap, model, withThreads = true, dot = "") {
+  const distHTML = gap ? "" : severityDistHTML(severityCountsFromRef(ref));
   const body = gap ? `<div class="empty">这一侧没有可用的评测详情</div>` : detailPaneHTML(prefix, withThreads);
-  return `<section class="pane pane-out pane-sticky compare-side${gap ? " is-gap" : ""}" data-side="${prefix}" aria-label="${esc(label)}">${sideHeadHTML(label, n, model, withThreads)}${body}</section>`;
+  return `<section class="pane pane-out pane-sticky compare-side${gap ? " is-gap" : ""}" data-side="${prefix}" aria-label="${esc(label)}">${paneHeadHTML(label, model, { dot, distHTML, expanded: withThreads })}${body}</section>`;
 }
 
 /* GPT 只有一段回答，没有归因 / 轨迹可挂：一列纯回答，头部保留单列切换键，正文懒加载。 */
-function gptPaneHTML(label, ref, model, expanded = false) {
+function gptPaneHTML(label, ref, model, expanded = false, dot = "") {
   const badge = ref?.has ? "" : `<span class="pill">待补</span>`;
   const body = ref?.has
     ? `<div class="empty">正在读取 GPT 回答…</div>`
     : `<div class="empty">这道题的 GPT 回答待补</div>`;
-  return `<section class="pane pane-out pane-sticky compare-side compare-gpt" data-side="g" aria-label="${esc(label)}">${paneHeadHTML(label, model, badge, expanded)}<div class="pane-scroll" id="gptscroll"><div id="gptbody">${body}</div></div></section>`;
+  return `<section class="pane pane-out pane-sticky compare-side compare-gpt" data-side="g" aria-label="${esc(label)}">${paneHeadHTML(label, model, { dot, badge, expanded })}<div class="pane-scroll" id="gptscroll"><div id="gptbody">${body}</div></div></section>`;
 }
 
 function gptBodyHTML(data, verify) {
@@ -1126,6 +1213,7 @@ function wireSyncScroll() {
 }
 
 function destroyDetails() {
+  if (headSyncRO) { headSyncRO.disconnect(); headSyncRO = null; }
   C.details.forEach((detail) => {
     try { detail.destroy?.(); } catch (e) { /* already detached */ }
   });
@@ -1201,6 +1289,11 @@ async function mountDetail(host, spec) {
     folds: spec.folds || null,
     // Cluster paths have no filter on this page; 具体数据 already owns that drill.
     onPattern: (path) => ctx.navigate({ ...SAMPLE_VIEW_RESET, view: "samples", product: ctx.product, pattern: path }),
+    onRender: (D, state) => {
+      const distHost = host?.querySelector?.(".compare-side-dist");
+      if (distHost) distHost.innerHTML = severityDistHTML(severityCountsFromDetail(D, state));
+      alignCompareHeads($("#cmppanes", C.root));
+    },
   });
   C.details.push(detail);
   await detail.load(session, spec.focus);
@@ -1221,8 +1314,30 @@ function afterSession(round, pair, ref) {
   };
 }
 
-/* 保持两侧内容自然流式排版，不再通过强行拉伸 min-height 制造大段空白。 */
-function alignCompareHeads() {}
+/* 仅同步多列对比顶部候选标题行的高度，确保左右 P0-P4 分布条与 Trace 点评始终在同一水平线上，
+   不再拉伸正文内容区制造空白。 */
+let headSyncRO = null;
+function alignCompareHeads(panes) {
+  if (headSyncRO) { headSyncRO.disconnect(); headSyncRO = null; }
+  const row = panes?.querySelector?.(".compare-side-row");
+  if (!row) return;
+  const sync = () => {
+    const tops = $$(".compare-side-top", row);
+    const heads = $$(".compare-side-head", row);
+    tops.forEach((el) => { el.style.minHeight = ""; });
+    heads.forEach((el) => { el.style.minHeight = ""; });
+    if (row.classList.contains("is-single") || tops.length < 2) return;
+    const maxTop = Math.ceil(Math.max(...tops.map((el) => el.getBoundingClientRect().height)));
+    if (maxTop > 0) tops.forEach((el) => { el.style.minHeight = `${maxTop}px`; });
+    const maxHead = Math.ceil(Math.max(...heads.map((el) => el.getBoundingClientRect().height)));
+    if (maxHead > 0) heads.forEach((el) => { el.style.minHeight = `${maxHead}px`; });
+  };
+  sync();
+  if (typeof ResizeObserver === "function") {
+    headSyncRO = new ResizeObserver(sync);
+    headSyncRO.observe(row);
+  }
+}
 
 function wireBandSync() {}
 
@@ -1246,21 +1361,22 @@ async function paintSides(round, pair) {
   const beforeLabel = round?.before_label || "优化前";
   const afterLabel = round?.after_label || "优化后";
   const allColumns = [
-    { prefix: "b", label: beforeLabel, ref: before, gap: gaps.before, model: before?.model || fallbackModel },
-    { prefix: "a", label: afterLabel, ref: after, gap: gaps.after, model: after?.model || fallbackModel },
-    ...(gptOn ? [{ prefix: "g", label: "GPT", ref: gptRef, gap: !gptRef.has, model: gptRef.model || round.gpt?.model || "GPT", gpt: true }] : []),
+    { prefix: "b", label: beforeLabel, ref: before, gap: gaps.before, model: before?.model || fallbackModel, dot: MODEL_DOTS[0] },
+    { prefix: "a", label: afterLabel, ref: after, gap: gaps.after, model: after?.model || fallbackModel, dot: MODEL_DOTS[1] },
+    ...(gptOn ? [{ prefix: "g", label: "GPT", ref: gptRef, gap: !gptRef.has, model: gptRef.model || round.gpt?.model || "GPT", gpt: true, dot: MODEL_DOTS[2] }] : []),
   ];
   const columns = allColumns.filter((column) => C.sides[column.prefix] !== false);
   panes.classList.toggle("is-single", columns.length === 1);
   const folds = columns.length > 1;
   const modelHost = $(".compare-models", C.root);
   if (modelHost) {
+    const stacked = allColumns.some((col) => String(col.label || "").length > 9);
     modelHost.hidden = false;
     modelHost.dataset.cols = String(allColumns.length);
-    modelHost.innerHTML = allColumns.map((column, idx) => {
+    modelHost.classList.toggle("is-stacked", stacked);
+    modelHost.innerHTML = allColumns.map((column) => {
       const on = C.sides[column.prefix] !== false;
-      const dot = MODEL_DOTS[idx % MODEL_DOTS.length];
-      return `<button type="button" class="compare-model" data-act="side" data-side="${column.prefix}" aria-pressed="${on}" title="${esc(`${on ? "隐藏" : "显示"} ${column.label}${column.model ? ` · ${column.model}` : ""}`)}"><i class="cmp-dot" style="--dot:${dot}" aria-hidden="true"></i><span>${esc(column.label)}</span></button>`;
+      return `<button type="button" class="compare-model" data-act="side" data-side="${column.prefix}" aria-pressed="${on}" title="${esc(`${on ? "隐藏" : "显示"} ${column.label}${column.model ? ` · ${column.model}` : ""}`)}"><i class="cmp-dot" style="--dot:${column.dot}" aria-hidden="true"></i><span class="compare-model-label">${esc(column.label)}</span>${stacked ? `<span class="compare-model-state" aria-hidden="true">${on ? VERIFY_ICON : ""}</span>` : ""}</button>`;
     }).join("");
   }
   const rates = columns.map((column) => predictionRate(productData, column.model));
@@ -1272,8 +1388,8 @@ async function paintSides(round, pair) {
       <div class="compare-cap-row" style="--cols:${columns.length}">${caps}</div>
     </div>` : ""}
     <div class="compare-side-row${columns.length === 1 ? " is-single" : ""}" style="--cols:${columns.length}">${columns.map((column) => (column.gpt
-      ? gptPaneHTML(column.label, column.ref, column.model, !folds)
-      : sideHTML(column.prefix, column.label, column.ref, column.gap, column.model, !folds))).join("")}</div>`;
+      ? gptPaneHTML(column.label, column.ref, column.model, !folds, column.dot)
+      : sideHTML(column.prefix, column.label, column.ref, column.gap, column.model, !folds, column.dot))).join("")}</div>`;
   applyLayout();
   const jobs = [];
   const initialFolds = folds ? { traj: false, chain: false } : null;
@@ -1483,6 +1599,7 @@ export async function render(root, ctx) {
     const backTlBtn = $("#cmpBackTl", stage);
 
     backTlBtn?.addEventListener("click", () => {
+      hideTip();
       if (abCard.classList.contains("is-full")) setAbFull(false, false);
       C.ctx?.navigate({ round: null, face: null, pair: null });
     });

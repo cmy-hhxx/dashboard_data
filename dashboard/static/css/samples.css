@@ -462,8 +462,8 @@
 .bench .threads { align-self: stretch; }
 .bench .traj, .bench .aprobs { min-width: 0; }
 /* All three content columns start on one top line and share one inset. */
-.timeline { display: grid; gap: 5px; align-content: start; padding: var(--py) var(--col-pad) var(--py-lg); }
-.out { display: grid; gap: 18px; padding: var(--py) var(--col-pad) var(--py-lg); }
+.timeline { display: grid; gap: 6px; align-content: start; min-width: 0; padding: var(--py) var(--col-pad) var(--py-lg); }
+.out { display: grid; gap: 18px; min-width: 0; padding: var(--py) var(--col-pad) var(--py-lg); }
 /* Outer columns line up with the head's inset (pane radius needs the extra 8px). */
 .bench .traj > .out, .anatomy.is-session > .timeline { padding-left: calc(var(--col-pad) + 8px); }
 .bench .aprobs > .out { padding-right: calc(var(--col-pad) + 8px); }
@@ -563,20 +563,22 @@
 /* 多轮前置对话上下文：前几轮只保留干净的 QA 对，默认收起包在一起，使两侧当前被评测轮对齐。 */
 .hist-box { padding-left: 28px; min-width: 0; max-width: 100%; }
 .hist-card { min-width: 0; max-width: 100%; }
-.hist-head-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.hist-head-row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-width: 0; }
 .hist-box.is-open > .hist-card > .hist-head-row {
-  position: sticky; top: 0; z-index: 5; background: var(--card); padding: 2px 0;
+  position: sticky; top: 0; z-index: 6; background: var(--card); padding: 4px 0;
+  border-bottom: 1px solid color-mix(in oklab, var(--ink) 6%, transparent);
 }
-.hist-head-row > .hist-head { flex: 1 1 auto; min-width: 0; }
-.hist-actions { display: inline-flex; align-items: center; gap: 4px; flex: none; }
+.hist-head-row > .hist-head { flex: 1 1 170px; min-width: 0; }
+.hist-box.is-open .hist-head .hist-badge { display: none; }
+.hist-actions { display: inline-flex; align-items: center; gap: 4px; flex: none; margin-left: auto; }
 .hist-actions[hidden] { display: none; }
 .hist-all-btn {
-  flex: none; padding: 2px 7px; border-radius: var(--r-chip);
+  flex: none; height: 22px; padding: 0 7px; border-radius: var(--r-chip);
   border: 0; background: color-mix(in oklab, var(--ink) 4.5%, transparent);
   color: var(--muted); font-size: var(--fs-micro); font-weight: var(--w-medium); white-space: nowrap;
-  transition: color var(--snap);
+  transition: background var(--snap), color var(--snap);
 }
-.hist-all-btn:hover { color: var(--accent); }
+.hist-all-btn:hover { background: var(--hover); color: var(--accent); }
 .hist-head {
   display: flex; align-items: center; gap: 7px; width: 100%; min-height: 28px; padding: 4px 0;
   border-radius: 6px; text-align: left; font-size: var(--fs-meta); color: var(--muted);
@@ -591,7 +593,8 @@
 .hist-head:hover .hist-act { color: var(--accent); }
 .hist-box:not(.is-open) .hist-body { display: none; }
 .hist-body {
-  margin: 4px 0 6px 8px; padding: 6px 2px 6px 12px;
+  --hist-turn-h: 32px;
+  margin: 4px 0 6px 8px; padding: 0 4px 8px 12px;
   border-left: 2px solid color-mix(in oklab, var(--ink) 8%, transparent);
   background: transparent;
   max-height: clamp(240px, 48vh, 480px); min-width: 0; max-width: 100%;
@@ -601,7 +604,7 @@
 .hist-turn { display: grid; gap: 6px; min-width: 0; max-width: 100%; }
 .hist-turn + .hist-turn { border-top: 1px dashed color-mix(in oklab, var(--ink) 9%, transparent); padding-top: 4px; }
 .hist-turn-head {
-  display: flex; align-items: center; gap: 7px; width: 100%; min-width: 0; min-height: 26px; padding: 3px 0;
+  display: flex; align-items: center; gap: 7px; width: 100%; min-width: 0; min-height: 28px; padding: 4px 2px;
   border: 0; border-radius: 6px; background: transparent; text-align: left; font: inherit;
   color: var(--muted); cursor: pointer; transition: color var(--snap);
 }
@@ -619,7 +622,9 @@
   font-size: var(--fs-meta); color: var(--ink-2);
 }
 .hist-turn.is-open > .hist-turn-head {
-  position: sticky; top: -6px; z-index: 4; height: 28px; padding: 0; background: var(--card);
+  position: sticky; top: 0; z-index: 5; height: var(--hist-turn-h); min-height: var(--hist-turn-h);
+  padding: 0 2px; border-radius: 0; background: var(--card);
+  border-bottom: 1px solid color-mix(in oklab, var(--ink) 6%, transparent);
 }
 .hist-turn.is-open > .hist-turn-head .hist-turn-preview { visibility: hidden; pointer-events: none; user-select: none; }
 .hist-turn-head .evs { flex: none; display: inline-flex; gap: 3px; align-items: center; }
@@ -627,7 +632,7 @@
 .hist-turn-act { flex: none; font-size: var(--fs-micro); color: var(--faint); white-space: nowrap; }
 .hist-turn-head:hover .hist-turn-act { color: var(--accent); }
 .hist-turn:not(.is-open) > .hist-turn-qa { display: none; }
-.hist-turn-qa { display: grid; gap: 6px; padding: 2px 0 6px 18px; min-width: 0; max-width: 100%; }
+.hist-turn-qa { display: grid; gap: 8px; padding: 4px 0 8px 16px; min-width: 0; max-width: 100%; }
 .hist-q, .hist-a { grid-template-columns: minmax(0, 1fr); padding-left: 0; min-width: 0; max-width: 100%; }
 .hist-q .msg-body, .hist-a .msg-body {
   width: 100%; min-width: 0; max-width: 100%; justify-self: stretch;
@@ -641,17 +646,27 @@
 .hist-a pre, .hist-a code { white-space: pre-wrap; word-break: break-word; max-width: 100%; }
 .hist-a table { display: block; max-width: 100%; overflow-x: auto; }
 .hist-q .msg-body { padding: 8px 12px; }
+.hist-q:not(.is-folded) .msg-body { padding: 0 12px 10px; }
 .hist-q:not(.is-folded) .msg-top {
-  position: sticky; top: 22px; z-index: 3; background: var(--accent-soft);
-  padding: 8px 12px 6px; margin: -8px -12px 4px; border-radius: 10px 10px 0 0;
+  position: sticky; top: var(--hist-turn-h); z-index: 4; background: var(--accent-soft);
+  padding: 7px 12px 6px; margin: 0 -12px 6px; border-radius: 10px 10px 0 0;
+  border-bottom: 1px solid color-mix(in oklab, var(--accent) 14%, transparent);
+  box-shadow: 0 -3px 0 var(--card);
 }
 .hist-a .msg-body {
-  padding: 9px 12px; background: var(--card);
+  padding: 8px 12px; background: var(--card);
   border: 1px solid color-mix(in oklab, var(--ink) 7%, transparent); box-shadow: none;
 }
+.hist-a .msg-top { display: flex; align-items: center; gap: 7px; }
+.hist-a .msg-top > span:empty { display: none; }
+.hist-a .msg-top .toggle { margin-left: auto; min-width: auto; padding: 0 2px; }
+.hist-a .msg-top .evs { min-width: 0; }
+.hist-a:not(.is-folded) .msg-body { padding: 0 12px 10px; }
 .hist-a:not(.is-folded) .msg-top {
-  position: sticky; top: 22px; z-index: 3; background: var(--card);
-  padding: 9px 12px 6px; margin: -9px -12px 4px; border-radius: 10px 10px 0 0;
+  position: sticky; top: var(--hist-turn-h); z-index: 4; background: var(--card);
+  padding: 8px 12px 6px; margin: 0 -12px 6px; border-radius: 10px 10px 0 0;
+  border-bottom: 1px solid color-mix(in oklab, var(--ink) 7%, transparent);
+  box-shadow: 0 -3px 0 var(--card);
 }
 /* Round / sample switch: the three columns settle in together. */
 .anatomy.is-enter > .traj, .anatomy.is-enter > .timeline { animation: rise 320ms cubic-bezier(0.16, 1, 0.3, 1) both; }

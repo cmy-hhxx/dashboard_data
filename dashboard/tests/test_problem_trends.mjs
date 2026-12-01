@@ -307,17 +307,21 @@ test("AB matrix paints four numbers in every change cell without online metric s
   assert.equal(metricValue(cell, "after", { sides: { after: null } }), null);
 });
 
-test("AB round records are head chips tagged with one of expert / fast / fast+expert", () => {
+test("AB round selector renders compact filter trigger and dropdown options tagged with expert / fast / fast+expert", () => {
   const round = (label, models) => ({ label, models, sides: { before: { hits: 1 } } });
   const expert = abRoundsHTML([round("v1106", ["expert"])], 0);
-  assert.match(expert, /class="ab-round" data-act="round" data-i="0" aria-pressed="true"/);
+  assert.match(expert, /class="ab-round-trigger" data-act="round-menu"/);
+  assert.match(expert, /class="ab-round ab-round-opt" data-act="round" data-i="0"[^>]*aria-pressed="true"/);
   assert.match(expert, /class="ab-model">expert</);
   assert.match(abRoundsHTML([round("v1106", ["fast"])], 0), /class="ab-model">fast</);
   assert.match(abRoundsHTML([round("v1106", ["fast", "expert"])], 0), /class="ab-model">fast\+expert</);
   assert.doesNotMatch(abRoundsHTML([round("v1106", [])], 0), /class="ab-model"/);
   const two = abRoundsHTML([round("v1030", ["fast"]), round("v1106", ["expert"])], 1);
-  assert.equal((two.match(/class="ab-round"/g) || []).length, 2, "a new AB round is one more head chip");
-  assert.match(two, /data-i="1" aria-pressed="true"/);
+  assert.equal((two.match(/class="ab-round ab-round-opt"/g) || []).length, 2, "each round appears as one selectable dropdown option");
+  assert.match(two, /data-round-search/);
+  assert.match(two, /data-act="round-model" data-model="fast"/);
+  assert.match(two, /data-act="round-model" data-model="expert"/);
+  assert.match(two, /data-i="1"[^>]*aria-pressed="true"/);
 });
 
 test("AB cell tooltips carry the same four numbers as the change cell", () => {

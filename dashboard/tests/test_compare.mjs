@@ -5,7 +5,7 @@ import test from "node:test";
 // the other front-end tests (core.js reads location.search at import time).
 globalThis.location = { search: "" };
 globalThis.window = {};
-const { parseCompareURL, resolveCompareFace, pickRound, sortPairs, filterPairs, pairDiffKind, pairP0Kind, pairTurnKind, pairModelEntries, rowCountsHTML, pagePairs, pairGaps, readyOf, detailReady, timelineModel, splitRoundTitle, timelinePlotHTML, roundEvalType, groupRoundsByTrack } =
+const { parseCompareURL, resolveCompareFace, pickRound, sortPairs, filterPairs, pairDiffKind, pairP0Kind, pairTurnKind, pairModelEntries, rowCountsHTML, severityCountsFromDetail, severityCountsFromRef, severityDistHTML, pagePairs, pairGaps, readyOf, detailReady, timelineModel, splitRoundTitle, timelinePlotHTML, roundEvalType, groupRoundsByTrack } =
   await import("../static/js/compare.js");
 
 const pair = (eq, before, after, q = `题目 ${eq}`) => ({ id: `t${eq}`, eq, q, before: { n: before, detail: "s1" }, after: after == null ? null : { n: after, detail: eq } });
@@ -216,13 +216,13 @@ test("groupRoundsByTrack keeps RSI on top, internal_eval below, and appends futu
   assert.equal(roundEvalType(rounds[0]), "rsi");
   assert.equal(roundEvalType(rounds[1]), "internal_eval");
   const tracks = groupRoundsByTrack(rounds, [
-    { key: "rsi", label: "RSI 发版评测" },
-    { key: "internal_eval", label: "内部评估" },
+    { key: "rsi", label: "RSI迭代评测" },
+    { key: "internal_eval", label: "训练中评测" },
     { key: "shadow_eval", label: "影子评估" },
   ]);
   assert.deepEqual(tracks.map((t) => [t.key, t.label, t.rounds.length]), [
-    ["rsi", "RSI 发版评测", 1],
-    ["internal_eval", "内部评估", 1],
+    ["rsi", "RSI迭代评测", 1],
+    ["internal_eval", "训练中评测", 1],
     ["shadow_eval", "影子评估", 1],
   ]);
 
@@ -257,8 +257,37 @@ test("timelineModel and timelinePlotHTML still render time axis ticks when track
   const emptyModel = timelineModel([], 1200, fallback);
   assert.equal(emptyModel.nodes.length, 0);
   assert.ok(emptyModel.months.length >= 2);
-  const html = timelinePlotHTML(emptyModel, "暂无内部评估轮次");
+  const html = timelinePlotHTML(emptyModel, "暂无训练中评测轮次");
   assert.match(html, /class="compare-tl-axis"/);
   assert.match(html, /class="compare-tl-tick"/);
-  assert.match(html, /暂无内部评估轮次/);
+  assert.match(html, /暂无训练中评测轮次/);
+});
+
+test("severityCountsFromDetail and severityDistHTML render P0-P4 distribution instead of 落点", () => {
+  const detail = {
+    attribution: {
+      turns: [{ problems: [0, 1, 2, 3] }],
+      problems: [
+        { id: 0, sev: "P0" },
+        { id: 1, sev: "P1" },
+        { id: 2, sev: "P4" },
+        { id: 3, sev: "P4" },
+      ],
+    },
+  };
+  const counts = severityCountsFromDetail(detail);
+  assert.deepEqual(counts, { P0: 1, P1: 1, P2: 0, P3: 0, P4: 2, total: 4, known: true });
+  const html = severityDistHTML(counts);
+  assert.doesNotMatch(html, /落点/);
+  assert.match(html, /data-act="jump-sev" data-sev="P0"/);
+  assert.match(html, /data-act="jump-sev" data-sev="P4"/);
+  assert.match(html, /class="cmp-sev-item is-zero[^"]*" data-sev="P2"/);
+  assert.match(html, /共 4 项/);
+
+  const clean = severityCountsFromRef({ n: 0 });
+  assert.deepEqual(clean, { P0: 0, P1: 0, P2: 0, P3: 0, P4: 0, total: 0, known: true });
+  assert.match(severityDistHTML(clean), /无问题/);
+
+  const fromArray = severityCountsFromRef({ sv: [0, 2, 1, 0, 3] });
+  assert.deepEqual(fromArray, { P0: 0, P1: 2, P2: 1, P3: 0, P4: 3, total: 6, known: true });
 });
