@@ -70,6 +70,50 @@ export function predictionRate(productData, model) {
 const roundName = (round, i = 0) => round?.label || round?.title || round?.version || `第 ${i + 1} 期`;
 const roundDate = (round) => String(round?.released_at || round?.release_label || "").slice(0, 10);
 
+export const DEFAULT_EVAL_TYPES = [
+  { key: "rsi", label: "RSI 发版评测" },
+  { key: "internal_eval", label: "内部评估" },
+];
+const EVAL_TYPE_LABEL = { rsi: "RSI 发版评测", internal_eval: "内部评估" };
+
+export function roundEvalType(round) {
+  const raw = String(round?.eval_type || "rsi").trim().toLowerCase();
+  return raw || "rsi";
+}
+
+export function evalTypeLabel(key, evalTypes = null) {
+  const norm = String(key || "rsi").trim().toLowerCase() || "rsi";
+  if (Array.isArray(evalTypes)) {
+    const hit = evalTypes.find((t) => String(t?.key || "").toLowerCase() === norm);
+    if (hit?.label) return String(hit.label);
+  }
+  return EVAL_TYPE_LABEL[norm] || norm;
+}
+
+/* Group rounds into ordered tracks: RSI always on top, internal_eval right below, and any future
+   eval_type appended automatically without frontend changes. */
+export function groupRoundsByTrack(rounds, evalTypes = null) {
+  const list = Array.isArray(rounds) ? rounds : [];
+  const order = [];
+  const labelMap = new Map();
+  const register = (key, label) => {
+    const k = String(key || "").trim().toLowerCase();
+    if (!k) return;
+    if (!order.includes(k)) order.push(k);
+    if (label && !labelMap.has(k)) labelMap.set(k, String(label));
+  };
+  DEFAULT_EVAL_TYPES.forEach((t) => register(t.key, t.label));
+  if (Array.isArray(evalTypes)) {
+    evalTypes.forEach((t) => register(t?.key, t?.label));
+  }
+  list.forEach((r) => register(roundEvalType(r), evalTypeLabel(roundEvalType(r), evalTypes)));
+  return order.map((key) => ({
+    key,
+    label: labelMap.get(key) || evalTypeLabel(key, evalTypes),
+    rounds: list.filter((r) => roundEvalType(r) === key),
+  }));
+}
+
 export function splitRoundTitle(raw) {
   const text = String(raw || "").trim();
   const match = text.match(/^(.+?)\s*[（(]([^）)]+)[）)]\s*$/);
@@ -155,12 +199,12 @@ export function timelineModel(rounds, width = 1200) {
   return { nodes, months };
 }
 
-const timelineShell = (count, single, still) => `<section class="compare-tl${single ? " is-single" : ""}${still ? " is-still" : ""}" aria-label="版本对比时间轴">
+const timelineShell = (title, trackKey, count, single, still) => `<section class="compare-tl${single ? " is-single" : ""}${still ? " is-still" : ""}" data-track="${esc(trackKey)}" aria-label="${esc(title)}时间轴">
   <header class="card-head compare-tl-head">
-    <h2>版本对比</h2>
+    <h2>${esc(title)}</h2>
     <span class="compare-tl-total num">${fmt(count)} 期</span>
   </header>
-  <div class="compare-tl-plot"></div>
+  ${count ? `<div class="compare-tl-plot"></div>` : `<div class="compare-tl-track-empty">暂无${esc(title)}轮次</div>`}
 </section>`;
 
 function roundDeltaSummary(round) {
@@ -179,7 +223,22 @@ function roundDeltaSummary(round) {
     return { ready: true, bHits, aHits, delta, pctText, tone };
   }
   if (bHits != null) {
-    return { ready: false, bHits, aHits: null, delta: null, pctText: fmt(bHits), tone: "is-flat" };
+    const traces = Number(b?.traces) || 0;
+    const probTraces = b?.problem_traces != null ? Number(b.problem_traces) : null;
+    if (traces > 0 && probTraces != null) {
+      const passRate = Math.max(0, Math.min(100, ((traces - probTraces) / traces) * 100));
+      return {
+        ready: false,
+        single: true,
+        bHits,
+        aHits: null,
+        delta: null,
+        pctText: `通过率 ${fmt(passRate, 1)}%`,
+        subText: `${fmt(bHits)} 问题`,
+        tone: "is-flat",
+      };
+    }
+    return { ready: false, single: true, bHits, aHits: null, delta: null, pctText: `${fmt(bHits)} 问题`, subText: "", tone: "is-flat" };
   }
   return null;
 }
@@ -203,6 +262,7 @@ export function timelinePlotHTML(model) {
     const { title, note } = splitRoundTitle(name);
     const date = roundDate(round);
     const tag = timelineModelTag(round);
+    const inProgress = Boolean(round?.in_progress);
     const qCount = Number(round?.common?.total) || (Array.isArray(round?.pairs) ? round.pairs.length : 0) || Number(round?.targets) || 0;
     const stat = roundDeltaSummary(round);
     const isLatest = i === lastIdx;
@@ -212,19 +272,23 @@ export function timelinePlotHTML(model) {
             <b class="compare-tl-pct num ${stat.tone}">${esc(stat.pctText)}</b>
             <span class="compare-tl-io num">${fmt(stat.bHits)} → ${fmt(stat.aHits)}</span>
           </span>`
-        : `<span class="compare-tl-metric"><b class="compare-tl-pct num">${esc(stat.pctText)}</b></span>`)
+        : `<span class="compare-tl-metric">
+            <b class="compare-tl-pct num">${esc(stat.pctText)}</b>
+            ${stat.subText ? `<span class="compare-tl-io num">${esc(stat.subText)}</span>` : ""}
+          </span>`)
       : "";
     const footHTML = (date || qCount)
       ? `<span class="compare-tl-foot num">${date ? `<span class="compare-tl-date">${esc(date)}</span>` : ""}${qCount ? `<span class="compare-tl-qcount">${fmt(qCount)} 题</span>` : ""}</span>`
       : "";
     const tipBase = round?.title && round.title !== name ? round.title : name;
-    const tip = `${tipBase}${tag ? ` · ${tag}` : ""}`;
-    const aria = [name, tag, stat?.ready ? `${stat.pctText}（${fmt(stat.bHits)} → ${fmt(stat.aHits)}）` : "", date, qCount ? `${fmt(qCount)} 题` : ""].filter(Boolean).join("，");
-    return `<button type="button" class="compare-tl-node${isLatest ? " is-latest" : ""}" data-round="${esc(round.id)}" data-side="${node.side}" style="--x:${node.x.toFixed(3)}%;--i:${i};--dir:${node.side === "up" ? -1 : 1}" title="${esc(tip)}" aria-label="${esc(aria)}">
+    const tip = `${tipBase}${tag ? ` · ${tag}` : ""}${inProgress ? " · 评测中" : ""}`;
+    const aria = [name, tag, inProgress ? "评测中" : "", stat?.ready ? `${stat.pctText}（${fmt(stat.bHits)} → ${fmt(stat.aHits)}）` : (stat?.pctText || ""), date, qCount ? `${fmt(qCount)} 题` : ""].filter(Boolean).join("，");
+    const badges = `${inProgress ? `<span class="compare-tl-status">评测中</span>` : ""}${tag ? `<span class="compare-tl-model">${esc(tag)}</span>` : ""}`;
+    return `<button type="button" class="compare-tl-node${isLatest ? " is-latest" : ""}${inProgress ? " is-running" : ""}" data-round="${esc(round.id)}" data-side="${node.side}" style="--x:${node.x.toFixed(3)}%;--i:${i};--dir:${node.side === "up" ? -1 : 1}" title="${esc(tip)}" aria-label="${esc(aria)}">
       <span class="compare-tl-body">
         <span class="compare-tl-top">
           <span class="compare-tl-name">${esc(title)}</span>
-          ${tag ? `<span class="compare-tl-model">${esc(tag)}</span>` : ""}
+          ${badges ? `<span class="compare-tl-badges">${badges}</span>` : ""}
         </span>
         ${note ? `<span class="compare-tl-note">${esc(note)}</span>` : ""}
         ${metricHTML}
@@ -274,7 +338,7 @@ function stopPickerObserver() {
   if (pickerRO) { pickerRO.disconnect(); pickerRO = null; }
 }
 
-function testsetPicker(root, ctx, rounds, { toAb = false } = {}) {
+function testsetPicker(root, ctx, rounds, { toAb = false, evalTypes = null } = {}) {
   destroyDetails();
   root._cmpAbApi?.destroy?.();
   root._cmpAbApi = null;
@@ -285,28 +349,46 @@ function testsetPicker(root, ctx, rounds, { toAb = false } = {}) {
     root.innerHTML = `<section class="compare-tl compare-tl-empty"><div class="empty">暂无版本对比数据</div></section>`;
     return;
   }
-  root.innerHTML = timelineShell(list.length, list.length === 1, !!ctx?.refresh);
-  const plot = $(".compare-tl-plot", root);
-  plot.innerHTML = timelinePlotHTML(timelineModel(list, plot.clientWidth || 1200));
-  const tl = $(".compare-tl", root);
-  tl.addEventListener("click", (event) => {
+  const tracks = groupRoundsByTrack(list, evalTypes);
+  const still = !!ctx?.refresh;
+  root.innerHTML = `<div class="compare-tl-stack">${tracks.map((tr) =>
+    timelineShell(tr.label, tr.key, tr.rounds.length, tr.rounds.length === 1, still)
+  ).join("")}</div>`;
+
+  const stack = $(".compare-tl-stack", root);
+  const trackedPlots = [];
+  tracks.forEach((tr) => {
+    if (!tr.rounds.length) return;
+    const section = stack.querySelector(`.compare-tl[data-track="${tr.key}"]`);
+    const plot = section ? $(".compare-tl-plot", section) : null;
+    if (!section || !plot) return;
+    plot.innerHTML = timelinePlotHTML(timelineModel(tr.rounds, plot.clientWidth || 1200));
+    trackedPlots.push({ section, plot, rounds: tr.rounds });
+    section.addEventListener("keydown", (event) => {
+      if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+      const nodes = $$(".compare-tl-node", section);
+      const idx = nodes.indexOf(document.activeElement);
+      if (idx < 0 || nodes.length < 2) return;
+      event.preventDefault();
+      const next = nodes[(idx + (event.key === "ArrowRight" ? 1 : -1) + nodes.length) % nodes.length];
+      next?.focus();
+    });
+  });
+
+  stack.addEventListener("click", (event) => {
     const node = event.target.closest("[data-round]");
     if (node && C.ctx) C.ctx.navigate({ round: node.dataset.round, face: toAb ? "ab" : null, pair: null });
   });
-  tl.addEventListener("keydown", (event) => {
-    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
-    const nodes = $$(".compare-tl-node", tl);
-    const idx = nodes.indexOf(document.activeElement);
-    if (idx < 0 || nodes.length < 2) return;
-    event.preventDefault();
-    const next = nodes[(idx + (event.key === "ArrowRight" ? 1 : -1) + nodes.length) % nodes.length];
-    next?.focus();
-  });
-  pickerRO = new ResizeObserver(() => {
-    if (!C.root || C.root !== root) return;
-    positionTimeline(root, timelineModel(list, plot.clientWidth || 1200));
-  });
-  pickerRO.observe(plot);
+
+  if (trackedPlots.length) {
+    pickerRO = new ResizeObserver(() => {
+      if (!C.root || C.root !== root) return;
+      trackedPlots.forEach(({ section, plot, rounds: trRounds }) => {
+        positionTimeline(section, timelineModel(trRounds, plot.clientWidth || 1200));
+      });
+    });
+    trackedPlots.forEach(({ plot }) => pickerRO.observe(plot));
+  }
 }
 
 /* The list sorts by how comparable a question is, then by how much it moved: both sides
@@ -1316,17 +1398,23 @@ export async function render(root, ctx) {
   }
 
   const tax = ctx.data?.taxonomy || null;
-  const abState = abStateFor(ctx.product, rounds);
   const targetFace = resolveCompareFace(location.search, { hasAB: true, isStandalone: false });
   if (targetFace === "timeline") {
-    testsetPicker(root, ctx, rounds, { toAb: true });
+    testsetPicker(root, ctx, rounds, { toAb: true, evalTypes: payload?.eval_types });
     return;
   }
+  const selectedRound = url.round ? pickRound(rounds, url.round) : pickRound(rounds, null);
+  const activeTrack = roundEvalType(selectedRound);
+  const trackRounds = rounds.filter((r) => roundEvalType(r) === activeTrack);
+  const activeRounds = trackRounds.length ? trackRounds : rounds;
+  const trackPayload = { ...payload, rounds: activeRounds };
+  const trackTitle = `版本对比 · ${evalTypeLabel(activeTrack, payload?.eval_types)}`;
+  const abState = abStateFor(`${ctx.product}:${activeTrack}`, activeRounds);
   if (url.round) {
-    const preIdx = rounds.findIndex((r) => String(r.id) === String(url.round));
+    const preIdx = activeRounds.findIndex((r) => String(r.id) === String(url.round));
     if (preIdx >= 0) abState.round = preIdx;
   }
-  const stageKey = `${ctx.product}|${payload?.generated_at || ""}`;
+  const stageKey = `${ctx.product}|${activeTrack}|${payload?.generated_at || ""}`;
   let stage = root.querySelector("#cmpStage");
 
   if (!stage || stage.dataset.cmpKey !== stageKey) {
@@ -1339,7 +1427,7 @@ export async function render(root, ctx) {
           <div class="cmp-ab-inner">
             <header class="card-head ab-card-head">
               <button type="button" class="compare-back compare-to-tl" id="cmpBackTl" title="返回时间轴" aria-label="返回时间轴">${CHEV_LEFT}<span>时间轴</span></button>
-              <h2>版本对比</h2>
+              <h2>${esc(trackTitle)}</h2>
               <div class="ab-rounds" id="abRounds" role="group" aria-label="AB 测试期次"></div>
               <div class="ab-head-actions">
                 <div class="seg cmp-face-seg" id="cmpFaceSeg" role="group" aria-label="版本对比模式">
@@ -1403,7 +1491,7 @@ export async function render(root, ctx) {
 
     const openDetailPatch = (patch = {}) => {
       if (abCard.classList.contains("is-full")) setAbFull(false, false);
-      const activeRound = rounds[abState.round];
+      const activeRound = activeRounds[abState.round];
       const nextRound = patch.round || activeRound?.id || null;
       C.ctx?.navigate({ face: "detail", round: nextRound, pair: patch.pair ?? null });
     };
@@ -1411,13 +1499,13 @@ export async function render(root, ctx) {
     const faceSeg = faceSegEl
       ? segmented(faceSegEl, (v) => {
           if (v === "detail") openDetailPatch({});
-          else C.ctx?.navigate({ face: "ab", round: rounds[abState.round]?.id || null, pair: null });
+          else C.ctx?.navigate({ face: "ab", round: activeRounds[abState.round]?.id || null, pair: null });
         })
       : null;
     root._cmpFaceSeg = faceSeg;
 
     const prodObj = ctx.data?.products?.[ctx.product] || { id: ctx.product, unified: false };
-    const abApi = mountAB(abBody, payload, abState, tax, prodObj, {
+    const abApi = mountAB(abBody, trackPayload, abState, tax, prodObj, {
       roundsHost,
       onRoundChange: (nextRound) => {
         if (nextRound?.id && C.ctx) C.ctx.navigate({ round: nextRound.id, face: "ab", pair: null }, { replace: true });
@@ -1481,20 +1569,20 @@ export async function render(root, ctx) {
   const frontEl = $("#cmpFront", stage);
   const backEl = $("#cmpBack", stage);
   if (targetFace === "detail") {
-    const activeAbRound = rounds[abState.round];
-    const round = url.round ? pickRound(rounds, url.round) : (activeAbRound || pickRound(rounds, null));
-    const roundIdx = rounds.findIndex((r) => String(r.id) === String(round?.id));
+    const activeAbRound = activeRounds[abState.round];
+    const round = url.round ? pickRound(activeRounds, url.round) : (activeAbRound || pickRound(activeRounds, null));
+    const roundIdx = activeRounds.findIndex((r) => String(r.id) === String(round?.id));
     if (roundIdx >= 0 && roundIdx !== abState.round) {
       root._cmpAbApi?.setRound?.(roundIdx);
     }
-    const detailJob = mountBackDetail(backEl, ctx, payload, round, url, true);
+    const detailJob = mountBackDetail(backEl, ctx, trackPayload, round, url, true);
     const shouldAnimate = (stage.dataset.face || "ab") !== "detail";
     await Promise.all([root._cmpFlipTo("detail", shouldAnimate), detailJob]);
   } else {
     root._cmpFaceSeg?.set("ab", { silent: true });
     await root._cmpFlipTo("ab", (stage.dataset.face || "ab") !== "ab");
     if (url.round) {
-      const ri = rounds.findIndex((r) => String(r.id) === String(url.round));
+      const ri = activeRounds.findIndex((r) => String(r.id) === String(url.round));
       if (ri >= 0 && ri !== abState.round) root._cmpAbApi?.setRound?.(ri);
     }
     frontEl.hidden = false;

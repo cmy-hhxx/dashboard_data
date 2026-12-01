@@ -5,7 +5,7 @@ import test from "node:test";
 // the other front-end tests (core.js reads location.search at import time).
 globalThis.location = { search: "" };
 globalThis.window = {};
-const { parseCompareURL, resolveCompareFace, pickRound, sortPairs, filterPairs, pairDiffKind, pairP0Kind, pairTurnKind, pairModelEntries, rowCountsHTML, pagePairs, pairGaps, readyOf, detailReady, timelineModel, splitRoundTitle, timelinePlotHTML } =
+const { parseCompareURL, resolveCompareFace, pickRound, sortPairs, filterPairs, pairDiffKind, pairP0Kind, pairTurnKind, pairModelEntries, rowCountsHTML, pagePairs, pairGaps, readyOf, detailReady, timelineModel, splitRoundTitle, timelinePlotHTML, roundEvalType, groupRoundsByTrack } =
   await import("../static/js/compare.js");
 
 const pair = (eq, before, after, q = `题目 ${eq}`) => ({ id: `t${eq}`, eq, q, before: { n: before, detail: "s1" }, after: after == null ? null : { n: after, detail: eq } });
@@ -205,4 +205,49 @@ test("pairTurnKind and filterPairs filter single-turn and multi-turn conversatio
   assert.deepEqual(filterPairs(rows, "", "", "single").map((p) => p.eq), [1]);
   assert.deepEqual(filterPairs(rows, "", "", "multi").map((p) => p.eq), [2, 3]);
   assert.deepEqual(filterPairs(rows, "", "worse", "multi").map((p) => p.eq), [3]);
+});
+
+test("groupRoundsByTrack keeps RSI on top, internal_eval below, and appends future tracks dynamically", () => {
+  const rounds = [
+    { id: "r_legacy", label: "v1106", released_at: "2026-11-06" },
+    { id: "r_ie_1", label: "实验A", eval_type: "internal_eval", released_at: "2026-11-30" },
+    { id: "r_shadow", label: "影子测试", eval_type: "shadow_eval", released_at: "2026-12-01" },
+  ];
+  assert.equal(roundEvalType(rounds[0]), "rsi");
+  assert.equal(roundEvalType(rounds[1]), "internal_eval");
+  const tracks = groupRoundsByTrack(rounds, [
+    { key: "rsi", label: "RSI 发版评测" },
+    { key: "internal_eval", label: "内部评估" },
+    { key: "shadow_eval", label: "影子评估" },
+  ]);
+  assert.deepEqual(tracks.map((t) => [t.key, t.label, t.rounds.length]), [
+    ["rsi", "RSI 发版评测", 1],
+    ["internal_eval", "内部评估", 1],
+    ["shadow_eval", "影子评估", 1],
+  ]);
+
+  // Empty internal_eval track is still preserved below RSI
+  const onlyRsi = groupRoundsByTrack([rounds[0]]);
+  assert.deepEqual(onlyRsi.map((t) => [t.key, t.rounds.length]), [
+    ["rsi", 1],
+    ["internal_eval", 0],
+  ]);
+});
+
+test("timelinePlotHTML renders single-candidate pass rate and in-progress badge", () => {
+  const model = timelineModel([
+    {
+      id: "ie_single",
+      label: "研报优化单测",
+      eval_type: "internal_eval",
+      in_progress: true,
+      released_at: "2026-12-01",
+      models: ["expert"],
+      sides: { before: { traces: 100, problem_traces: 18, hits: 25 }, after: null },
+    },
+  ], 1200);
+  const html = timelinePlotHTML(model);
+  assert.match(html, /class="compare-tl-status">评测中</);
+  assert.match(html, /通过率 82\.0%/);
+  assert.match(html, /25 问题/);
 });

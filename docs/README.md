@@ -15,7 +15,7 @@
 
 - [评测评测（Eval-of-Eval）规范](eval_layer/eval-of-eval.md) — 4 项核心指标、回归集与发布门禁
 - [TaskManager 推理接口](eval_layer/数据推理.md) — 内部 AB 推理任务调度与落盘协议
-- 内部评测服务说明：[`../interfaces/internal_eval_service_interface/README.md`](../interfaces/internal_eval_service_interface/README.md)
+- 内部评测服务：[`业务接入指南`](../interfaces/internal_eval_service_interface/docs/业务接入指南.md) · [`服务架构与调度参考`](../interfaces/internal_eval_service_interface/docs/服务架构与调度参考.md) · [`模块总览`](../interfaces/internal_eval_service_interface/README.md)
 
 ## 3. 聚类层与动态 Bench（[`cluster_layer/`](cluster_layer/)）
 

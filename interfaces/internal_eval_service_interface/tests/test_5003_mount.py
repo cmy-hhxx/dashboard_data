@@ -63,7 +63,10 @@ class TestUnifiedAuthAndHTTP(unittest.TestCase):
         store.seed_bench(
             bench_key="b_http_1",
             model="aime_expert",
-            items=[{"trace_id": "t1", "question": "Q1"}],
+            items=[
+                {"trace_id": "t1", "question": "Q1", "task": "个股分析", "subtask": "财报解读", "severity": "P0", "turn": "multi"},
+                {"trace_id": "t2", "question": "Q2", "task": "宏观策略", "subtask": "政策解读", "severity": "GOLD", "turn": "single"},
+            ],
         )
         app = create_app(cfg, store=store, collector=MockCollectorAdapter(cfg), start_worker=False)
 
@@ -105,10 +108,17 @@ class TestUnifiedAuthAndHTTP(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertEqual(runs["data"]["total"], 0)
 
+        # GET /filter-options exposes categories, distributions, and full enum catalog
+        st, fopts = _http_call(base, "GET", "/api/v1/internal-eval/filter-options?bench_key=b_http_1", token="tok_ro")
+        self.assertEqual(st, 200)
+        self.assertEqual(fopts["data"]["total"], 2)
+        self.assertEqual([x["value"] for x in fopts["data"]["enums"]["eval_type"]], ["rsi", "internal_eval"])
+        self.assertEqual(fopts["data"]["turn_types"], {"single": 1, "multi": 1})
+
         st, err = _http_call(
             base, "POST", "/api/v1/internal-eval/runs",
             token="tok_ro",
-            body={"bench_key": "b_http_1", "agent_id": "a1", "description": "test"},
+            body={"eval_type": "internal_eval", "bench_key": "b_http_1", "agent_id": "a1", "description": "test"},
         )
         self.assertEqual(st, 403)
         self.assertEqual(err["error"]["code"], "FORBIDDEN")
@@ -117,10 +127,11 @@ class TestUnifiedAuthAndHTTP(unittest.TestCase):
         st, created = _http_call(
             base, "POST", "/api/v1/internal-eval/runs",
             token="tok_rw",
-            body={"bench_key": "b_http_1", "agent_id": "a1", "description": "test"},
+            body={"eval_type": "internal_eval", "bench_key": "b_http_1", "ratio": 0.5, "seed": 7, "agent_id": "a1", "description": "test"},
         )
         self.assertEqual(st, 201)
         run_id = created["data"]["run_id"]
+        self.assertEqual(created["data"]["eval_type"], "internal_eval")
         self.assertNotIn("round_key", created["data"])
         self.assertEqual(created["data"]["status"], "queued")
         self.assertEqual(
@@ -129,10 +140,20 @@ class TestUnifiedAuthAndHTTP(unittest.TestCase):
         )
         self.assertEqual(created["data"]["queue"]["queue_position"], 1)
 
+        # Filter runs by eval_type
+        st, filtered_runs = _http_call(base, "GET", "/api/v1/internal-eval/runs?eval_type=internal_eval", token="tok_ro")
+        self.assertEqual(st, 200)
+        self.assertEqual(filtered_runs["data"]["total"], 1)
+        st, rsi_runs = _http_call(base, "GET", "/api/v1/internal-eval/runs?eval_type=rsi", token="tok_ro")
+        self.assertEqual(st, 200)
+        self.assertEqual(rsi_runs["data"]["total"], 0)
+
         st, prog = _http_call(base, "GET", f"/api/v1/internal-eval/runs/{run_id}", token="tok_ro")
         self.assertEqual(st, 200)
         self.assertNotIn("round_key", prog["data"])
         self.assertEqual(prog["data"]["step"]["current_step"], 1)
+        self.assertIn("summary", prog["data"])
+        self.assertEqual(prog["data"]["sampling"]["seed"], "7")
 
         st, cmp_resp = _http_call(base, "GET", f"/api/v1/internal-eval/runs/{run_id}/compare", token="tok_ro")
         self.assertEqual(st, 200)
@@ -188,7 +209,7 @@ class TestUnifiedAuthAndHTTP(unittest.TestCase):
         _, base, _ = self._start_server(allow_localhost=True)
         st, created = _http_call(
             base, "POST", "/api/v1/internal-eval/runs",
-            body={"bench_key": "b_http_1", "agent_id": "local-a1", "description": "本机免鉴权"},
+            body={"eval_type": "internal_eval", "bench_key": "b_http_1", "agent_id": "local-a1", "description": "本机免鉴权"},
         )
         self.assertEqual(st, 201)
         self.assertEqual(created["data"]["status"], "queued")

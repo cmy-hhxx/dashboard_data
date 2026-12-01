@@ -585,6 +585,7 @@ class DataCoreHTTPApp:
                 return
             rounds = self._bench_ab().list_ab_rounds(
                 model=query.get("model"),
+                eval_type=query.get("eval_type"),
                 status=query.get("status"),
                 limit=_parse_int(query.get("limit"), 50, lo=1, hi=200, name="limit"),
             )
@@ -1167,6 +1168,7 @@ class DataCoreHTTPApp:
                 res = self._bench_ab().create_or_update_ab_round(
                     round_key=str(body.get("round_key") or ""),
                     model=str(body.get("model") or ""),
+                    eval_type=str(body.get("eval_type") or "rsi"),
                     version_tag=str(body.get("version_tag") or ""),
                     candidates=body.get("candidates"),
                     targets=body.get("targets"),

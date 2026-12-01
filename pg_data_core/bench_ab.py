@@ -496,6 +496,7 @@ class BenchABStore:
         version_tag: str,
         candidates: list[dict[str, Any]],
         targets: list[dict[str, Any]] | None = None,
+        eval_type: str = "rsi",
         idempotency_key: str | None = None,
         released_at: str | date | None = None,
         title: str | None = None,
@@ -511,6 +512,7 @@ class BenchABStore:
         """Idempotently register an AB round, its 1..N candidates, and optional targets."""
         rkey = _safe_key(round_key, "round_key")
         norm_model = validate_model_name(model)
+        norm_eval_type = _safe_key(str(eval_type or "rsi"), "eval_type").lower()
         if not isinstance(candidates, list) or not candidates:
             raise ValueError("candidates must be a non-empty list")
         rel_date = _parse_iso_day(released_at, "released_at") if released_at is not None else None
@@ -528,13 +530,14 @@ class BenchABStore:
             rrow = conn.execute(
                 """
                 INSERT INTO public.ab_rounds(
-                    round_key, idempotency_key, product, model, version_tag, released_at, title,
+                    round_key, idempotency_key, product, model, eval_type, version_tag, released_at, title,
                     bench_id, tier_size, requested_count, actual_count, status, stage,
                     evaluator_version, cluster_version, extra
                 )
-                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
                 ON CONFLICT (round_key) DO UPDATE SET
                     model = EXCLUDED.model,
+                    eval_type = COALESCE(NULLIF(EXCLUDED.eval_type, ''), public.ab_rounds.eval_type),
                     version_tag = EXCLUDED.version_tag,
                     released_at = COALESCE(EXCLUDED.released_at, public.ab_rounds.released_at),
                     title = COALESCE(EXCLUDED.title, public.ab_rounds.title),
@@ -555,6 +558,7 @@ class BenchABStore:
                     clean_str(idempotency_key),
                     self.dc.cfg.product,
                     norm_model,
+                    norm_eval_type,
                     str(version_tag or rkey),
                     rel_date,
                     clean_str(title),
@@ -650,7 +654,7 @@ class BenchABStore:
                             Jsonb(t.get("extra") if isinstance(t.get("extra"), dict) else {}),
                         ),
                     )
-        return {"round_id": round_id, "round_key": rkey, "model": norm_model, "candidates": cand_map, "targets_count": len(t_list)}
+        return {"round_id": round_id, "round_key": rkey, "model": norm_model, "eval_type": norm_eval_type, "candidates": cand_map, "targets_count": len(t_list)}
 
     def commit_ab_cases(
         self,
@@ -668,13 +672,14 @@ class BenchABStore:
 
         with self.dc._local_lock, self.dc.db.transaction() as conn:
             rrow = conn.execute(
-                "SELECT round_id, model, version_tag, released_at FROM public.ab_rounds WHERE round_key = %s",
+                "SELECT round_id, model, eval_type, version_tag, released_at FROM public.ab_rounds WHERE round_key = %s",
                 (str(round_key).strip(),),
             ).fetchone()
             if not rrow:
                 raise KeyError(f"ab_rounds.round_key={round_key!r} not found")
             round_id = int(rrow["round_id"])
             model = str(rrow["model"])
+            eval_type = str(rrow.get("eval_type") or "rsi")
             yr = rrow["released_at"].strftime("%Y") if isinstance(rrow["released_at"], date) else datetime.now(timezone.utc).strftime("%Y")
 
             crow = conn.execute(
@@ -725,7 +730,7 @@ class BenchABStore:
                             fr, rlen = compress_record_line(rec_to_write, level=self.dc.cfg.zstd_level)
                             to_pack.append((idx, fr, rlen))
                     if to_pack:
-                        rel_path = ab_candidate_rel_path(model, yr, str(round_key), str(candidate_key), kind)
+                        rel_path = ab_candidate_rel_path(model, yr, str(round_key), str(candidate_key), kind, eval_type=eval_type)
                         pf = conn.execute(
                             """
                             INSERT INTO public.pack_files(domain, kind, model, rel_path, status)
@@ -976,6 +981,7 @@ class BenchABStore:
         self,
         *,
         model: str | None = None,
+        eval_type: str | None = None,
         status: str | None = None,
         limit: int = 50,
     ) -> list[dict[str, Any]]:
@@ -985,6 +991,9 @@ class BenchABStore:
         if model:
             clauses.append("model = %s")
             params.append(validate_model_name(model))
+        if eval_type:
+            clauses.append("eval_type = %s")
+            params.append(_safe_key(eval_type, "eval_type").lower())
         if status:
             clauses.append("status = %s")
             params.append(str(status).strip())
@@ -992,7 +1001,7 @@ class BenchABStore:
         with self.dc.db.connection() as conn:
             rows = conn.execute(
                 f"""
-                SELECT round_id, round_key, product, model, version_tag, released_at, title,
+                SELECT round_id, round_key, product, model, eval_type, version_tag, released_at, title,
                        bench_id, tier_size, requested_count, actual_count, status, stage,
                        evaluator_version, cluster_version, created_at, finished_at, updated_at
                 FROM public.ab_rounds

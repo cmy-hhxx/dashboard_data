@@ -24,13 +24,19 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from .bench_sampler import normalize_extra_traces
+from .bench_sampler import (
+    normalize_extra_traces,
+    normalize_filters,
+    normalize_seed,
+    validate_ratio,
+)
 from .collectors import TraceCollectorAdapter, create_collector_adapter
 from .config import (
     ALLOWED_SOURCE_MODES,
     DEFAULT_MODEL,
     SAFE_KEY_RE,
     ServiceConfig,
+    validate_eval_type,
     validate_model_name,
 )
 from .engines import (
@@ -52,6 +58,9 @@ from .timeutil import utc_rfc3339
 
 DEPRECATED_PAYLOAD_KEYS = frozenset(
     {
+        "count",
+        "question_count",
+        "tier",
         "before_agent",
         "after_agent",
         "sides",
@@ -288,6 +297,8 @@ class PipelineManager:
         """Step 1: Validate minimal contract and enqueue into PG `ab_rounds`."""
         with self._submit_lock:
             for bad_key in sorted(DEPRECATED_PAYLOAD_KEYS & set(payload.keys())):
+                if bad_key in ("count", "question_count", "tier"):
+                    raise ValueError(f"参数 {bad_key!r} 已移除，请改用 ratio（0~1）+ seed + filters 控制抽题")
                 raise ValueError(f"参数 {bad_key!r} 已废弃或已收归服务端默认路由，请使用新版极简契约")
 
             idem_key = str(payload.get("idempotency_key") or "").strip()
@@ -296,6 +307,7 @@ class PipelineManager:
                 if existing:
                     return existing, False
 
+            eval_type = validate_eval_type(payload.get("eval_type"), self.cfg.allowed_eval_types)
             candidates = _normalize_candidates(payload)
 
             raw_extra = payload.get("extra_traces", payload.get("extra_trace_ids"))
@@ -304,17 +316,9 @@ class PipelineManager:
             ignore_missing_extra = bool(payload.get("ignore_missing_extra_traces", False))
 
             bench_key = str(payload.get("bench_key") or "").strip() or None
-            raw_count = payload.get("count", payload.get("question_count", payload.get("tier")))
-            count: int | None = None
-            if raw_count is not None:
-                if isinstance(raw_count, bool):
-                    raise ValueError("count 必须是正整数")
-                try:
-                    count = int(raw_count)
-                except (TypeError, ValueError) as exc:
-                    raise ValueError(f"count 必须是整数，收到：{raw_count!r}") from exc
-                if count < 0 or (count == 0 and not extra_traces):
-                    raise ValueError("count 必须是大于 0 的整数（仅在传入 extra_traces 时允许为 0）")
+            filters = normalize_filters(payload.get("filters"))
+            ratio = validate_ratio(payload.get("ratio"))
+            seed = normalize_seed(payload.get("seed"))
 
             raw_model = str(payload.get("model") or "").strip()
             if bench_key:
@@ -324,11 +328,31 @@ class PipelineManager:
                 model = validate_model_name(bench_model)
             else:
                 model = validate_model_name(raw_model or DEFAULT_MODEL)
-                if count is None:
-                    if extra_traces:
-                        count = 0
-                    else:
-                        raise ValueError("未传 bench_key 时必须提供评测数据量 count（或传入 extra_traces）")
+
+            if not bench_key and not filters and not extra_traces:
+                raise ValueError("请至少提供 bench_key、filters 或 extra_traces 之一（防止误跑全量题池）")
+
+            should_sample_bench = bool(bench_key) or bool(filters)
+            effective_bench_key = bench_key
+            eff_ratio: float | None = None
+            filtered_total = 0
+            bench_total = 0
+            if should_sample_bench:
+                eff_ratio = 1.0 if ratio is None else ratio
+                if eff_ratio < 1.0 and seed is None:
+                    seed = str(secrets.randbelow(900000) + 100000)
+                match_info = self.store.count_matching_bench_targets(
+                    bench_key=bench_key,
+                    model=model,
+                    filters=filters,
+                )
+                effective_bench_key = match_info["bench_key"]
+                bench_total = int(match_info["bench_total"])
+                filtered_total = int(match_info["filtered_total"])
+                if filtered_total <= 0 and not extra_traces:
+                    raise ValueError(
+                        f"当前筛选条件下题池 {effective_bench_key!r} 命中 0 题（题池总量 {bench_total}），请放宽 filters 条件"
+                    )
 
             callback_url = str(payload.get("callback_url") or "").strip() or None
             if callback_url and not (callback_url.startswith("http://") or callback_url.startswith("https://")):
@@ -357,15 +381,32 @@ class PipelineManager:
             if self.store.get_run(round_key) is not None:
                 raise FileExistsError(f"轮次标识已存在：{round_key}，请更换 round_tag")
 
+            expected_bench = (
+                (filtered_total if eff_ratio >= 1.0 else max(1, min(filtered_total, int(round(filtered_total * eff_ratio)))))
+                if (should_sample_bench and filtered_total > 0 and eff_ratio is not None)
+                else 0
+            )
+            sampling_spec = {
+                "bench_key": effective_bench_key,
+                "filters": filters,
+                "ratio": eff_ratio,
+                "seed": seed,
+                "bench_total": bench_total,
+                "filtered_total": filtered_total,
+                "expected_bench_count": expected_bench,
+            }
+
             run, created = self.store.create_run(
                 {
                     "run_id": round_key,
                     "idempotency_key": idem_key or None,
                     "model": model,
+                    "eval_type": eval_type,
                     "version_tag": _today_yyyymmdd_cn(),
                     "title": title,
-                    "bench_key": bench_key,
-                    "requested_count": count,
+                    "bench_key": effective_bench_key,
+                    "sampling": sampling_spec,
+                    "requested_count": expected_bench + len(extra_traces),
                     "candidates": candidates,
                     "extra_traces": extra_traces,
                     "dedupe_extra_traces": dedupe_extra,
@@ -548,19 +589,35 @@ class PipelineManager:
         targets = self.store.get_targets(run_id)
         if not targets:
             extra = run.get("extra") if isinstance(run.get("extra"), dict) else {}
+            sampling = dict(run.get("sampling") or extra.get("sampling") or {})
             targets, sample_meta = self.store.sample_bench_targets(
-                bench_key=run.get("bench_key"),
+                bench_key=sampling.get("bench_key") or run.get("bench_key"),
                 model=run["model"],
-                count=run.get("requested_count"),
+                filters=sampling.get("filters") or None,
+                ratio=sampling.get("ratio"),
+                seed=sampling.get("seed"),
                 extra_traces=extra.get("extra_traces") or None,
                 dedupe=bool(extra.get("dedupe_extra_traces", True)),
                 ignore_missing=bool(extra.get("ignore_missing_extra_traces", False)),
             )
             self.store.set_targets_and_init_cases(run_id, targets)
+            sampling_updated = {
+                **sampling,
+                "bench_key": sample_meta.get("bench_key"),
+                "filters": sample_meta.get("filters") or {},
+                "ratio": sample_meta.get("ratio"),
+                "seed": sample_meta.get("seed"),
+                "bench_total": sample_meta.get("bench_total", 0),
+                "filtered_total": sample_meta.get("filtered_total", 0),
+                "bench_count": sample_meta.get("bench_count", 0),
+                "extra_added_count": sample_meta.get("extra_added_count", 0),
+                "actual_count": len(targets),
+            }
             self.store.update_run(
                 run_id,
                 bench_id=sample_meta.get("bench_id"),
                 actual_count=len(targets),
+                extra_patch={"bench_key": sample_meta.get("bench_key"), "sampling": sampling_updated},
             )
             self.store.add_event(
                 run_id,

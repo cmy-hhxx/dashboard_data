@@ -25,7 +25,15 @@ DOCS_DIR = PACKAGE_ROOT / "docs"
 MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 SAFE_KEY_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
 DEFAULT_MODEL = "aime_expert"
+DEFAULT_ALLOWED_EVAL_TYPES = ("rsi", "internal_eval")
+EVAL_TYPE_LABELS: dict[str, str] = {
+    "rsi": "RSI 发版评测",
+    "internal_eval": "内部评估",
+}
 ALLOWED_SOURCE_MODES = ("live", "slice")
+ALLOWED_TURN_TYPES = ("single", "multi")
+ALLOWED_RESULT_VIEWS = ("flat", "by_case")
+ALLOWED_DIFF_VALUES = ("improved", "regressed", "unchanged")
 SEVERITY_ORDER = ("P0", "P1", "P2", "P3", "P4", "GOLD")
 SEVERITY_RANK = {"P0": 0, "P1": 1, "P2": 2, "P3": 3, "P4": 4, "GOLD": 5}
 ROLE_LEVELS = {"ro": 1, "rw": 2, "admin": 3}
@@ -36,6 +44,71 @@ def validate_model_name(model: str) -> str:
     if not clean or not MODEL_NAME_RE.match(clean):
         raise ValueError(f"model={model!r} 不合法（需匹配 ^[A-Za-z0-9_.-]+$）")
     return clean
+
+
+def parse_allowed_eval_types(raw: str | None) -> tuple[str, ...]:
+    if not raw or not raw.strip():
+        return DEFAULT_ALLOWED_EVAL_TYPES
+    out: list[str] = []
+    for part in raw.replace(";", ",").split(","):
+        val = part.strip().lower()
+        if not val:
+            continue
+        if not MODEL_NAME_RE.match(val):
+            continue
+        if val not in out:
+            out.append(val)
+    return tuple(out) if out else DEFAULT_ALLOWED_EVAL_TYPES
+
+
+def validate_eval_type(eval_type: Any, allowed: tuple[str, ...] = DEFAULT_ALLOWED_EVAL_TYPES) -> str:
+    if eval_type is None or not isinstance(eval_type, str) or not eval_type.strip():
+        raise ValueError(f"缺少必填参数 eval_type（可选枚举：{list(allowed)}）")
+    clean = eval_type.strip().lower()
+    if clean not in allowed:
+        raise ValueError(f"eval_type={eval_type!r} 不合法（可选枚举：{list(allowed)}）")
+    return clean
+
+
+def build_enum_catalog(allowed_eval_types: tuple[str, ...] = DEFAULT_ALLOWED_EVAL_TYPES) -> dict[str, Any]:
+    """Canonical enum values exposed to business callers via API."""
+    return {
+        "eval_type": [
+            {"value": k, "label": EVAL_TYPE_LABELS.get(k, k)}
+            for k in allowed_eval_types
+        ],
+        "severity": list(SEVERITY_ORDER),
+        "turn_type": [
+            {"value": "single", "label": "单轮"},
+            {"value": "multi", "label": "多轮"},
+        ],
+        "source_mode": [
+            {"value": "live", "label": "实时推理评测"},
+            {"value": "slice", "label": "PG 历史线上基线零拷贝复用"},
+        ],
+        "result_view": [
+            {"value": "flat", "label": "按候选×题目展开（默认兼容）"},
+            {"value": "by_case", "label": "按题目聚合对比（推荐业务消费）"},
+        ],
+        "diff": [
+            {"value": "improved", "label": "较基线变好"},
+            {"value": "regressed", "label": "较基线变差"},
+            {"value": "unchanged", "label": "与基线持平"},
+        ],
+        "run_status": [
+            "queued",
+            "preparing_bench",
+            "dispatching",
+            "waiting_inference",
+            "evaluating",
+            "finalizing",
+            "cancelling",
+            "succeeded",
+            "completed_with_errors",
+            "failed",
+            "cancelled",
+        ],
+    }
 
 
 def _normalize_gateway_url(raw: str) -> str:
@@ -249,7 +322,8 @@ class ServiceConfig:
 
     # Unified HTTP & DATA_CORE_API_TOKENS auth settings
     api_prefix: str = "/api/v1/internal-eval"
-    schema_version: str = "2.0"
+    schema_version: str = "2.1"
+    allowed_eval_types: tuple[str, ...] = DEFAULT_ALLOWED_EVAL_TYPES
     auth_tokens: tuple[tuple[str, str], ...] = ()
     allow_localhost: bool = True
     page_base_url: str = ""
@@ -307,6 +381,8 @@ class ServiceConfig:
             "allow_localhost": self.allow_localhost,
             "gateway_configured": bool(self.gateway_api_key),
             "dynamic_models": True,
+            "allowed_eval_types": list(self.allowed_eval_types),
+            "enums": build_enum_catalog(self.allowed_eval_types),
         }
 
 
@@ -459,6 +535,7 @@ def load_config(
         webhook_timeout_sec=_as_float(merged.get("INTERNAL_EVAL_WEBHOOK_TIMEOUT_SEC"), 10.0, minimum=1.0),
         webhook_retries=_as_int(merged.get("INTERNAL_EVAL_WEBHOOK_RETRIES"), 3, minimum=0),
         api_prefix=get("INTERNAL_EVAL_API_PREFIX", "/api/v1/internal-eval").rstrip("/"),
+        allowed_eval_types=parse_allowed_eval_types(get("INTERNAL_EVAL_ALLOWED_EVAL_TYPES")),
         auth_tokens=auth_tokens,
         allow_localhost=allow_localhost,
         page_base_url=get("INTERNAL_EVAL_PAGE_BASE_URL").rstrip("/"),

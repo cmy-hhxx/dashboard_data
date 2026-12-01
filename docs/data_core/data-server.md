@@ -22,7 +22,7 @@ AIME 的评测数据、PostgreSQL 16 主库、看板（5001）、页面接口（
 │   ├── eval_output/<model>/<YYYY>/<MMDD>/{attribution,compact,human_read}_part_0000.jsonl.zst
 │   ├── cluster_tree/<model>/{current -> v<ver>_<date>/, v<ver>_<date>/}
 │   ├── references/<YYYY>/         # Bench 标准答案库预留
-│   ├── ab_test/<model>/<YYYY>/version_<YYYYMMDD>[_<tag>]/candidate_model_<1..N>/
+│   ├── ab_test/<model>/<eval_type>/<YYYY>/version_<YYYYMMDD>[_<tag>]/candidate_<1..N>/
 │   ├── user_kyc/                  # 用户 KYC SQLite 库（摘要同步 PG users 表，见 用户KYC库.md）
 │   ├── .pg_backup/{base,wal}/     # 近 3 天压缩 pg_basebackup + 60s 压缩 WAL
 │   └── .runtime/pg_endpoint.json  # PG 16 连接元信息（无密码，重建自动刷新）

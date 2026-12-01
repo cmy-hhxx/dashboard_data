@@ -378,6 +378,26 @@ html[data-compare-full="1"], html[data-compare-full="1"] body { overflow: hidden
   padding: 2px 8px; border-radius: 999px; background: var(--well);
   color: var(--muted); font-size: var(--fs-meta); font-weight: var(--w-medium);
 }
+.compare-tl-stack {
+  display: grid; gap: var(--sp-4); min-width: 0;
+}
+.compare-tl-stack > .compare-tl {
+  min-height: 0;
+}
+.compare-tl-stack .compare-tl-plot {
+  height: clamp(280px, 34vh, 360px);
+}
+.compare-tl-track-empty {
+  padding: 28px 0; text-align: center; color: var(--faint); font-size: var(--fs-meta);
+}
+.compare-tl-badges {
+  flex: none; display: inline-flex; align-items: center; gap: 4px;
+}
+.compare-tl-status {
+  flex: none; margin-top: 1px; padding: 1px 6px; border-radius: var(--r-chip);
+  background: var(--accent-soft); color: var(--accent);
+  font-size: var(--fs-micro); font-weight: var(--w-medium); line-height: 1.5; white-space: nowrap;
+}
 .compare-tl-empty { padding: 0; min-height: 0; grid-template-rows: auto; }
 .compare-tl-empty .empty { padding: 72px 0; }
 .compare-tl-plot {

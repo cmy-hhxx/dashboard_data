@@ -22,7 +22,14 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from . import errors
 from .compare import build_compare_payload
-from .config import ROLE_LEVELS, ServiceConfig, load_config
+from .config import (
+    ALLOWED_RESULT_VIEWS,
+    ROLE_LEVELS,
+    SEVERITY_ORDER,
+    ServiceConfig,
+    load_config,
+    validate_eval_type,
+)
 from .pipeline import PipelineManager, RunQueueFullError
 from .store import RUNNING_STATUSES, PgRunStore, RunStore
 from .timeutil import utc_rfc3339
@@ -323,6 +330,11 @@ class InternalEvalApp:
             name = "/".join(parts[1:]) if len(parts) > 1 else None
             return 200, self._docs(name), {"doc": name}
 
+        if parts and parts[0] == "filter-options" and len(parts) == 1:
+            if method != "GET":
+                raise errors.invalid("filter-options 仅支持 GET")
+            return 200, self._filter_options(query), {}
+
         if parts and parts[0] == "runs":
             if len(parts) == 1:
                 if method == "POST":
@@ -375,9 +387,23 @@ class InternalEvalApp:
             "config": self.cfg.public_summary(),
         }
 
+    def _filter_options(self, query: dict[str, list[str]]) -> dict[str, Any]:
+        try:
+            return self.store.get_filter_options(
+                bench_key=_str_param(query, "bench_key"),
+                model=_str_param(query, "model"),
+                allowed_eval_types=self.cfg.allowed_eval_types,
+            )
+        except FileNotFoundError as exc:
+            raise errors.not_found(str(exc)) from exc
+        except ValueError as exc:
+            raise errors.invalid(str(exc)) from exc
+
     def _create_run(self, body: dict[str, Any]) -> tuple[int, dict[str, Any], dict[str, Any]]:
         try:
             run, created = self.pipeline.submit_run(body)
+        except FileNotFoundError as exc:
+            raise errors.not_found(str(exc)) from exc
         except FileExistsError as exc:
             raise errors.conflict(str(exc)) from exc
         except RunQueueFullError as exc:
@@ -398,8 +424,16 @@ class InternalEvalApp:
     def _list_runs(self, query: dict[str, list[str]]) -> dict[str, Any]:
         limit = _int_param(query, "limit", 50, minimum=1, maximum=200)
         offset = _int_param(query, "offset", 0, minimum=0, maximum=100000)
+        raw_et = _str_param(query, "eval_type")
+        eval_type: str | None = None
+        if raw_et is not None:
+            try:
+                eval_type = validate_eval_type(raw_et, self.cfg.allowed_eval_types)
+            except ValueError as exc:
+                raise errors.invalid(str(exc), "eval_type") from exc
         runs, total = self.store.list_runs(
             model=_str_param(query, "model"),
+            eval_type=eval_type,
             bench_key=_str_param(query, "bench_key"),
             status=_str_param(query, "status"),
             agent_id=_str_param(query, "agent_id"),
@@ -495,15 +529,23 @@ class InternalEvalApp:
             valid_keys = [c["candidate_key"] for c in self.store.get_candidates(run_id)]
             if ckey not in valid_keys:
                 raise errors.unknown_value("candidate_key", ckey, valid_keys)
+        sev = _str_param(query, "severity")
+        if sev and sev.upper() not in SEVERITY_ORDER:
+            raise errors.unknown_value("severity", sev, list(SEVERITY_ORDER))
+        view = (_str_param(query, "view") or "flat").lower()
+        if view not in ALLOWED_RESULT_VIEWS:
+            raise errors.unknown_value("view", view, list(ALLOWED_RESULT_VIEWS))
         data = self.store.query_results(
             run_id,
             candidate_key=ckey,
-            severity=_str_param(query, "severity"),
+            severity=sev,
             problem_code=_str_param(query, "problem_code"),
             case_key=_str_param(query, "case_key"),
             source_origin=_str_param(query, "source_origin"),
             only_ready=_bool_param(query, "only_ready", True),
             paired_only=_bool_param(query, "paired_only", False),
+            view=view,
+            include_answer=_bool_param(query, "include_answer", False),
             limit=_int_param(query, "limit", 50, minimum=1, maximum=500),
             offset=_int_param(query, "offset", 0, minimum=0, maximum=100000),
         )

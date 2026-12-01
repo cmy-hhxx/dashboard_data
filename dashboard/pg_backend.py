@@ -31,7 +31,12 @@ import build
 import json_compat as json
 from daytime import iso_now, local_day
 
-PG_BACKEND_VERSION = "2026-11-30.1"
+PG_BACKEND_VERSION = "2026-12-01.1"
+AB_EVAL_TYPE_LABELS: dict[str, str] = {
+    "rsi": "RSI 发版评测",
+    "internal_eval": "内部评估",
+}
+_TERMINAL_AB_STATUSES = frozenset({"succeeded", "completed_with_errors", "failed", "cancelled"})
 SLUG_RE = re.compile(r"^[0-9a-f]{10}$")
 AB_REF_RE = re.compile(r"^(?:(before|after|candidate_model_\d+)-)?(\d+)$")
 FS_CLOCK_SLACK_NS = 20_000_000
@@ -498,13 +503,22 @@ def _build_pg_ab_payload(
     generated: str,
     taxonomy: dict[str, Any],
 ) -> dict[str, Any] | None:
+    has_eval_type_col = bool(
+        conn.execute(
+            """
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = 'public' AND table_name = 'ab_rounds' AND column_name = 'eval_type'
+            """
+        ).fetchone()
+    )
+    eval_type_expr = "COALESCE(NULLIF(eval_type, ''), NULLIF(extra->>'eval_type', ''), 'rsi') AS eval_type" if has_eval_type_col else "COALESCE(NULLIF(extra->>'eval_type', ''), 'rsi') AS eval_type"
     rounds_rows = conn.execute(
-        """
-        SELECT round_id, round_key, model, version_tag, released_at, title,
-               tier_size, requested_count, actual_count, status, stage, finished_at, extra
+        f"""
+        SELECT round_id, round_key, model, {eval_type_expr}, version_tag, released_at, title,
+               tier_size, requested_count, actual_count, status, stage, created_at, finished_at, extra
         FROM public.ab_rounds
         WHERE product = 'aime'
-        ORDER BY COALESCE(released_at, created_at::date) ASC, round_key ASC
+        ORDER BY COALESCE(released_at, created_at::date) ASC, created_at ASC, round_key ASC
         """
     ).fetchall()
     if not rounds_rows:
@@ -520,6 +534,7 @@ def _build_pg_ab_payload(
 
     out_rounds = []
     models_seen = set()
+    eval_types_seen: list[str] = ["rsi", "internal_eval"]
 
     for order, rr in enumerate(rounds_rows):
         rid = int(rr["round_id"])
@@ -804,22 +819,37 @@ def _build_pg_ab_payload(
             for path in sorted(set(active_before) | set(common_after), key=ab_test.node_order)
         ]
 
+        run_status = str(rr["status"] or "succeeded")
+        in_progress = run_status not in _TERMINAL_AB_STATUSES
+        if run_status == "cancelled" and before_evaluated_count == 0 and after_evaluated_count == 0:
+            continue
+        if in_progress and before_evaluated_count == 0 and after_evaluated_count == 0:
+            continue
+
+        eval_type = str(rr.get("eval_type") or extra.get("eval_type") or "rsi").strip().lower() or "rsi"
+        if eval_type not in eval_types_seen:
+            eval_types_seen.append(eval_type)
+
         digits = re.sub(r"\D", "", str(lmeta.get("version") or rr["version_tag"] or ""))
         short_ver = digits[-4:] if len(digits) >= 4 else str(rr["version_tag"])
         rel_str = rr["released_at"].isoformat() if isinstance(rr["released_at"], date) else (lmeta.get("released_at") or None)
-        label = str(lmeta.get("label") or f"v{short_ver}")
+        label = str(lmeta.get("label") or rr["title"] or f"v{short_ver}")
         sorted_dates = sorted(dates_set)
         common_scenes = Counter((task, sub) for task, sub, _b, _a in common_rows)
 
         round_doc: dict[str, Any] = {
             "id": round_key,
             "order": order,
+            "eval_type": eval_type,
+            "in_progress": in_progress,
+            "created_at": _iso_dt(rr.get("created_at")),
             "version": short_ver,
             "label": label,
             "title": str(lmeta.get("title") or rr["title"] or ""),
-            "run_status": str(rr["status"] or "succeeded"),
-            "run_stage": str(rr["stage"] or rr["status"] or "completed"),
+            "run_status": run_status,
+            "run_stage": str(rr["stage"] or run_status or "completed"),
             "bench_key": extra.get("bench_key"),
+            "sampling": extra.get("sampling") if isinstance(extra.get("sampling"), dict) else None,
             "released_at": rel_str,
             "release_label": lmeta.get("label") if isinstance(lmeta.get("label"), str) else None,
             "before_label": str(lmeta.get("before_label") or (before_cand["description"] if before_cand else ab_test.SIDE_LABEL["before"])),
@@ -901,6 +931,10 @@ def _build_pg_ab_payload(
             "sides": ab_test.SIDE_LABEL,
         },
         "models": sorted(models_seen),
+        "eval_types": [
+            {"key": key, "label": AB_EVAL_TYPE_LABELS.get(key, key)}
+            for key in eval_types_seen
+        ],
         "rounds": out_rounds,
     }
 

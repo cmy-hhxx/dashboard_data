@@ -16,6 +16,7 @@ import re
 import shutil
 import sys
 import threading
+from collections import Counter
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -24,10 +25,18 @@ from .bench_sampler import (
     ORIGIN_BENCH,
     ORIGIN_BOTH,
     ORIGIN_EXTRA,
+    deterministic_sample,
     extract_history_messages,
+    matches_filters,
     normalize_extra_traces,
 )
-from .config import SEVERITY_ORDER, SEVERITY_RANK, ServiceConfig
+from .config import (
+    DEFAULT_ALLOWED_EVAL_TYPES,
+    SEVERITY_ORDER,
+    SEVERITY_RANK,
+    ServiceConfig,
+    build_enum_catalog,
+)
 from .timeutil import parse_rfc3339, utc_now, utc_rfc3339
 
 TERMINAL_RUN_STATUSES = frozenset({"succeeded", "completed_with_errors", "failed", "cancelled"})
@@ -100,6 +109,243 @@ def _match_source_origin(target_origin: str, wanted: str | None) -> bool:
     if w == ORIGIN_EXTRA:
         return o in (ORIGIN_EXTRA, ORIGIN_BOTH)
     return o == w
+
+
+def extract_final_answer(record: Any) -> str | None:
+    """Extract final assistant answer text from a raw trace/input record."""
+    if not isinstance(record, dict):
+        return None
+    for direct in ("final_answer", "answer", "response"):
+        val = record.get(direct)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    traces = record.get("traces") if isinstance(record.get("traces"), list) else []
+    t0 = traces[0] if traces and isinstance(traces[0], dict) else {}
+    for msgs in (record.get("messages"), t0.get("messages"), record.get("message_pool"), t0.get("message_pool")):
+        if not isinstance(msgs, list):
+            continue
+        for msg in reversed(msgs):
+            if not isinstance(msg, dict):
+                continue
+            role = str(msg.get("role") or "").strip().lower()
+            mtype = str(msg.get("type") or "").strip().lower()
+            if role == "assistant" or mtype in ("final_answer", "assistant_message"):
+                content = msg.get("content")
+                if isinstance(content, str) and content.strip():
+                    return content.strip()
+    return None
+
+
+def _compare_case_outcome(base_case: dict[str, Any], target_case: dict[str, Any]) -> str:
+    b_sev = SEVERITY_RANK.get(str(base_case.get("max_severity") or ("GOLD" if base_case.get("is_gold") else "P4")).upper(), 4)
+    t_sev = SEVERITY_RANK.get(str(target_case.get("max_severity") or ("GOLD" if target_case.get("is_gold") else "P4")).upper(), 4)
+    if t_sev > b_sev:
+        return "improved"
+    if t_sev < b_sev:
+        return "regressed"
+    b_cnt = int(base_case.get("problem_count") or 0)
+    t_cnt = int(target_case.get("problem_count") or 0)
+    if t_cnt < b_cnt:
+        return "improved"
+    if t_cnt > b_cnt:
+        return "regressed"
+    return "unchanged"
+
+
+def _build_embedded_summary(
+    candidates: list[dict[str, Any]],
+    by_cand: dict[str, list[dict[str, Any]]],
+    is_terminal_run: bool,
+) -> dict[str, Any]:
+    """Build lightweight business summary embedded directly in `GET /runs/{run_id}`."""
+    ready_statuses = {"ready", "evaluated"} if is_terminal_run else {"ready"}
+    baseline = next((c for c in candidates if c.get("is_baseline")), candidates[0] if candidates else None)
+    baseline_key = baseline["candidate_key"] if baseline else None
+
+    ready_by_cand_key: dict[str, dict[str, dict[str, Any]]] = {}
+    cand_summaries: list[dict[str, Any]] = []
+    metrics_by_key: dict[str, dict[str, Any]] = {}
+
+    for c in candidates:
+        ckey = c["candidate_key"]
+        cl = by_cand.get(ckey, [])
+        ready = [row for row in cl if str(row.get("status") or "") in ready_statuses]
+        ready_by_cand_key[ckey] = {row["case_key"]: row for row in ready}
+        ready_n = len(ready)
+        gold_n = sum(1 for row in ready if row.get("is_gold"))
+        prob_traces = ready_n - gold_n
+        total_probs = sum(int(row.get("problem_count") or 0) for row in ready)
+        sev_dist = {s: 0 for s in SEVERITY_ORDER}
+        issue_counts: Counter[str] = Counter()
+        issue_names: dict[str, str] = {}
+        for row in ready:
+            sev = str(row.get("max_severity") or ("GOLD" if row.get("is_gold") else "P4")).upper()
+            if sev in sev_dist:
+                sev_dist[sev] += 1
+            seen_codes: set[str] = set()
+            for p in row.get("problems") or []:
+                code = str(p.get("cluster_code") or p.get("cluster_path") or p.get("label") or "").strip()
+                if not code:
+                    continue
+                seen_codes.add(code)
+                if p.get("cluster_name"):
+                    issue_names[code] = str(p["cluster_name"])
+                elif p.get("label") and code not in issue_names:
+                    issue_names[code] = str(p["label"])
+            for code in seen_codes:
+                issue_counts[code] += 1
+        p0p1 = sev_dist["P0"] + sev_dist["P1"]
+        pass_rate = round(gold_n / ready_n, 4) if ready_n else 0.0
+        problem_rate = round(prob_traces / ready_n, 4) if ready_n else 0.0
+        p0p1_rate = round(p0p1 / ready_n, 4) if ready_n else 0.0
+        avg_probs = round(total_probs / ready_n, 4) if ready_n else 0.0
+        top_issues = [
+            {
+                "code": code,
+                "name": issue_names.get(code, code),
+                "traces": cnt,
+                "rate": round(cnt / ready_n, 4) if ready_n else 0.0,
+            }
+            for code, cnt in issue_counts.most_common(5)
+        ]
+        item = {
+            "candidate_key": ckey,
+            "agent_id": c.get("agent_id") or "",
+            "description": c.get("description") or ckey,
+            "is_baseline": bool(c.get("is_baseline")),
+            "ready_count": ready_n,
+            "pass_rate": pass_rate,
+            "problem_rate": problem_rate,
+            "p0p1_rate": p0p1_rate,
+            "avg_problems": avg_probs,
+            "severity_dist": sev_dist,
+            "top_issues": top_issues,
+        }
+        metrics_by_key[ckey] = item
+        cand_summaries.append(item)
+
+    if baseline_key and len(candidates) >= 2:
+        base_map = ready_by_cand_key.get(baseline_key, {})
+        base_m = metrics_by_key.get(baseline_key, {})
+        for item in cand_summaries:
+            ckey = item["candidate_key"]
+            if ckey == baseline_key:
+                continue
+            t_map = ready_by_cand_key.get(ckey, {})
+            paired_keys = sorted(set(base_map.keys()) & set(t_map.keys()))
+            imp = reg = unch = 0
+            for pk in paired_keys:
+                outcome = _compare_case_outcome(base_map[pk], t_map[pk])
+                if outcome == "improved":
+                    imp += 1
+                elif outcome == "regressed":
+                    reg += 1
+                else:
+                    unch += 1
+            item["vs_baseline"] = {
+                "baseline_key": baseline_key,
+                "paired_count": len(paired_keys),
+                "improved": imp,
+                "regressed": reg,
+                "unchanged": unch,
+                "pass_rate_delta": round(item["pass_rate"] - base_m.get("pass_rate", 0.0), 4),
+                "p0p1_rate_delta": round(item["p0p1_rate"] - base_m.get("p0p1_rate", 0.0), 4),
+            }
+
+    return {
+        "baseline_key": baseline_key,
+        "candidates": cand_summaries,
+    }
+
+
+def _format_by_case_results(
+    *,
+    filtered_flat: list[dict[str, Any]],
+    candidates: list[dict[str, Any]],
+    targets_by_key: dict[str, dict[str, Any]],
+    include_answer: bool,
+    offset: int,
+    limit: int,
+) -> dict[str, Any]:
+    """Group filtered cases by `case_key` into business-friendly per-question records."""
+    baseline = next((c for c in candidates if c.get("is_baseline")), candidates[0] if candidates else None)
+    baseline_key = baseline["candidate_key"] if baseline else None
+    primary_target = next((c for c in candidates if c["candidate_key"] != baseline_key), None)
+    primary_target_key = primary_target["candidate_key"] if primary_target else None
+
+    grouped: dict[str, dict[str, dict[str, Any]]] = {}
+    order_keys: list[str] = []
+    for row in filtered_flat:
+        ck = row["case_key"]
+        if ck not in grouped:
+            grouped[ck] = {}
+            order_keys.append(ck)
+        grouped[ck][row["candidate_key"]] = row
+
+    order_keys.sort(key=lambda k: (int((targets_by_key.get(k) or {}).get("eq_index") or 0), k))
+    total = len(order_keys)
+    page_keys = order_keys[offset : offset + limit]
+
+    items: list[dict[str, Any]] = []
+    for ck in page_keys:
+        t = targets_by_key.get(ck) or {}
+        cand_rows = grouped[ck]
+        cand_view: dict[str, Any] = {}
+        for c in candidates:
+            ckey = c["candidate_key"]
+            cr = cand_rows.get(ckey)
+            if not cr:
+                continue
+            summary_zh = cr.get("human_read_summary") or cr.get("attribution_summary") or ""
+            entry: dict[str, Any] = {
+                "agent_id": cr.get("agent_id") or "",
+                "description": cr.get("description") or ckey,
+                "status": cr.get("status"),
+                "is_gold": bool(cr.get("is_gold")),
+                "max_severity": cr.get("max_severity"),
+                "problem_count": int(cr.get("problem_count") or 0),
+                "summary_zh": summary_zh,
+                "problems": [
+                    {
+                        "severity": p.get("severity"),
+                        "label": p.get("label"),
+                        "cluster_code": p.get("cluster_code") or p.get("cluster_path"),
+                        "cluster_name": p.get("cluster_name") or "",
+                    }
+                    for p in (cr.get("problems") or [])
+                ],
+            }
+            if include_answer:
+                entry["answer"] = cr.get("answer")
+            cand_view[ckey] = entry
+
+        diff_val: str | None = None
+        if baseline_key and primary_target_key and baseline_key in cand_rows and primary_target_key in cand_rows:
+            diff_val = _compare_case_outcome(cand_rows[baseline_key], cand_rows[primary_target_key])
+
+        items.append(
+            {
+                "case_key": ck,
+                "eq_index": int(t.get("eq_index") or 0),
+                "question": t.get("question") or "",
+                "task": t.get("task") or "",
+                "sub_task": t.get("subtask") or "",
+                "turn_type": t.get("turn") or "single",
+                "bench_severity": t.get("bench_severity") or "",
+                "source_origin": t.get("source_origin") or ORIGIN_BENCH,
+                "diff": diff_val,
+                "candidates": cand_view,
+            }
+        )
+
+    return {
+        "view": "by_case",
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "has_more": offset + len(items) < total,
+        "items": items,
+    }
 
 
 def build_progress_payload(
@@ -275,6 +521,9 @@ def build_progress_payload(
             pass
 
     out = dict(run)
+    extra_obj = run.get("extra") if isinstance(run.get("extra"), dict) else {}
+    out["eval_type"] = str(run.get("eval_type") or extra_obj.get("eval_type") or "rsi")
+    out["sampling"] = dict(run.get("sampling") or extra_obj.get("sampling") or {})
     out["queue"] = {
         "queue_position": queue_position if status == "queued" else 0,
         "queued_ahead": queued_ahead if status == "queued" else 0,
@@ -305,6 +554,7 @@ def build_progress_payload(
     }
     out["inference"] = inference_obj
     out["candidates"] = cand_progress
+    out["summary"] = _build_embedded_summary(candidates, by_cand, status in TERMINAL_RUN_STATUSES)
     out["latest_seq"] = latest_seq
     return out
 
@@ -317,11 +567,31 @@ class RunStore:
         *,
         bench_key: str | None = None,
         model: str | None = None,
-        count: int | None = None,
+        filters: dict[str, Any] | None = None,
+        ratio: float | None = None,
+        seed: str | None = None,
         extra_traces: list[dict[str, str]] | None = None,
         dedupe: bool = True,
         ignore_missing: bool = False,
     ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        raise NotImplementedError
+
+    def count_matching_bench_targets(
+        self,
+        *,
+        bench_key: str | None = None,
+        model: str | None = None,
+        filters: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        raise NotImplementedError
+
+    def get_filter_options(
+        self,
+        *,
+        bench_key: str | None = None,
+        model: str | None = None,
+        allowed_eval_types: tuple[str, ...] = DEFAULT_ALLOWED_EVAL_TYPES,
+    ) -> dict[str, Any]:
         raise NotImplementedError
 
     def resolve_bench_model(self, bench_key: str) -> str:
@@ -356,6 +626,7 @@ class RunStore:
         self,
         *,
         model: str | None = None,
+        eval_type: str | None = None,
         bench_key: str | None = None,
         status: str | None = None,
         agent_id: str | None = None,
@@ -377,6 +648,7 @@ class RunStore:
         actual_count: int | None = None,
         finished_at: str | None = None,
         runtime_patch: dict[str, Any] | None = None,
+        extra_patch: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         raise NotImplementedError
 
@@ -504,6 +776,8 @@ class RunStore:
         source_origin: str | None = None,
         only_ready: bool = True,
         paired_only: bool = False,
+        view: str = "flat",
+        include_answer: bool = False,
         limit: int = 50,
         offset: int = 0,
     ) -> dict[str, Any]:
@@ -614,10 +888,12 @@ class PgRunStore(RunStore):
             "run_id": str(row["round_key"]),
             "idempotency_key": row.get("idempotency_key"),
             "model": str(row["model"]),
+            "eval_type": str(row.get("eval_type") or extra.get("eval_type") or "rsi"),
             "version_tag": str(row.get("version_tag") or ""),
             "title": row.get("title"),
             "bench_id": int(row["bench_id"]) if row.get("bench_id") is not None else None,
             "bench_key": extra.get("bench_key"),
+            "sampling": dict(extra.get("sampling") or {}),
             "requested_count": int(row["requested_count"]) if row.get("requested_count") is not None else None,
             "actual_count": int(row.get("actual_count") or 0),
             "status": str(row["status"]),
@@ -849,17 +1125,180 @@ class PgRunStore(RunStore):
                     updated += 1
         return {"run_id": run_id, "total_targets": total, "updated": updated, "with_history": with_history}
 
+    def _resolve_bench_row(
+        self,
+        conn,
+        *,
+        bench_key: str | None,
+        model: str,
+        prefer_pool: bool = True,
+    ) -> tuple[dict[str, Any], str]:
+        if bench_key:
+            bset = conn.execute(
+                """
+                SELECT bench_id, bench_key, model, bench_type, tier_size, actual_count
+                FROM public.bench_sets
+                WHERE bench_key = %s
+                """,
+                (str(bench_key).strip(),),
+            ).fetchone()
+            if not bset:
+                raise FileNotFoundError(f"PG bench_sets 中未找到 bench_key={bench_key!r}")
+            return dict(bset), str(bset["model"])
+
+        resolved_model = (model or "").strip() or "aime_expert"
+        bset = None
+        if prefer_pool:
+            bset = conn.execute(
+                """
+                SELECT bench_id, bench_key, model, bench_type, tier_size, actual_count
+                FROM public.bench_sets
+                WHERE product = %s AND model = %s AND bench_type = 'pool'
+                ORDER BY bench_id DESC
+                LIMIT 1
+                """,
+                (self.pg_cfg.product, resolved_model),
+            ).fetchone()
+        if not bset:
+            bset = conn.execute(
+                """
+                SELECT bench_id, bench_key, model, bench_type, tier_size, actual_count
+                FROM public.bench_sets
+                WHERE product = %s AND model = %s AND bench_type = 'tier'
+                ORDER BY tier_size DESC NULLS LAST, bench_id DESC
+                LIMIT 1
+                """,
+                (self.pg_cfg.product, resolved_model),
+            ).fetchone()
+        if not bset:
+            raise FileNotFoundError(f"PG bench_sets 中未找到模型 {resolved_model!r} 的可用题池（pool/tier）")
+        return dict(bset), str(bset["model"])
+
+    def _fetch_bench_rows(self, conn, *, bench_id: int, resolved_model: str) -> list[dict[str, Any]]:
+        rows = conn.execute(
+            """
+            SELECT COALESCE(i.input_id, bi.input_id) AS input_id,
+                   bi.trace_id,
+                   COALESCE(i.session_id, bi.session_id) AS session_id,
+                   bi.rank, bi.turn_type,
+                   COALESCE(i.session_round, bi.session_round, 1) AS session_round,
+                   COALESCE(o.max_severity, bi.severity) AS severity,
+                   COALESCE(NULLIF(i.question_text, ''), bi.question_text) AS question_text,
+                   bi.primary_cluster, bi.extra,
+                   i.model AS input_model,
+                   i.user_id, i.request_time, i.turn_index, i.task_category, i.subtask_category,
+                   pf.rel_path AS in_path, i.input_offset, i.input_len
+            FROM public.bench_items bi
+            LEFT JOIN LATERAL (
+                SELECT ei.*
+                FROM public.eval_inputs ei
+                WHERE ei.product = %s AND NOT ei.is_deleted
+                  AND ((bi.input_id IS NOT NULL AND ei.input_id = bi.input_id)
+                       OR (ei.model = %s AND ei.trace_id = bi.trace_id))
+                ORDER BY (ei.input_id = bi.input_id) DESC NULLS LAST, ei.input_id DESC
+                LIMIT 1
+            ) i ON TRUE
+            LEFT JOIN public.eval_outputs o ON o.input_id = i.input_id AND o.is_latest = TRUE
+            LEFT JOIN public.pack_files pf ON pf.file_id = i.input_file_id
+            WHERE bi.bench_id = %s
+            ORDER BY bi.rank ASC, bi.bench_item_id ASC
+            """,
+            (self.pg_cfg.product, resolved_model, bench_id),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def count_matching_bench_targets(
+        self,
+        *,
+        bench_key: str | None = None,
+        model: str | None = None,
+        filters: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        resolved_model = (model or "").strip() or "aime_expert"
+        with self.dc.db.connection() as conn:
+            bset, resolved_model = self._resolve_bench_row(
+                conn, bench_key=bench_key, model=resolved_model, prefer_pool=True
+            )
+            rows = self._fetch_bench_rows(conn, bench_id=int(bset["bench_id"]), resolved_model=resolved_model)
+        matched = [r for r in rows if matches_filters(r, filters)]
+        return {
+            "bench_id": int(bset["bench_id"]),
+            "bench_key": str(bset["bench_key"]),
+            "model": resolved_model,
+            "bench_total": len(rows),
+            "filtered_total": len(matched),
+        }
+
+    def get_filter_options(
+        self,
+        *,
+        bench_key: str | None = None,
+        model: str | None = None,
+        allowed_eval_types: tuple[str, ...] = DEFAULT_ALLOWED_EVAL_TYPES,
+    ) -> dict[str, Any]:
+        resolved_model = (model or "").strip() or "aime_expert"
+        with self.dc.db.connection() as conn:
+            bset, resolved_model = self._resolve_bench_row(
+                conn, bench_key=bench_key, model=resolved_model, prefer_pool=True
+            )
+            rows = self._fetch_bench_rows(conn, bench_id=int(bset["bench_id"]), resolved_model=resolved_model)
+
+        task_counts: Counter[str] = Counter()
+        sub_counts: dict[str, Counter[str]] = {}
+        sev_counts: dict[str, int] = {s: 0 for s in SEVERITY_ORDER}
+        turn_counts: dict[str, int] = {"single": 0, "multi": 0}
+        for r in rows:
+            task = str(r.get("task_category") or "").strip()
+            sub = str(r.get("subtask_category") or "").strip()
+            if task:
+                task_counts[task] += 1
+                if sub:
+                    sub_counts.setdefault(task, Counter())[sub] += 1
+            sev = str(r.get("severity") or "").strip().upper()
+            if sev in sev_counts:
+                sev_counts[sev] += 1
+            raw_turn = str(r.get("turn_type") or "").strip().lower()
+            tidx = int(r.get("turn_index") or 0)
+            sround = int(r.get("session_round") or 1)
+            eff_turn = "multi" if (raw_turn == "multi" or tidx > 1 or sround > 1) else "single"
+            turn_counts[eff_turn] += 1
+
+        categories = [
+            {
+                "task": task,
+                "count": int(cnt),
+                "sub_tasks": [
+                    {"sub_task": sub, "count": int(scnt)}
+                    for sub, scnt in sorted(sub_counts.get(task, Counter()).items(), key=lambda kv: (-kv[1], kv[0]))
+                ],
+            }
+            for task, cnt in sorted(task_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+        ]
+        return {
+            "bench_key": str(bset["bench_key"]),
+            "model": resolved_model,
+            "total": len(rows),
+            "categories": categories,
+            "severities": sev_counts,
+            "turn_types": turn_counts,
+            "enums": build_enum_catalog(allowed_eval_types),
+        }
+
     def sample_bench_targets(
         self,
         *,
         bench_key: str | None = None,
         model: str | None = None,
-        count: int | None = None,
+        filters: dict[str, Any] | None = None,
+        ratio: float | None = None,
+        seed: str | None = None,
         extra_traces: list[dict[str, str]] | None = None,
         dedupe: bool = True,
         ignore_missing: bool = False,
     ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         norm_extra = normalize_extra_traces(extra_traces) if extra_traces else []
+        eff_filters = filters if isinstance(filters, dict) else {}
+        eff_ratio = 1.0 if ratio is None else float(ratio)
 
         targets: list[dict[str, Any]] = []
         by_trace_id: dict[str, dict[str, Any]] = {}
@@ -868,81 +1307,22 @@ class PgRunStore(RunStore):
         missing_tids: list[str] = []
         overlap_count = 0
         extra_added = 0
+        bench_total = 0
+        filtered_total = 0
 
         with self.dc.db.connection() as conn:
-            should_sample_bench = bool(bench_key) or (count is not None and count > 0)
+            should_sample_bench = bool(bench_key) or bool(eff_filters)
             if should_sample_bench:
-                if bench_key:
-                    bset = conn.execute(
-                        """
-                        SELECT bench_id, bench_key, model, tier_size, actual_count
-                        FROM public.bench_sets
-                        WHERE bench_key = %s
-                        """,
-                        (str(bench_key).strip(),),
-                    ).fetchone()
-                    if not bset:
-                        raise FileNotFoundError(f"PG bench_sets 中未找到 bench_key={bench_key!r}")
-                    resolved_model = str(bset["model"])
-                    fetch_limit = int(count) if (count is not None and count > 0) else int(bset["actual_count"] or 100000)
-                else:
-                    target_n = max(1, int(count or 1))
-                    bset = conn.execute(
-                        """
-                        SELECT bench_id, bench_key, model, tier_size, actual_count
-                        FROM public.bench_sets
-                        WHERE product = %s AND model = %s AND bench_type = 'tier' AND tier_size >= %s
-                        ORDER BY tier_size ASC
-                        LIMIT 1
-                        """,
-                        (self.pg_cfg.product, resolved_model, target_n),
-                    ).fetchone()
-                    if not bset:
-                        bset = conn.execute(
-                            """
-                            SELECT bench_id, bench_key, model, tier_size, actual_count
-                            FROM public.bench_sets
-                            WHERE product = %s AND model = %s AND bench_type = 'tier'
-                            ORDER BY tier_size DESC
-                            LIMIT 1
-                            """,
-                            (self.pg_cfg.product, resolved_model),
-                        ).fetchone()
-                    if not bset:
-                        raise FileNotFoundError(f"PG bench_sets 中未找到模型 {resolved_model!r} 的 tier 题集")
-                    fetch_limit = target_n
-
-                rows = conn.execute(
-                    """
-                    SELECT COALESCE(i.input_id, bi.input_id) AS input_id,
-                           bi.trace_id,
-                           COALESCE(i.session_id, bi.session_id) AS session_id,
-                           bi.rank, bi.turn_type,
-                           COALESCE(i.session_round, bi.session_round, 1) AS session_round,
-                           COALESCE(o.max_severity, bi.severity) AS severity,
-                           COALESCE(NULLIF(i.question_text, ''), bi.question_text) AS question_text,
-                           bi.primary_cluster, bi.extra,
-                           i.model AS input_model,
-                           i.user_id, i.request_time, i.turn_index, i.task_category, i.subtask_category,
-                           pf.rel_path AS in_path, i.input_offset, i.input_len
-                    FROM public.bench_items bi
-                    LEFT JOIN LATERAL (
-                        SELECT ei.*
-                        FROM public.eval_inputs ei
-                        WHERE ei.product = %s AND NOT ei.is_deleted
-                          AND ((bi.input_id IS NOT NULL AND ei.input_id = bi.input_id)
-                               OR (ei.model = %s AND ei.trace_id = bi.trace_id))
-                        ORDER BY (ei.input_id = bi.input_id) DESC NULLS LAST, ei.input_id DESC
-                        LIMIT 1
-                    ) i ON TRUE
-                    LEFT JOIN public.eval_outputs o ON o.input_id = i.input_id AND o.is_latest = TRUE
-                    LEFT JOIN public.pack_files pf ON pf.file_id = i.input_file_id
-                    WHERE bi.bench_id = %s
-                    ORDER BY bi.rank ASC, bi.bench_item_id ASC
-                    LIMIT %s
-                    """,
-                    (self.pg_cfg.product, resolved_model, bset["bench_id"], fetch_limit),
-                ).fetchall()
+                bset, resolved_model = self._resolve_bench_row(
+                    conn, bench_key=bench_key, model=resolved_model, prefer_pool=True
+                )
+                all_rows = self._fetch_bench_rows(
+                    conn, bench_id=int(bset["bench_id"]), resolved_model=resolved_model
+                )
+                bench_total = len(all_rows)
+                matched_rows = [r for r in all_rows if matches_filters(r, eff_filters)]
+                filtered_total = len(matched_rows)
+                rows = deterministic_sample(matched_rows, ratio=eff_ratio, seed=seed)
 
                 for r in rows:
                     idx = len(targets) + 1
@@ -1118,7 +1498,11 @@ class PgRunStore(RunStore):
             "bench_id": int(bset["bench_id"]) if bset else None,
             "bench_key": str(bset["bench_key"]) if bset else None,
             "model": resolved_model,
-            "requested_count": count,
+            "filters": eff_filters,
+            "ratio": eff_ratio if bset else None,
+            "seed": seed,
+            "bench_total": bench_total,
+            "filtered_total": filtered_total,
             "bench_count": bench_count,
             "extra_added_count": extra_added,
             "overlap_count": overlap_count,
@@ -1347,8 +1731,12 @@ class PgRunStore(RunStore):
     def create_run(self, spec: dict[str, Any]) -> tuple[dict[str, Any], bool]:
         idem = self._clean_str(spec.get("idempotency_key"))
         round_key = str(spec["run_id"]).strip()
+        eval_type = str(spec.get("eval_type") or "internal_eval").strip().lower()
+        sampling_spec = dict(spec.get("sampling") or {})
         extra = {
+            "eval_type": eval_type,
             "bench_key": spec.get("bench_key"),
+            "sampling": sampling_spec,
             "extra_traces": spec.get("extra_traces") or [],
             "dedupe_extra_traces": bool(spec.get("dedupe_extra_traces", True)),
             "ignore_missing_extra_traces": bool(spec.get("ignore_missing_extra_traces", False)),
@@ -1368,10 +1756,10 @@ class PgRunStore(RunStore):
             rrow = conn.execute(
                 """
                 INSERT INTO public.ab_rounds(
-                    round_key, idempotency_key, product, model, version_tag, released_at, title,
+                    round_key, idempotency_key, product, model, eval_type, version_tag, released_at, title,
                     requested_count, actual_count, status, stage, extra
                 )
-                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,0,'queued','queued',%s)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,0,'queued','queued',%s)
                 RETURNING *
                 """,
                 (
@@ -1379,6 +1767,7 @@ class PgRunStore(RunStore):
                     idem,
                     self.pg_cfg.product,
                     str(spec["model"]),
+                    eval_type,
                     str(spec.get("version_tag") or round_key),
                     date.today(),
                     self._clean_str(spec.get("title")),
@@ -1422,8 +1811,9 @@ class PgRunStore(RunStore):
                     self._Jsonb(
                         {
                             "model": spec["model"],
+                            "eval_type": eval_type,
                             "bench_key": spec.get("bench_key"),
-                            "requested_count": spec.get("requested_count"),
+                            "sampling": sampling_spec,
                             "candidates": [c["candidate_key"] for c in spec["candidates"]],
                         }
                     ),
@@ -1447,6 +1837,7 @@ class PgRunStore(RunStore):
         self,
         *,
         model: str | None = None,
+        eval_type: str | None = None,
         bench_key: str | None = None,
         status: str | None = None,
         agent_id: str | None = None,
@@ -1458,6 +1849,9 @@ class PgRunStore(RunStore):
         if model:
             clauses.append("r.model = %s")
             params.append(model.strip())
+        if eval_type:
+            clauses.append("r.eval_type = %s")
+            params.append(eval_type.strip().lower())
         if bench_key:
             clauses.append("r.extra->>'bench_key' = %s")
             params.append(bench_key.strip())
@@ -1502,12 +1896,15 @@ class PgRunStore(RunStore):
         actual_count: int | None = None,
         finished_at: str | None = None,
         runtime_patch: dict[str, Any] | None = None,
+        extra_patch: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         with self.dc.db.transaction() as conn:
             row = conn.execute("SELECT * FROM public.ab_rounds WHERE round_key = %s FOR UPDATE", (run_id,)).fetchone()
             if not row:
                 return None
             extra = dict(row["extra"]) if isinstance(row["extra"], dict) else {}
+            if extra_patch:
+                extra.update(extra_patch)
             if runtime_patch:
                 rt = dict(extra.get("runtime")) if isinstance(extra.get("runtime"), dict) else {}
                 rt.update(runtime_patch)
@@ -1969,13 +2366,14 @@ class PgRunStore(RunStore):
 
         with self._blob_lock, self.dc.db.transaction() as conn:
             rrow = conn.execute(
-                "SELECT round_id, model, released_at FROM public.ab_rounds WHERE round_key = %s FOR UPDATE",
+                "SELECT round_id, model, eval_type, released_at FROM public.ab_rounds WHERE round_key = %s FOR UPDATE",
                 (run_id,),
             ).fetchone()
             if not rrow:
                 raise KeyError(run_id)
             round_id = int(rrow["round_id"])
             model = str(rrow["model"])
+            eval_type = str(rrow.get("eval_type") or "rsi")
             yr = rrow["released_at"].strftime("%Y") if isinstance(rrow["released_at"], date) else date.today().strftime("%Y")
 
             crow = conn.execute(
@@ -2026,7 +2424,7 @@ class PgRunStore(RunStore):
                         fr, rlen = self._compress_record_line(rec_to_write, level=self.pg_cfg.zstd_level)
                         to_pack.append((idx, fr, rlen))
                 if to_pack:
-                    rel_path = self._ab_candidate_rel_path(model, yr, run_id, candidate_key, kind)
+                    rel_path = self._ab_candidate_rel_path(model, yr, run_id, candidate_key, kind, eval_type=eval_type)
                     pf = conn.execute(
                         """
                         INSERT INTO public.pack_files(domain, kind, model, rel_path, status)
@@ -2211,13 +2609,14 @@ class PgRunStore(RunStore):
         updated_cases = 0
         with self.dc.db.transaction() as conn:
             rrow = conn.execute(
-                "SELECT round_id, model, released_at FROM public.ab_rounds WHERE round_key = %s FOR UPDATE",
+                "SELECT round_id, model, eval_type, released_at FROM public.ab_rounds WHERE round_key = %s FOR UPDATE",
                 (run_id,),
             ).fetchone()
             if not rrow:
                 return {"updated": 0, "latest_seq": 0}
             round_id = int(rrow["round_id"])
             model = str(rrow["model"])
+            eval_type = str(rrow.get("eval_type") or "rsi")
             yr = rrow["released_at"].strftime("%Y") if isinstance(rrow["released_at"], date) else date.today().strftime("%Y")
             crow = conn.execute(
                 "SELECT candidate_id FROM public.ab_candidates WHERE round_id = %s AND candidate_key = %s",
@@ -2228,7 +2627,7 @@ class PgRunStore(RunStore):
             candidate_id = int(crow["candidate_id"])
 
             if tree_dir and tree_dir.is_dir():
-                rel_dir = f"ab_test/{model}/{yr}/{run_id}/{candidate_key}/cluster_tree"
+                rel_dir = f"ab_test/{model}/{eval_type}/{yr}/{run_id}/{candidate_key}/cluster_tree"
                 dst_dir = self.pg_cfg.data_root / rel_dir
                 dst_dir.mkdir(parents=True, exist_ok=True)
                 for fn in CLUSTER_DELIVERABLES:
@@ -2583,6 +2982,46 @@ class PgRunStore(RunStore):
             queued_ahead=q_ahead,
         )
 
+    def _load_answers_for_cases(self, run_id: str, case_pairs: list[tuple[str, str]]) -> dict[tuple[str, str], str | None]:
+        """Batch-read final assistant answer text from Zstd input packs for selected (candidate_key, case_key) pairs."""
+        if not case_pairs:
+            return {}
+        want = set(case_pairs)
+        out: dict[tuple[str, str], str | None] = {}
+        with self.dc.db.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT c.candidate_key, t.case_key,
+                       COALESCE(pf1.rel_path, pf2.rel_path) AS in_path,
+                       COALESCE(cc.input_offset, ei.input_offset) AS in_offset,
+                       COALESCE(cc.input_len, ei.input_len) AS in_len
+                FROM public.ab_candidate_cases cc
+                JOIN public.ab_rounds r ON r.round_id = cc.round_id
+                JOIN public.ab_candidates c ON c.candidate_id = cc.candidate_id
+                JOIN public.ab_targets t ON t.target_id = cc.target_id
+                LEFT JOIN public.pack_files pf1 ON pf1.file_id = cc.input_file_id
+                LEFT JOIN public.eval_inputs ei ON ei.input_id = cc.linked_input_id
+                LEFT JOIN public.pack_files pf2 ON pf2.file_id = ei.input_file_id
+                WHERE r.round_key = %s
+                """,
+                (run_id,),
+            ).fetchall()
+        for r in rows:
+            key = (str(r["candidate_key"]), str(r["case_key"]))
+            if key not in want:
+                continue
+            in_path = r.get("in_path")
+            in_len = r.get("in_len")
+            if in_path and in_len:
+                try:
+                    rec = self._pread_json(self.pg_cfg.data_root / str(in_path), int(r.get("in_offset") or 0), int(in_len))
+                    out[key] = extract_final_answer(rec)
+                except Exception:
+                    out[key] = None
+            else:
+                out[key] = None
+        return out
+
     def query_results(
         self,
         run_id: str,
@@ -2594,12 +3033,15 @@ class PgRunStore(RunStore):
         source_origin: str | None = None,
         only_ready: bool = True,
         paired_only: bool = False,
+        view: str = "flat",
+        include_answer: bool = False,
         limit: int = 50,
         offset: int = 0,
     ) -> dict[str, Any]:
         run = self.get_run(run_id) or {}
         ready_statuses = {"ready", "evaluated"} if run.get("status") in TERMINAL_RUN_STATUSES else {"ready"}
-        cands = {c["candidate_key"]: c for c in self.get_candidates(run_id)}
+        cand_list = self.get_candidates(run_id)
+        cands = {c["candidate_key"]: c for c in cand_list}
         targets = {t["case_key"]: t for t in self.get_targets(run_id)}
         all_cases = self.get_candidate_cases(run_id)
 
@@ -2643,11 +3085,43 @@ class PgRunStore(RunStore):
                     "source_origin": t.get("source_origin") or ORIGIN_BENCH,
                     "task": t.get("task") or "",
                     "subtask": t.get("subtask") or "",
+                    "sub_task": t.get("subtask") or "",
+                    "turn_type": t.get("turn") or "single",
+                    "bench_severity": t.get("bench_severity") or "",
                 }
             )
+
+        if view == "by_case":
+            res = _format_by_case_results(
+                filtered_flat=filtered,
+                candidates=cand_list,
+                targets_by_key=targets,
+                include_answer=include_answer,
+                offset=offset,
+                limit=limit,
+            )
+            if include_answer and res["items"]:
+                pairs = [
+                    (ckey, it["case_key"])
+                    for it in res["items"]
+                    for ckey in it["candidates"].keys()
+                ]
+                ans_map = self._load_answers_for_cases(run_id, pairs)
+                for it in res["items"]:
+                    for ckey, cobj in it["candidates"].items():
+                        cobj["answer"] = ans_map.get((ckey, it["case_key"]))
+            return res
+
         total = len(filtered)
         page = filtered[offset : offset + limit]
+        if include_answer and page:
+            ans_map = self._load_answers_for_cases(
+                run_id, [(it["candidate_key"], it["case_key"]) for it in page]
+            )
+            for it in page:
+                it["answer"] = ans_map.get((it["candidate_key"], it["case_key"]))
         return {
+            "view": "flat",
             "total": total,
             "limit": limit,
             "offset": offset,
@@ -2765,45 +3239,147 @@ class InMemoryRunStore(RunStore):
                         known.add(str(it["trace_id"]))
         return [it["trace_id"] for it in norm if it.get("trace_id") and it["trace_id"] not in known]
 
+    def _resolve_mem_bench(
+        self,
+        *,
+        bench_key: str | None,
+        model: str,
+        prefer_pool: bool = True,
+    ) -> tuple[dict[str, Any], str]:
+        if bench_key:
+            bset = self._benches.get(bench_key)
+            if not bset:
+                raise FileNotFoundError(f"PG bench_sets 中未找到 bench_key={bench_key!r}")
+            return bset, str(bset["model"])
+        resolved_model = (model or "").strip() or "aime_expert"
+        if prefer_pool:
+            pools = [b for b in self._benches.values() if b["model"] == resolved_model and b.get("bench_type") == "pool"]
+            if pools:
+                return pools[-1], resolved_model
+        tiers = sorted(
+            [b for b in self._benches.values() if b["model"] == resolved_model and b.get("bench_type") == "tier"],
+            key=lambda x: -(x.get("tier_size") or len(x.get("items") or [])),
+        )
+        if tiers:
+            return tiers[0], resolved_model
+        any_b = [b for b in self._benches.values() if b["model"] == resolved_model]
+        if any_b:
+            return any_b[-1], resolved_model
+        raise FileNotFoundError(f"PG bench_sets 中未找到模型 {resolved_model!r} 的可用题池（pool/tier）")
+
+    def count_matching_bench_targets(
+        self,
+        *,
+        bench_key: str | None = None,
+        model: str | None = None,
+        filters: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        resolved_model = (model or "").strip() or "aime_expert"
+        with self._lock:
+            bset, resolved_model = self._resolve_mem_bench(bench_key=bench_key, model=resolved_model, prefer_pool=True)
+            rows = list(bset["items"])
+        matched = [r for r in rows if matches_filters(r, filters)]
+        return {
+            "bench_id": bset["bench_id"],
+            "bench_key": bset["bench_key"],
+            "model": resolved_model,
+            "bench_total": len(rows),
+            "filtered_total": len(matched),
+        }
+
+    def get_filter_options(
+        self,
+        *,
+        bench_key: str | None = None,
+        model: str | None = None,
+        allowed_eval_types: tuple[str, ...] = DEFAULT_ALLOWED_EVAL_TYPES,
+    ) -> dict[str, Any]:
+        resolved_model = (model or "").strip() or "aime_expert"
+        with self._lock:
+            bset, resolved_model = self._resolve_mem_bench(bench_key=bench_key, model=resolved_model, prefer_pool=True)
+            rows = list(bset["items"])
+
+        task_counts: Counter[str] = Counter()
+        sub_counts: dict[str, Counter[str]] = {}
+        sev_counts: dict[str, int] = {s: 0 for s in SEVERITY_ORDER}
+        turn_counts: dict[str, int] = {"single": 0, "multi": 0}
+        for r in rows:
+            task = str(r.get("task") or r.get("task_category") or "").strip()
+            sub = str(r.get("subtask") or r.get("sub_task") or r.get("subtask_category") or "").strip()
+            if task:
+                task_counts[task] += 1
+                if sub:
+                    sub_counts.setdefault(task, Counter())[sub] += 1
+            sev = str(r.get("severity") or r.get("bench_severity") or "").strip().upper()
+            if sev in sev_counts:
+                sev_counts[sev] += 1
+            raw_turn = str(r.get("turn") or r.get("turn_type") or "").strip().lower()
+            tidx = int(r.get("turn_index") or 0)
+            sround = int(r.get("session_round") or 1)
+            eff_turn = "multi" if (raw_turn == "multi" or tidx > 1 or sround > 1) else "single"
+            turn_counts[eff_turn] += 1
+
+        categories = [
+            {
+                "task": task,
+                "count": int(cnt),
+                "sub_tasks": [
+                    {"sub_task": sub, "count": int(scnt)}
+                    for sub, scnt in sorted(sub_counts.get(task, Counter()).items(), key=lambda kv: (-kv[1], kv[0]))
+                ],
+            }
+            for task, cnt in sorted(task_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+        ]
+        return {
+            "bench_key": bset["bench_key"],
+            "model": resolved_model,
+            "total": len(rows),
+            "categories": categories,
+            "severities": sev_counts,
+            "turn_types": turn_counts,
+            "enums": build_enum_catalog(allowed_eval_types),
+        }
+
     def sample_bench_targets(
         self,
         *,
         bench_key: str | None = None,
         model: str | None = None,
-        count: int | None = None,
+        filters: dict[str, Any] | None = None,
+        ratio: float | None = None,
+        seed: str | None = None,
         extra_traces: list[dict[str, str]] | None = None,
         dedupe: bool = True,
         ignore_missing: bool = False,
     ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         norm_extra = normalize_extra_traces(extra_traces) if extra_traces else []
+        eff_filters = filters if isinstance(filters, dict) else {}
+        eff_ratio = 1.0 if ratio is None else float(ratio)
         with self._lock:
             bset = None
             resolved_model = (model or "").strip() or "aime_expert"
             targets: list[dict[str, Any]] = []
             by_tid: dict[str, dict[str, Any]] = {}
+            bench_total = 0
+            filtered_total = 0
 
-            if bench_key or (count is not None and count > 0):
-                if bench_key:
-                    bset = self._benches.get(bench_key)
-                    if not bset:
-                        raise FileNotFoundError(f"PG bench_sets 中未找到 bench_key={bench_key!r}")
-                    resolved_model = str(bset["model"])
-                    fetch_limit = int(count) if (count is not None and count > 0) else len(bset["items"])
-                else:
-                    target_n = max(1, int(count or 1))
-                    cands = [
-                        b for b in self._benches.values()
-                        if b["model"] == resolved_model and b["bench_type"] == "tier"
-                    ]
-                    ge = sorted([b for b in cands if (b["tier_size"] or 0) >= target_n], key=lambda x: x["tier_size"] or 0)
-                    bset = ge[0] if ge else (sorted(cands, key=lambda x: -(x["tier_size"] or 0))[0] if cands else None)
-                    if not bset:
-                        raise FileNotFoundError(f"PG bench_sets 中未找到模型 {resolved_model!r} 的 tier 题集")
-                    fetch_limit = target_n
+            if bench_key or eff_filters:
+                bset, resolved_model = self._resolve_mem_bench(
+                    bench_key=bench_key, model=resolved_model, prefer_pool=True
+                )
+                all_items = list(bset["items"])
+                bench_total = len(all_items)
+                matched_items = [r for r in all_items if matches_filters(r, eff_filters)]
+                filtered_total = len(matched_items)
+                sampled_items = deterministic_sample(matched_items, ratio=eff_ratio, seed=seed)
 
-                for r in bset["items"][:fetch_limit]:
+                for r in sampled_items:
                     idx = len(targets) + 1
                     tid = str(r.get("trace_id") or "")
+                    raw_turn = str(r.get("turn") or r.get("turn_type") or "").strip().lower()
+                    tidx = int(r.get("turn_index") or 0)
+                    sround = int(r.get("session_round") or 1)
+                    eff_turn = "multi" if (raw_turn == "multi" or tidx > 1 or sround > 1) else "single"
                     t = {
                         "case_key": f"eq_{idx:05d}",
                         "eq_index": idx,
@@ -2815,14 +3391,14 @@ class InMemoryRunStore(RunStore):
                         "user_id": str(r.get("user_id") or ""),
                         "model": resolved_model,
                         "question": str(r.get("question") or r.get("question_text") or ""),
-                        "turn": str(r.get("turn") or r.get("turn_type") or "single"),
-                        "session_round": int(r.get("session_round") or 1),
-                        "turn_index": int(r.get("turn_index") or 1),
+                        "turn": eff_turn,
+                        "session_round": sround,
+                        "turn_index": tidx if tidx > 0 else sround,
                         "request_time": str(r.get("request_time") or ""),
                         "bench_rank": int(r.get("rank") if r.get("rank") is not None else idx - 1),
-                        "bench_severity": str(r.get("severity") or ""),
-                        "task": str(r.get("task") or r.get("task_category") or ""),
-                        "subtask": str(r.get("subtask") or r.get("subtask_category") or ""),
+                        "bench_severity": str(r.get("severity") or r.get("bench_severity") or "").strip().upper(),
+                        "task": str(r.get("task") or r.get("task_category") or "").strip(),
+                        "subtask": str(r.get("subtask") or r.get("sub_task") or r.get("subtask_category") or "").strip(),
                         "history_messages": list(r.get("history_messages") or []),
                     }
                     targets.append(t)
@@ -2904,7 +3480,11 @@ class InMemoryRunStore(RunStore):
             "bench_id": bset["bench_id"] if bset else None,
             "bench_key": bset["bench_key"] if bset else None,
             "model": resolved_model,
-            "requested_count": count,
+            "filters": eff_filters,
+            "ratio": eff_ratio if bset else None,
+            "seed": seed,
+            "bench_total": bench_total,
+            "filtered_total": filtered_total,
             "bench_count": bench_count,
             "extra_added_count": extra_added,
             "overlap_count": overlap,
@@ -2968,8 +3548,12 @@ class InMemoryRunStore(RunStore):
                 "inference": {},
                 "task_manager": {},
             }
+            eval_type = str(spec.get("eval_type") or "internal_eval").strip().lower()
+            sampling_spec = dict(spec.get("sampling") or {})
             extra = {
+                "eval_type": eval_type,
                 "bench_key": spec.get("bench_key"),
+                "sampling": sampling_spec,
                 "extra_traces": spec.get("extra_traces") or [],
                 "dedupe_extra_traces": bool(spec.get("dedupe_extra_traces", True)),
                 "ignore_missing_extra_traces": bool(spec.get("ignore_missing_extra_traces", False)),
@@ -2980,10 +3564,12 @@ class InMemoryRunStore(RunStore):
                 "run_id": run_id,
                 "idempotency_key": idem,
                 "model": str(spec["model"]),
+                "eval_type": eval_type,
                 "version_tag": str(spec.get("version_tag") or run_id),
                 "title": spec.get("title"),
                 "bench_id": None,
                 "bench_key": spec.get("bench_key"),
+                "sampling": sampling_spec,
                 "requested_count": spec.get("requested_count"),
                 "actual_count": 0,
                 "status": "queued",
@@ -3045,6 +3631,7 @@ class InMemoryRunStore(RunStore):
         self,
         *,
         model: str | None = None,
+        eval_type: str | None = None,
         bench_key: str | None = None,
         status: str | None = None,
         agent_id: str | None = None,
@@ -3056,6 +3643,8 @@ class InMemoryRunStore(RunStore):
             for rid in reversed(self._run_order):
                 r = self._runs[rid]
                 if model and r["model"] != model:
+                    continue
+                if eval_type and str(r.get("eval_type") or "rsi").lower() != eval_type.strip().lower():
                     continue
                 if bench_key and r.get("bench_key") != bench_key:
                     continue
@@ -3081,6 +3670,7 @@ class InMemoryRunStore(RunStore):
         actual_count: int | None = None,
         finished_at: str | None = None,
         runtime_patch: dict[str, Any] | None = None,
+        extra_patch: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         with self._lock:
             r = self._runs.get(run_id)
@@ -3096,6 +3686,12 @@ class InMemoryRunStore(RunStore):
                 r["actual_count"] = actual_count
             if finished_at is not None:
                 r["finished_at"] = finished_at
+            if extra_patch:
+                r["extra"].update(extra_patch)
+                if "sampling" in extra_patch and isinstance(extra_patch["sampling"], dict):
+                    r["sampling"] = dict(extra_patch["sampling"])
+                if "bench_key" in extra_patch:
+                    r["bench_key"] = extra_patch["bench_key"]
             if runtime_patch:
                 rt = dict(r.get("runtime") or {})
                 rt.update(runtime_patch)
@@ -3408,6 +4004,7 @@ class InMemoryRunStore(RunStore):
                         "attribution_summary": str(c.get("attribution_summary") or ""),
                         "human_read_status": str(c.get("human_read_status") or "skipped"),
                         "human_read_summary": c.get("human_read_summary"),
+                        "answer_text": c.get("answer_text") or extract_final_answer(c.get("input_record")),
                         "problems": probs,
                         "cluster_paths": paths,
                         "change_seq": seq,
@@ -3624,12 +4221,15 @@ class InMemoryRunStore(RunStore):
         source_origin: str | None = None,
         only_ready: bool = True,
         paired_only: bool = False,
+        view: str = "flat",
+        include_answer: bool = False,
         limit: int = 50,
         offset: int = 0,
     ) -> dict[str, Any]:
         run = self.get_run(run_id) or {}
         ready_statuses = {"ready", "evaluated"} if run.get("status") in TERMINAL_RUN_STATUSES else {"ready"}
-        cands = {c["candidate_key"]: c for c in self.get_candidates(run_id)}
+        cand_list = self.get_candidates(run_id)
+        cands = {c["candidate_key"]: c for c in cand_list}
         targets = {t["case_key"]: t for t in self.get_targets(run_id)}
         all_cases = self.get_candidate_cases(run_id)
 
@@ -3665,20 +4265,37 @@ class InMemoryRunStore(RunStore):
                 ):
                     continue
             cand = cands.get(c["candidate_key"]) or {}
-            filtered.append(
-                {
-                    **c,
-                    "agent_id": cand.get("agent_id") or "",
-                    "description": cand.get("description") or c["candidate_key"],
-                    "question": t.get("question") or "",
-                    "source_origin": t.get("source_origin") or ORIGIN_BENCH,
-                    "task": t.get("task") or "",
-                    "subtask": t.get("subtask") or "",
-                }
+            item = {
+                **c,
+                "agent_id": cand.get("agent_id") or "",
+                "description": cand.get("description") or c["candidate_key"],
+                "question": t.get("question") or "",
+                "source_origin": t.get("source_origin") or ORIGIN_BENCH,
+                "task": t.get("task") or "",
+                "subtask": t.get("subtask") or "",
+                "sub_task": t.get("subtask") or "",
+                "turn_type": t.get("turn") or "single",
+                "bench_severity": t.get("bench_severity") or "",
+            }
+            if include_answer:
+                item["answer"] = c.get("answer_text")
+            item.pop("answer_text", None)
+            filtered.append(item)
+
+        if view == "by_case":
+            return _format_by_case_results(
+                filtered_flat=filtered,
+                candidates=cand_list,
+                targets_by_key=targets,
+                include_answer=include_answer,
+                offset=offset,
+                limit=limit,
             )
+
         total = len(filtered)
         page = filtered[offset : offset + limit]
         return {
+            "view": "flat",
             "total": total,
             "limit": limit,
             "offset": offset,

@@ -15,13 +15,13 @@
 ├── eval_output/      # <model>/<YYYY>/<MMDD>/{attribution,compact,human_read}_part_0000.jsonl.zst
 ├── cluster_tree/     # <model>/{current -> v<ver>_<date>/, v<ver>_<date>/}
 ├── references/       # Bench 标准答案库（<YYYY>/part_0000.jsonl.zst）
-├── ab_test/          # <model>/<YYYY>/<round_key>/<candidate_key>/*.jsonl.zst
+├── ab_test/          # <model>/<eval_type>/<YYYY>/<round_key>/<candidate_key>/*.jsonl.zst
 ├── eval_eval/        # regression_case/、eval_trial/ 多帧 Zstd 分包
 ├── forecast/         # <model>/<YYYY>/<MMDD>/part_0000.jsonl.zst（预测层透传明细）
 └── .pg_backup/       # 近 3 天压缩 pg_basebackup（base/）+ 60s 压缩 WAL（wal/）
 ```
 
-## 2. 数据库对象（`public`：26 表 + 3 物化视图；迁移 `0001..0007`）
+## 2. 数据库对象（`public`：26 表 + 3 物化视图；迁移 `0001..0008`）
 
 - **公共底座（3）**：`pack_files`、`users`、`changes`（单调 `seq` + `db_epoch`，驱动 5003 `/changes`）。
 - **日常主干（4）**：`eval_inputs`（`pending|claimed|retrying|evaluated|failed|skipped` + 意图回填列）、`eval_outputs`（`is_latest` 保留重评历史）、`eval_problems`（L1–L4 + `cluster_status` 租约状态机）、`human_read_overlays`。

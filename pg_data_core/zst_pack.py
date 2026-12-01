@@ -326,8 +326,18 @@ def daily_output_rel_path(model: str, biz_day: str, kind: str, part_no: int) -> 
     return f"eval_output/{model}/{yyyy}/{mm}{dd}/{kind}_part_{part_no:04d}.jsonl.zst"
 
 
-def ab_candidate_rel_path(model: str, year: str, round_dir: str, candidate_key: str, kind: str) -> str:
-    return f"ab_test/{model}/{year}/{round_dir}/{candidate_key}/{kind}.jsonl.zst"
+def ab_candidate_rel_path(
+    model: str,
+    year: str,
+    round_dir: str,
+    candidate_key: str,
+    kind: str,
+    eval_type: str = "rsi",
+) -> str:
+    safe_eval_type = "".join(
+        ch if (ch.isalnum() or ch in "._-") else "_" for ch in (eval_type or "rsi")
+    ).strip("._-") or "rsi"
+    return f"ab_test/{model}/{safe_eval_type}/{year}/{round_dir}/{candidate_key}/{kind}.jsonl.zst"
 
 
 def reference_rel_path(year: str, part_no: int) -> str:

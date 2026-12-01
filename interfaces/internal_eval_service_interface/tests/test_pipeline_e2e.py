@@ -171,8 +171,10 @@ class TestPipelineE2E(unittest.TestCase):
         try:
             run, created = pm.submit_run(
                 {
+                    "eval_type": "internal_eval",
                     "bench_key": "aime_bench_v2",
-                    "count": 3,
+                    "ratio": 0.75,
+                    "seed": 100,
                     "extra_traces": ["src_1", "extra_tid_99"],
                     "callback_url": wh_url,
                     "candidates": [
@@ -185,10 +187,21 @@ class TestPipelineE2E(unittest.TestCase):
             self.assertTrue(created)
             prog = self._wait_terminal(self.store, run["run_id"])
             self.assertEqual(prog["status"], "succeeded")
+            self.assertEqual(prog["eval_type"], "internal_eval")
             self.assertEqual(prog["progress"]["overall_pct"], 100.0)
-            self.assertEqual(prog["progress"]["total_targets"], 4)  # 3 bench + 1 non-overlapping extra
-            self.assertEqual(prog["progress"]["ready"], 12)  # 4 targets * 3 candidates
+            self.assertIn(prog["progress"]["total_targets"], (4, 5))  # 3 sampled bench + 1..2 non-overlapping extra
+            self.assertEqual(prog["progress"]["ready"], prog["progress"]["total_targets"] * 3)
             self.assertEqual(len(prog["candidates"]), 3)
+            self.assertEqual(len(prog["summary"]["candidates"]), 3)
+            self.assertIn("vs_baseline", prog["summary"]["candidates"][1])
+
+            # Verify business-friendly by_case results view with include_answer
+            by_case = self.store.query_results(run["run_id"], view="by_case", include_answer=True, limit=20)
+            self.assertEqual(by_case["view"], "by_case")
+            self.assertEqual(by_case["total"], prog["progress"]["total_targets"])
+            first_case = by_case["items"][0]
+            self.assertIn(first_case["diff"], ("improved", "regressed", "unchanged"))
+            self.assertIn("answer", first_case["candidates"]["candidate_2"])
 
             # Verify human_read soft-degradation did NOT block eq_00001 from becoming ready
             res = self.store.query_results(run["run_id"], candidate_key="candidate_2", case_key="eq_00001")
@@ -200,7 +213,7 @@ class TestPipelineE2E(unittest.TestCase):
 
             # Incremental changes stream returns ordered positive seq
             changes = self.store.query_result_changes(run["run_id"], since_seq=0, limit=100)
-            self.assertEqual(len(changes["items"]), 12)
+            self.assertEqual(len(changes["items"]), prog["progress"]["ready"])
             self.assertGreater(changes["next_since"], 0)
 
             # Wait briefly for async webhook thread
@@ -228,9 +241,9 @@ class TestPipelineE2E(unittest.TestCase):
         pm = PipelineManager(cfg, self.store, engine=engine, collector=collector, start_worker=False)
 
         # Submit 3 runs on same day for same model -> all accepted (no 409!)
-        r1, _ = pm.submit_run({"bench_key": "aime_bench_v2", "count": 2, "agent_id": "a1", "description": "run1"})
-        r2, _ = pm.submit_run({"bench_key": "aime_bench_v2", "count": 2, "agent_id": "a2", "description": "run2"})
-        r3, _ = pm.submit_run({"bench_key": "aime_bench_v2", "count": 2, "agent_id": "a3", "description": "run3"})
+        r1, _ = pm.submit_run({"eval_type": "internal_eval", "bench_key": "aime_bench_v2", "ratio": 0.5, "seed": 1, "agent_id": "a1", "description": "run1"})
+        r2, _ = pm.submit_run({"eval_type": "internal_eval", "bench_key": "aime_bench_v2", "ratio": 0.5, "seed": 2, "agent_id": "a2", "description": "run2"})
+        r3, _ = pm.submit_run({"eval_type": "internal_eval", "bench_key": "aime_bench_v2", "ratio": 0.5, "seed": 3, "agent_id": "a3", "description": "run3"})
 
         p2 = self.store.get_run_progress(r2["run_id"])
         p3 = self.store.get_run_progress(r3["run_id"])
@@ -239,7 +252,7 @@ class TestPipelineE2E(unittest.TestCase):
 
         # 4th run exceeds 1 + 2 -> RunQueueFullError
         with self.assertRaises(RunQueueFullError):
-            pm.submit_run({"bench_key": "aime_bench_v2", "count": 2, "agent_id": "a4", "description": "run4"})
+            pm.submit_run({"eval_type": "internal_eval", "bench_key": "aime_bench_v2", "ratio": 0.5, "seed": 4, "agent_id": "a4", "description": "run4"})
 
         # Start scheduler -> all 3 execute sequentially and succeed
         pm.start()
@@ -256,7 +269,7 @@ class TestPipelineE2E(unittest.TestCase):
             env_file=Path("/nonexistent_env_file"),
         )
         pm1 = PipelineManager(cfg, self.store, engine=_FakeEngine(), collector=MockCollectorAdapter(cfg, trace_delay_sec=0.01), start_worker=False)
-        run, _ = pm1.submit_run({"bench_key": "aime_bench_v2", "count": 2, "agent_id": "a-rec", "description": "恢复测试"})
+        run, _ = pm1.submit_run({"eval_type": "internal_eval", "bench_key": "aime_bench_v2", "ratio": 0.5, "seed": 11, "agent_id": "a-rec", "description": "恢复测试"})
         # Simulate crash mid-run in waiting_inference
         self.store.update_run(run["run_id"], status="waiting_inference", stage="waiting_inference")
 
@@ -285,8 +298,10 @@ class TestPipelineE2E(unittest.TestCase):
             # 1) Create a slice-only historical round (like version_20261127_aime_expert)
             run, _ = pm.submit_run(
                 {
+                    "eval_type": "rsi",
                     "bench_key": "aime_bench_v2",
-                    "count": 3,
+                    "ratio": 0.75,
+                    "seed": 22,
                     "candidates": [
                         {
                             "candidate_key": "candidate_model_1",
@@ -364,7 +379,7 @@ class TestPipelineE2E(unittest.TestCase):
             start_worker=True,
         )
         try:
-            run, _ = pm.submit_run({"bench_key": "aime_bench_v2", "count": 2, "online": True, "description": "拒收测试"})
+            run, _ = pm.submit_run({"eval_type": "internal_eval", "bench_key": "aime_bench_v2", "ratio": 0.5, "seed": 33, "online": True, "description": "拒收测试"})
             done = self._wait_terminal(self.store, run["run_id"], timeout=8.0)
             self.assertEqual(done["status"], "completed_with_errors")
             self.assertEqual(done["progress"]["ready"], 1)
