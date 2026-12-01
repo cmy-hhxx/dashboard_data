@@ -315,15 +315,46 @@ class TestMinimalContractValidation(unittest.TestCase):
         self.assertEqual(cands[0]["agent_id"], "")
         self.assertEqual(cands[0]["source_mode"], "live")
 
+        # agent_id="online" (case-insensitive) normalizes to online=True & agent_id=""
+        for payload_in in (
+            {"eval_type": "rsi", "bench_key": "bench_custom_v1", "agent_id": "online"},
+            {"eval_type": "rsi", "bench_key": "bench_custom_v1", "agent_id": "ONLINE", "online": True},
+            {
+                "eval_type": "internal_eval",
+                "bench_key": "bench_custom_v1",
+                "candidates": [
+                    {"source_mode": "slice", "description": "历史基线", "is_baseline": True},
+                    {"agent_id": " Online ", "description": "线上新发版"},
+                ],
+            },
+        ):
+            r_on, ok_on = self.pm.submit_run(payload_in)
+            self.assertTrue(ok_on)
+            cands_on = self.store.get_candidates(r_on["run_id"])
+            live_c = next(c for c in cands_on if c["source_mode"] == "live")
+            self.assertTrue(live_c["online"])
+            self.assertEqual(live_c["agent_id"], "")
+            if not payload_in.get("candidates"):
+                self.assertEqual(live_c["description"], "线上默认模型")
+
         # Reject online=True with non-empty agent_id, slice mode, or mixed batch
         for bad in (
             {"eval_type": "rsi", "bench_key": "bench_custom_v1", "online": True, "agent_id": "a1"},
             {"eval_type": "rsi", "bench_key": "bench_custom_v1", "online": True, "source_mode": "slice"},
+            {"eval_type": "rsi", "bench_key": "bench_custom_v1", "agent_id": "online", "source_mode": "slice"},
             {
                 "eval_type": "rsi",
                 "bench_key": "bench_custom_v1",
                 "candidates": [
                     {"online": True, "description": "线上"},
+                    {"agent_id": "a1", "description": "预发"},
+                ],
+            },
+            {
+                "eval_type": "rsi",
+                "bench_key": "bench_custom_v1",
+                "candidates": [
+                    {"agent_id": "ONLINE", "description": "线上"},
                     {"agent_id": "a1", "description": "预发"},
                 ],
             },

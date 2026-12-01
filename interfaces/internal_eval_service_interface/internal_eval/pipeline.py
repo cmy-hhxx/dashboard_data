@@ -106,10 +106,13 @@ def _normalize_candidates(
 ) -> list[dict[str, Any]]:
     raw_cands = payload.get("candidates")
     if raw_cands is None:
-        # Single-candidate top-level shorthand: agent_id (or online=true) + description + optional base_url
+        # Single-candidate top-level shorthand: agent_id (or "online" / online=true) + description + optional base_url
         agent_id = str(payload.get("agent_id") or "").strip()
         source_mode = str(payload.get("source_mode") or "live").strip().lower()
         online = bool(payload.get("online", False))
+        if agent_id.lower() == "online":
+            online = True
+            agent_id = ""
         if source_mode == "live" and not agent_id and not online:
             raise ValueError("缺少必填参数 candidates（或顶层简写 agent_id / online=true）")
         raw_cands = [
@@ -144,14 +147,16 @@ def _normalize_candidates(
             raise ValueError(f"candidates[{offset}].source_mode 仅支持 {list(ALLOWED_SOURCE_MODES)}")
 
         online = bool(item.get("online", False))
+        agent_id = str(item.get("agent_id") or "").strip()
+        if agent_id.lower() == "online":
+            online = True
+            agent_id = ""
         if online and source_mode != "live":
             raise ValueError(f"candidates[{offset}] 仅 source_mode='live' 允许设置 online=true")
-
-        agent_id = str(item.get("agent_id") or "").strip()
         if online and agent_id:
             raise ValueError(f"candidates[{offset}] online=true 线上默认模型候选不可同时指定 agent_id")
         if source_mode == "live" and not agent_id and not online:
-            raise ValueError(f"candidates[{offset}] 缺少必填字段 agent_id（或设置 online=true）")
+            raise ValueError(f"candidates[{offset}] 缺少必填字段 agent_id（或设置 online=true / agent_id='online'）")
 
         raw_key = str(item.get("candidate_key") or f"{default_key_prefix}{idx}").strip()
         if not SAFE_KEY_RE.match(raw_key):
