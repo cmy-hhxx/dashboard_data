@@ -251,3 +251,14 @@ test("timelinePlotHTML renders single-candidate pass rate and in-progress badge"
   assert.match(html, /通过率 82\.0%/);
   assert.match(html, /25 问题/);
 });
+
+test("timelineModel and timelinePlotHTML still render time axis ticks when track has zero rounds", () => {
+  const fallback = [{ id: "r1", released_at: "2026-11-12" }];
+  const emptyModel = timelineModel([], 1200, fallback);
+  assert.equal(emptyModel.nodes.length, 0);
+  assert.ok(emptyModel.months.length >= 2);
+  const html = timelinePlotHTML(emptyModel, "暂无内部评估轮次");
+  assert.match(html, /class="compare-tl-axis"/);
+  assert.match(html, /class="compare-tl-tick"/);
+  assert.match(html, /暂无内部评估轮次/);
+});

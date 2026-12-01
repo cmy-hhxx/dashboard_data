@@ -595,7 +595,7 @@ export function createSampleDetail(host, ctxArg, opts = {}) {
   const S = {
     product: opts.product, prod: opts.prod, all: opts.sessions || [],
     cache: new Map(), loadSeq: 0, roundSeq: 0, D: null, sessionKey: null, session: null,
-    round: 0, trace: 0, turn: 0, cturn: 0, sessionView: false, tabPage: 0, open: new Set(), openCtx: new Set(), openCtxSub: new Set(), openHistory: false, blockPages: new Map(),
+    round: 0, trace: 0, turn: 0, cturn: 0, sessionView: false, tabPage: 0, open: new Set(), openCtx: new Set(), openCtxSub: new Set(), openHistory: false, openHistTurns: new Set(), blockPages: new Map(),
     folds: { traj: true, chain: false, ...(opts.folds || {}) }, closedAnswers: new Set(),
     active: null, bandOpen: false, traceMiss: null,
   };
@@ -715,6 +715,7 @@ async function loadSession(session, focusSlug, focusTrace, sev) {
     S.openCtx = new Set();
     S.openCtxSub = new Set();
     S.openHistory = false;
+    S.openHistTurns = new Set();
     S.blockPages = new Map();
     S.active = null;
     renderIn();
@@ -776,6 +777,7 @@ async function loadSession(session, focusSlug, focusTrace, sev) {
   S.openCtx = new Set();
   S.openCtxSub = new Set();
   S.openHistory = false;
+  S.openHistTurns = new Set();
   S.blockPages = new Map();
   S.active = null;
   renderIn();
@@ -854,6 +856,7 @@ function selectRound(i, { scroll = true } = {}) {
       S.openCtx = new Set();
       S.openCtxSub = new Set();
       S.openHistory = false;
+      S.openHistTurns = new Set();
       S.blockPages = new Map();
       S.active = null;
       syncTraceParam();
@@ -1239,23 +1242,46 @@ function historyBoxHTML(t, historyTurns) {
     });
   }
   const sevs = evSevs(evIds);
-  const itemsHTML = historyTurns.map((turn) => `
-    <div class="hist-turn" data-hist-turn="${turn.turnNo}">
-      <div class="hist-turn-meta">
+  const allTurnsOpen = historyTurns.every((turn) => S.openHistTurns.has(`${t}:${turn.turnNo}`));
+  const itemsHTML = historyTurns.map((turn) => {
+    const key = `${t}:${turn.turnNo}`;
+    const turnOpen = S.openHistTurns.has(key);
+    const turnEvIds = turn.startIdx >= 0 && turn.endIdx > turn.startIdx
+      ? (S.D?.evidence || []).reduce((acc, ev, eid) => {
+        if (ev && ev.t === t && ev.m != null && ev.m >= turn.startIdx && ev.m < turn.endIdx) acc.push(eid);
+        return acc;
+      }, [])
+      : [];
+    const turnSevs = evSevs(turnEvIds);
+    const preview = String(turn.q || "").replace(/\s+/g, " ").trim();
+    const tsHTML = turn.ts ? `<span class="hist-turn-ts num" title="${esc(turn.ts.title)}">${esc(turn.ts.label)}</span>` : "";
+    return `<div class="hist-turn${turnOpen ? " is-open" : ""}" data-hist-turn="${turn.turnNo}">
+      <button type="button" class="hist-turn-head" data-hist-turn-toggle="${key}" aria-expanded="${turnOpen}">
+        <span class="fold-caret" aria-hidden="true"></span>
         <span class="hist-turn-tag num">第 ${turn.turnNo} 轮</span>
+        ${tsHTML}
+        <span class="hist-turn-preview" title="${esc(preview)}">${esc(preview || "（空提问）")}</span>
+        <span class="evs">${turnSevs.map((s) => `<i style="--c:${sevColor(s)}" title="${s} 证据"></i>`).join("")}</span>
+        <span class="hist-turn-act">${turnOpen ? "收起" : "展开"}</span>
+      </button>
+      <div class="hist-turn-qa">
+        ${historyTurnQHTML(t, turn)}
+        ${historyTurnAHTML(t, turn)}
       </div>
-      ${historyTurnQHTML(t, turn)}
-      ${historyTurnAHTML(t, turn)}
-    </div>`).join("");
+    </div>`;
+  }).join("");
   return `<div class="hist-box${open ? " is-open" : ""}" id="${prefix}hist-${t}">
     <div class="hist-card fold-card">
-      <button type="button" class="hist-head fold-bar" data-hist-toggle aria-expanded="${open}">
-        <span class="fold-caret" aria-hidden="true"></span>
-        <span class="fold-bar-title hist-title">前 ${historyTurns.length} 轮对话上下文</span>
-        <span class="fold-bar-badge hist-badge num">${historyTurns.length} 轮 QA</span>
-        <span class="evs">${sevs.map((s) => `<i style="--c:${sevColor(s)}" title="${s} 证据"></i>`).join("")}</span>
-        <span class="fold-bar-act hist-act">${open ? "收起" : "展开"}</span>
-      </button>
+      <div class="hist-head-row">
+        <button type="button" class="hist-head fold-bar" data-hist-toggle="${t}" aria-expanded="${open}">
+          <span class="fold-caret" aria-hidden="true"></span>
+          <span class="fold-bar-title hist-title">前 ${historyTurns.length} 轮对话上下文</span>
+          <span class="fold-bar-badge hist-badge num">${historyTurns.length} 轮 QA</span>
+          <span class="evs">${sevs.map((s) => `<i style="--c:${sevColor(s)}" title="${s} 证据"></i>`).join("")}</span>
+          <span class="fold-bar-act hist-act">${open ? "收起" : "展开"}</span>
+        </button>
+        <button type="button" class="hist-all-btn" data-hist-all="${t}"${open ? "" : " hidden"}>${allTurnsOpen ? "全部折叠" : "全部展开"}</button>
+      </div>
       <div class="hist-body"><div class="hist-list">${itemsHTML}</div></div>
     </div>
   </div>`;
@@ -1720,14 +1746,71 @@ function keepBand() {
 }
 
 function onInputClick(e) {
+  const histAll = e.target.closest("[data-hist-all]");
+  if (histAll) {
+    const t = Number(histAll.dataset.histAll);
+    const msgs = S.D?.input?.traces?.[t]?.messages || [];
+    const { historyTurns } = extractTurnHistory(S.D, t, msgs);
+    const allOpen = historyTurns.length > 0 && historyTurns.every((turn) => S.openHistTurns.has(`${t}:${turn.turnNo}`));
+    historyTurns.forEach((turn) => {
+      const k = `${t}:${turn.turnNo}`;
+      if (allOpen) S.openHistTurns.delete(k);
+      else S.openHistTurns.add(k);
+    });
+    const box = $(`#${prefix}hist-${t}`, root);
+    if (box) {
+      box.outerHTML = historyBoxHTML(t, historyTurns);
+      markProse($(`#${prefix}hist-${t}`, root));
+    }
+    scheduleThreadsCompensate();
+    return;
+  }
+  const histTurnBtn = e.target.closest("[data-hist-turn-toggle]");
+  if (histTurnBtn) {
+    const key = histTurnBtn.dataset.histTurnToggle;
+    if (S.openHistTurns.has(key)) S.openHistTurns.delete(key);
+    else S.openHistTurns.add(key);
+    const turnEl = histTurnBtn.closest(".hist-turn");
+    const nowOpen = S.openHistTurns.has(key);
+    turnEl?.classList.toggle("is-open", nowOpen);
+    histTurnBtn.setAttribute("aria-expanded", String(nowOpen));
+    const act = $(".hist-turn-act", histTurnBtn);
+    if (act) act.textContent = nowOpen ? "收起" : "展开";
+    const box = histTurnBtn.closest(".hist-box");
+    const allBtn = box ? $("[data-hist-all]", box) : null;
+    if (allBtn && box) {
+      const turns = $$(".hist-turn", box);
+      const everyOpen = turns.length > 0 && turns.every((el) => el.classList.contains("is-open"));
+      allBtn.textContent = everyOpen ? "全部折叠" : "全部展开";
+    }
+    scheduleThreadsCompensate();
+    return;
+  }
   const histToggle = e.target.closest("[data-hist-toggle]");
   if (histToggle) {
+    const t = Number(histToggle.dataset.histToggle || S.trace || 0);
     S.openHistory = !S.openHistory;
-    const box = histToggle.closest(".hist-box");
-    box?.classList.toggle("is-open", S.openHistory);
-    histToggle.setAttribute("aria-expanded", String(S.openHistory));
-    const act = $(".hist-act", histToggle);
-    if (act) act.textContent = S.openHistory ? "收起" : "展开";
+    if (S.openHistory) {
+      const msgs = S.D?.input?.traces?.[t]?.messages || [];
+      const { historyTurns } = extractTurnHistory(S.D, t, msgs);
+      const hasAnyTurnOpen = historyTurns.some((turn) => S.openHistTurns.has(`${t}:${turn.turnNo}`));
+      if (!hasAnyTurnOpen && historyTurns.length <= 3) {
+        historyTurns.forEach((turn) => S.openHistTurns.add(`${t}:${turn.turnNo}`));
+      }
+      const box = histToggle.closest(".hist-box");
+      if (box) {
+        box.outerHTML = historyBoxHTML(t, historyTurns);
+        markProse($(`#${prefix}hist-${t}`, root));
+      }
+    } else {
+      const box = histToggle.closest(".hist-box");
+      box?.classList.remove("is-open");
+      histToggle.setAttribute("aria-expanded", "false");
+      const act = $(".hist-act", histToggle);
+      if (act) act.textContent = "展开";
+      const allBtn = box ? $("[data-hist-all]", box) : null;
+      if (allBtn) allBtn.hidden = true;
+    }
     scheduleThreadsCompensate();
     return;
   }
@@ -1902,15 +1985,13 @@ function jump(eid) {
   rerenderMsg(ev.t, ev.m);
   const { historyTurns } = extractTurnHistory(S.D, ev.t, S.D.input?.traces?.[ev.t]?.messages || []);
   const histHit = historyTurns.find((turn) => turn.startIdx >= 0 && ev.m >= turn.startIdx && ev.m < turn.endIdx);
-  if (histHit && !S.openHistory) {
+  if (histHit) {
     S.openHistory = true;
+    S.openHistTurns.add(`${ev.t}:${histHit.turnNo}`);
     const box = $(`#${prefix}hist-${ev.t}`, root);
     if (box) {
-      box.classList.add("is-open");
-      const btn = $("[data-hist-toggle]", box);
-      if (btn) btn.setAttribute("aria-expanded", "true");
-      const act = $(".hist-act", box);
-      if (act) act.textContent = "收起";
+      box.outerHTML = historyBoxHTML(ev.t, historyTurns);
+      markProse($(`#${prefix}hist-${ev.t}`, root));
     }
   }
   let el = $(ctxEv ? `#${prefix}uctx-${ev.t}-${ev.m}` : `#${prefix}m-${ev.t}-${ev.m}`, root);

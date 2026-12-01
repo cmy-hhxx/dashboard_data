@@ -563,6 +563,16 @@
 /* 多轮前置对话上下文：前几轮只保留干净的 QA 对，默认收起包在一起，使两侧当前被评测轮对齐。 */
 .hist-box { padding-left: 28px; }
 .hist-card { transition: background var(--snap), border-color var(--snap); }
+.hist-head-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.hist-head-row > .hist-head { flex: 1 1 auto; min-width: 0; }
+.hist-all-btn {
+  flex: none; padding: 2px 8px; border-radius: var(--r-chip);
+  border: 1px solid color-mix(in oklab, var(--ink) 10%, transparent); background: transparent;
+  color: var(--muted); font-size: var(--fs-micro); font-weight: var(--w-medium); white-space: nowrap;
+  transition: background var(--snap), border-color var(--snap), color var(--snap);
+}
+.hist-all-btn:hover { background: var(--hover); border-color: color-mix(in oklab, var(--accent) 32%, transparent); color: var(--accent); }
+.hist-all-btn[hidden] { display: none; }
 .hist-head {
   display: flex; align-items: center; gap: 7px; width: 100%; min-height: 28px; padding: 4px 6px;
   border-radius: 8px; text-align: left; font-size: var(--fs-meta); color: var(--muted);
@@ -580,22 +590,41 @@
   margin: 4px 0 6px 10px; padding: 6px 6px 6px 14px;
   border-left: 2px solid color-mix(in oklab, var(--ink) 8%, transparent);
   background: transparent;
-  max-height: clamp(240px, 46vh, 440px); min-width: 0; max-width: 100%;
-  overflow: auto; overscroll-behavior: contain; scrollbar-width: thin;
+  max-height: clamp(240px, 46vh, 460px); min-width: 0; max-width: 100%;
+  overflow-y: auto; overflow-x: hidden; overscroll-behavior: auto;
 }
-.hist-list { display: grid; gap: 12px; min-width: 0; }
-.hist-turn { display: grid; gap: 6px; padding-top: 10px; min-width: 0; }
-.hist-turn:first-child { padding-top: 0; }
-.hist-turn + .hist-turn { border-top: 1px dashed color-mix(in oklab, var(--ink) 12%, transparent); }
-.hist-turn-meta { display: flex; align-items: center; gap: 8px; }
+.hist-list { display: grid; gap: 4px; min-width: 0; }
+.hist-turn { display: grid; gap: 6px; min-width: 0; }
+.hist-turn + .hist-turn { border-top: 1px dashed color-mix(in oklab, var(--ink) 9%, transparent); padding-top: 4px; }
+.hist-turn-head {
+  display: flex; align-items: center; gap: 7px; width: 100%; min-height: 26px; padding: 3px 4px;
+  border: 0; border-radius: 6px; background: transparent; text-align: left; font: inherit;
+  color: var(--muted); cursor: pointer; transition: background var(--snap), color var(--snap);
+}
+.hist-turn-head:hover { background: var(--hover); color: var(--ink); }
+.hist-turn-head:hover .fold-caret,
+.hist-turn-head[aria-expanded="true"] .fold-caret { color: var(--accent); background: var(--accent-soft); }
+.hist-turn-head[aria-expanded="true"] .fold-caret::before { transform: translateY(-1px) rotate(45deg); }
 .hist-turn-tag {
-  display: inline-flex; align-items: center; height: 18px; padding: 0 7px; border-radius: var(--r-chip);
-  background: var(--well-2); color: var(--ink-2); font-size: var(--fs-micro); font-weight: var(--w-medium);
+  flex: none; display: inline-flex; align-items: center; height: 18px; padding: 0 6px; border-radius: var(--r-chip);
+  background: var(--well); color: var(--ink-2); font-size: var(--fs-micro); font-weight: var(--w-medium); white-space: nowrap;
 }
+.hist-turn-ts { flex: none; font-size: var(--fs-micro); color: var(--accent); white-space: nowrap; }
+.hist-turn-preview {
+  flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-size: var(--fs-meta); color: var(--ink-2);
+}
+.hist-turn.is-open > .hist-turn-head .hist-turn-preview { color: var(--muted); }
+.hist-turn-head .evs { flex: none; display: inline-flex; gap: 3px; align-items: center; }
+.hist-turn-head .evs i { width: 8px; height: 8px; border-radius: 2px; background: var(--c); }
+.hist-turn-act { flex: none; font-size: var(--fs-micro); color: var(--faint); white-space: nowrap; }
+.hist-turn-head:hover .hist-turn-act { color: var(--accent); }
+.hist-turn:not(.is-open) > .hist-turn-qa { display: none; }
+.hist-turn-qa { display: grid; gap: 6px; padding: 2px 0 6px 22px; min-width: 0; }
 .hist-q, .hist-a { grid-template-columns: minmax(0, 1fr); padding-left: 0; min-width: 0; }
 .hist-q .msg-body, .hist-a .msg-body {
-  width: 100%; min-width: 0; max-width: 100%; max-height: 220px; justify-self: stretch;
-  border-radius: 10px; overflow: auto; overflow-wrap: anywhere; scrollbar-width: thin;
+  width: 100%; min-width: 0; max-width: 100%; justify-self: stretch;
+  border-radius: 10px; overflow-wrap: anywhere;
 }
 .hist-q .msg-body { padding: 8px 12px; }
 .hist-a .msg-body {
@@ -693,7 +722,7 @@
   border-left: 2px solid color-mix(in oklab, var(--ink) 8%, transparent);
   background: transparent;
   max-height: clamp(200px, 38vh, 360px); min-width: 0; max-width: 100%;
-  overflow: auto; overscroll-behavior: contain; scrollbar-width: thin;
+  overflow-y: auto; overflow-x: hidden; overscroll-behavior: auto;
 }
 .uctx-sec { display: grid; gap: 6px; padding-top: 8px; min-width: 0; }
 .uctx-sec + .uctx-sec { border-top: 1px dashed var(--t4); }
@@ -782,7 +811,52 @@
   border-left: 2px solid color-mix(in oklab, var(--ink) 8%, transparent);
   background: transparent;
   max-height: clamp(220px, 42vh, 400px); min-width: 0; max-width: 100%;
-  overflow: auto; overscroll-behavior: contain; scrollbar-width: thin;
+  overflow-y: auto; overflow-x: hidden; overscroll-behavior: auto;
+}
+
+/* 统一滚动条为纤细无轨半透明样式，避免嵌套滚动时灰轨堆叠及滚轮卡顿。 */
+.pane-scroll,
+.hist-body,
+.uctx-body,
+.traj-fold-body,
+.chain-body,
+.sum-box,
+.msg-body {
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in oklab, var(--ink) 16%, transparent) transparent;
+}
+.pane-scroll::-webkit-scrollbar,
+.hist-body::-webkit-scrollbar,
+.uctx-body::-webkit-scrollbar,
+.traj-fold-body::-webkit-scrollbar,
+.chain-body::-webkit-scrollbar,
+.sum-box::-webkit-scrollbar,
+.msg-body::-webkit-scrollbar { width: 5px; height: 5px; }
+.pane-scroll::-webkit-scrollbar-track,
+.hist-body::-webkit-scrollbar-track,
+.uctx-body::-webkit-scrollbar-track,
+.traj-fold-body::-webkit-scrollbar-track,
+.chain-body::-webkit-scrollbar-track,
+.sum-box::-webkit-scrollbar-track,
+.msg-body::-webkit-scrollbar-track { background: transparent; }
+.pane-scroll::-webkit-scrollbar-thumb,
+.hist-body::-webkit-scrollbar-thumb,
+.uctx-body::-webkit-scrollbar-thumb,
+.traj-fold-body::-webkit-scrollbar-thumb,
+.chain-body::-webkit-scrollbar-thumb,
+.sum-box::-webkit-scrollbar-thumb,
+.msg-body::-webkit-scrollbar-thumb {
+  border-radius: 999px;
+  background: color-mix(in oklab, var(--ink) 15%, transparent);
+}
+.pane-scroll::-webkit-scrollbar-thumb:hover,
+.hist-body::-webkit-scrollbar-thumb:hover,
+.uctx-body::-webkit-scrollbar-thumb:hover,
+.traj-fold-body::-webkit-scrollbar-thumb:hover,
+.chain-body::-webkit-scrollbar-thumb:hover,
+.sum-box::-webkit-scrollbar-thumb:hover,
+.msg-body::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in oklab, var(--ink) 28%, transparent);
 }
 .chain-box.is-collapsible > .chain-head { padding: 0 0 0 28px; align-items: center; }
 .chain-box.is-collapsible > .chain-head > .fold-card { flex: 1 1 auto; min-width: 0; }

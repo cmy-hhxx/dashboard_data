@@ -135,18 +135,24 @@ const nextMonth = (ms) => {
 /* The first screen is one wide release timeline. Rounds sit on a single time scale padded on
    both sides (a lone round lands near the middle, never in a corner); nodes alternate above and
    below the axis, and each side is pushed apart just enough for its labels not to collide. */
-export function timelineModel(rounds, width = 1200) {
+export function timelineModel(rounds, width = 1200, fallbackRounds = []) {
   const list = (Array.isArray(rounds) ? rounds : []).map((round, order) => {
     const ms = Date.parse(roundDate(round));
     return { round, order, time: Number.isFinite(ms) ? ms : null };
   });
-  if (!list.length) return { nodes: [], months: [] };
+  const refDated = (Array.isArray(fallbackRounds) ? fallbackRounds : [])
+    .map((round) => Date.parse(roundDate(round)))
+    .filter((ms) => Number.isFinite(ms))
+    .sort((a, b) => a - b);
+  if (!list.length && !refDated.length) return { nodes: [], months: [] };
   const dated = list.filter((item) => item.time != null).sort((a, b) => a.time - b.time);
-  const anchor = dated.length ? dated[dated.length - 1].time : Date.now();
+  const anchor = dated.length
+    ? dated[dated.length - 1].time
+    : (refDated.length ? refDated[refDated.length - 1] : Date.now());
   list.forEach((item) => { if (item.time == null) item.time = anchor; });
   const ordered = list.slice().sort((a, b) => a.time - b.time || a.order - b.order);
-  const min = ordered[0].time;
-  const max = ordered[ordered.length - 1].time;
+  const min = ordered.length ? ordered[0].time : (refDated[0] ?? (anchor - 45 * DAY));
+  const max = ordered.length ? ordered[ordered.length - 1].time : (refDated[refDated.length - 1] ?? anchor);
   const span = max - min;
   const pad = span > 0 ? Math.max(40 * DAY, span * 0.12) : 78 * DAY;
   const start = monthStart(min - pad);
@@ -199,12 +205,12 @@ export function timelineModel(rounds, width = 1200) {
   return { nodes, months };
 }
 
-const timelineShell = (title, trackKey, count, single, still) => `<section class="compare-tl${single ? " is-single" : ""}${still ? " is-still" : ""}" data-track="${esc(trackKey)}" aria-label="${esc(title)}时间轴">
+const timelineShell = (title, trackKey, count, single, still) => `<section class="compare-tl${single ? " is-single" : ""}${!count ? " is-empty-track" : ""}${still ? " is-still" : ""}" data-track="${esc(trackKey)}" aria-label="${esc(title)}时间轴">
   <header class="card-head compare-tl-head">
     <h2>${esc(title)}</h2>
     <span class="compare-tl-total num">${fmt(count)} 期</span>
   </header>
-  ${count ? `<div class="compare-tl-plot"></div>` : `<div class="compare-tl-track-empty">暂无${esc(title)}轮次</div>`}
+  <div class="compare-tl-plot"></div>
 </section>`;
 
 function roundDeltaSummary(round) {
@@ -253,8 +259,13 @@ function timelineModelTag(round) {
   return (Array.isArray(round?.models) ? round.models : []).filter(Boolean).join("+");
 }
 
-export function timelinePlotHTML(model) {
+export function timelinePlotHTML(model, emptyLabel = "") {
   const ticks = model.months.map((month, i) => `<span class="compare-tl-tick" style="--x:${month.x.toFixed(3)}%;--i:${i}" aria-hidden="true"><i></i><b${month.label ? "" : " hidden"}>${esc(month.label || "")}</b></span>`).join("");
+  if (!model.nodes.length) {
+    return `<span class="compare-tl-axis" aria-hidden="true"></span>
+      <div class="compare-tl-ruler" aria-hidden="true">${ticks}</div>
+      <div class="compare-tl-empty-badge">${esc(emptyLabel || "暂无轮次")}</div>`;
+  }
   const lastIdx = model.nodes.length - 1;
   const nodes = model.nodes.map((node, i) => {
     const round = node.round;
@@ -358,11 +369,13 @@ function testsetPicker(root, ctx, rounds, { toAb = false, evalTypes = null } = {
   const stack = $(".compare-tl-stack", root);
   const trackedPlots = [];
   tracks.forEach((tr) => {
-    if (!tr.rounds.length) return;
     const section = stack.querySelector(`.compare-tl[data-track="${tr.key}"]`);
     const plot = section ? $(".compare-tl-plot", section) : null;
     if (!section || !plot) return;
-    plot.innerHTML = timelinePlotHTML(timelineModel(tr.rounds, plot.clientWidth || 1200));
+    plot.innerHTML = timelinePlotHTML(
+      timelineModel(tr.rounds, plot.clientWidth || 1200, list),
+      `暂无${tr.label}轮次`,
+    );
     trackedPlots.push({ section, plot, rounds: tr.rounds });
     section.addEventListener("keydown", (event) => {
       if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
@@ -384,7 +397,7 @@ function testsetPicker(root, ctx, rounds, { toAb = false, evalTypes = null } = {
     pickerRO = new ResizeObserver(() => {
       if (!C.root || C.root !== root) return;
       trackedPlots.forEach(({ section, plot, rounds: trRounds }) => {
-        positionTimeline(section, timelineModel(trRounds, plot.clientWidth || 1200));
+        positionTimeline(section, timelineModel(trRounds, plot.clientWidth || 1200, list));
       });
     });
     trackedPlots.forEach(({ plot }) => pickerRO.observe(plot));
@@ -1037,20 +1050,47 @@ function wireSyncScroll() {
   if (!C.syncScroll) return;
   const scrollers = [...panes.querySelectorAll(".compare-side .pane-scroll")];
   if (scrollers.length < 2) return;
-  let lock = false;
-  const onScroll = (event) => {
-    if (lock) return;
-    const source = event.currentTarget;
-    const max = source.scrollHeight - source.clientHeight;
-    const ratio = max > 0 ? source.scrollTop / max : 0;
-    lock = true;
-    scrollers.forEach((target) => {
-      if (target !== source) target.scrollTop = ratio * Math.max(0, target.scrollHeight - target.clientHeight);
-    });
-    requestAnimationFrame(() => { lock = false; });
+  let activeSource = null;
+  let clearTimer = 0;
+  let raf = 0;
+  const markActive = (el) => {
+    activeSource = el;
+    clearTimeout(clearTimer);
+    clearTimer = setTimeout(() => { activeSource = null; }, 140);
   };
-  scrollers.forEach((el) => el.addEventListener("scroll", onScroll, { passive: true }));
-  panes._syncCleanup = () => scrollers.forEach((el) => el.removeEventListener("scroll", onScroll));
+  const onScroll = (event) => {
+    const source = event.currentTarget;
+    if (activeSource && activeSource !== source) return;
+    markActive(source);
+    if (raf) return;
+    raf = requestAnimationFrame(() => {
+      raf = 0;
+      const max = source.scrollHeight - source.clientHeight;
+      const ratio = max > 0 ? source.scrollTop / max : 0;
+      scrollers.forEach((target) => {
+        if (target !== source) {
+          target.scrollTop = ratio * Math.max(0, target.scrollHeight - target.clientHeight);
+        }
+      });
+    });
+  };
+  const onInteract = (event) => markActive(event.currentTarget);
+  scrollers.forEach((el) => {
+    el.addEventListener("wheel", onInteract, { passive: true });
+    el.addEventListener("pointerdown", onInteract, { passive: true });
+    el.addEventListener("touchstart", onInteract, { passive: true });
+    el.addEventListener("scroll", onScroll, { passive: true });
+  });
+  panes._syncCleanup = () => {
+    clearTimeout(clearTimer);
+    if (raf) cancelAnimationFrame(raf);
+    scrollers.forEach((el) => {
+      el.removeEventListener("wheel", onInteract);
+      el.removeEventListener("pointerdown", onInteract);
+      el.removeEventListener("touchstart", onInteract);
+      el.removeEventListener("scroll", onScroll);
+    });
+  };
 }
 
 function destroyDetails() {
@@ -1195,7 +1235,7 @@ function wireBandSync(panes) {
   panes.dataset.bandSyncBound = "1";
   const resync = () => alignCompareHeads(panes);
   panes.addEventListener("click", (e) => {
-    if (e.target.closest("[data-traj-fold], [data-hist-toggle], [data-chain-fold], [data-fold], [data-uctx-toggle], .pcard-more")) {
+    if (e.target.closest("[data-traj-fold], [data-hist-toggle], [data-hist-all], [data-hist-turn-toggle], [data-chain-fold], [data-fold], [data-uctx-toggle], .pcard-more")) {
       setTimeout(resync, 0);
     }
   });
