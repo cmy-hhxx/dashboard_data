@@ -562,5 +562,129 @@ class TestPipelineE2E(unittest.TestCase):
             pm.stop()
 
 
+    def test_incomplete_coverage_auto_retry_and_block_from_ready(self) -> None:
+        eval_calls: dict[str, int] = {}
+        hr_calls: list[str] = []
+
+        class _PartialCoverageEngine(_FakeEngine):
+            def evaluate_streaming(
+                self,
+                *,
+                input_path,
+                output_path,
+                audit_path,
+                batch_id,
+                version,
+                on_row,
+                on_case_error,
+                cancel_check,
+                compact_output=None,
+                on_compact_row=None,
+            ):
+                rows = [json.loads(line) for line in input_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+                for rec in rows:
+                    ck = extract_case_key(rec) or "eq_00001"
+                    tid, sid, rtime = extract_trace_identity(rec)
+                    eval_calls[ck] = eval_calls.get(ck, 0) + 1
+                    attempt = eval_calls[ck]
+                    # eq_00001: structured r534 partial on attempt 1 -> complete on retry attempt 2
+                    # eq_00002: legacy summary marker on attempts 1 & 2 -> blocked into failed; recovers on attempt 3
+                    if ck == "eq_00001" and attempt == 1:
+                        turn = {
+                            "meta": {"trace_id": tid, "case_key": ck},
+                            "summary": "初评覆盖缺口",
+                            "eval_coverage": "partial",
+                            "failed_components": ["finquery.py"],
+                            "is_correct": True,
+                            "problem": [],
+                        }
+                    elif ck == "eq_00002" and attempt <= 2:
+                        turn = {
+                            "meta": {"trace_id": tid, "case_key": ck},
+                            "summary": "评测覆盖不完整：部分组件调查未完成；主回答无明显错误",
+                            "is_correct": True,
+                            "problem": [],
+                        }
+                    else:
+                        turn = {
+                            "meta": {"trace_id": tid, "case_key": ck},
+                            "summary": f"完整评测结论 {ck} attempt={attempt}",
+                            "eval_coverage": "complete",
+                            "failed_components": [],
+                            "is_correct": True,
+                            "problem": [],
+                        }
+                    attr_row = {
+                        "case_key": ck,
+                        "session_meta": {"trace_id": tid, "session_id": sid, "request_time": rtime, "case_key": ck},
+                        "turns": [turn],
+                    }
+                    with output_path.open("a", encoding="utf-8") as fh:
+                        fh.write(json.dumps(attr_row, ensure_ascii=False) + "\n")
+                    on_row(attr_row)
+                return {"returncode": 0}
+
+            def human_read(self, *, input_path, attribution_path, output_path, work_dir, compact_path=None):
+                row = json.loads(attribution_path.read_text(encoding="utf-8").splitlines()[0])
+                hr_calls.append(extract_case_key(row) or "")
+                return super().human_read(
+                    input_path=input_path,
+                    attribution_path=attribution_path,
+                    output_path=output_path,
+                    work_dir=work_dir,
+                    compact_path=compact_path,
+                )
+
+        cfg = load_config(
+            env={
+                "INTERNAL_EVAL_WORK_ROOT": self.tmp.name,
+                "INTERNAL_EVAL_COLLECTOR_MODE": "mock",
+                "INTERNAL_EVAL_COVERAGE_RETRIES": "1",
+            },
+            env_file=Path("/nonexistent_env_file"),
+        )
+        pm = PipelineManager(
+            cfg,
+            self.store,
+            engine=_PartialCoverageEngine(eval_delay_sec=0.0),
+            collector=MockCollectorAdapter(cfg, trace_delay_sec=0.0),
+            start_worker=True,
+        )
+        try:
+            run, _ = pm.submit_run(
+                {"eval_type": "internal_eval", "bench_key": "aime_bench_v2", "ratio": 0.5, "seed": 7, "online": True}
+            )
+            done = self._wait_terminal(self.store, run["run_id"], timeout=8.0)
+            self.assertEqual(done["status"], "completed_with_errors")
+            self.assertEqual(done["progress"]["ready"], 1)
+            self.assertEqual(done["progress"]["failed"], 1)
+
+            cases = {c["case_key"]: c for c in self.store.get_candidate_cases(run["run_id"])}
+            # eq_00001 auto-retried once and entered ready; human_read only ran after complete pass
+            self.assertEqual(cases["eq_00001"]["status"], "ready")
+            self.assertEqual(eval_calls["eq_00001"], 2)
+            self.assertEqual(hr_calls, ["eq_00001"])
+
+            # eq_00002 stayed partial across pass 1 + retry -> NEVER entered human_read or ready
+            self.assertEqual(cases["eq_00002"]["status"], "failed")
+            self.assertEqual(cases["eq_00002"]["failed_stage"], "eval")
+            self.assertEqual(cases["eq_00002"]["error_code"], "INCOMPLETE_EVAL_COVERAGE")
+            self.assertEqual(eval_calls["eq_00002"], 2)
+            self.assertNotIn("eq_00002", hr_calls)
+
+            # Visible in /failures
+            fails = self.store.list_failures(run["run_id"], stage="eval")
+            self.assertTrue(any(it.get("error_code") == "INCOMPLETE_EVAL_COVERAGE" for it in fails["items"]))
+
+            # Trigger /retry-failed -> attempt 3 succeeds and enters ready!
+            pm.retry_failed(run["run_id"])
+            done2 = self._wait_terminal(self.store, run["run_id"], timeout=8.0)
+            self.assertEqual(done2["status"], "succeeded")
+            self.assertEqual(done2["progress"]["ready"], 2)
+            self.assertIn("eq_00002", hr_calls)
+        finally:
+            pm.stop()
+
+
 if __name__ == "__main__":
     unittest.main()

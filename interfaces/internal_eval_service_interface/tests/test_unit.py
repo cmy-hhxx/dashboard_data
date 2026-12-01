@@ -152,6 +152,50 @@ class TestConfigAndAuthTokens(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     cfg.update_runtime_config(bad)
 
+    def test_inspect_eval_coverage_structured_and_legacy_fallback(self) -> None:
+        from internal_eval.engines import extract_attribution_result, inspect_eval_coverage
+
+        # 1. r534 structured complete
+        c_ok = inspect_eval_coverage(
+            {"turns": [{"summary": "回答完整", "eval_coverage": "complete", "failed_components": []}]}
+        )
+        self.assertFalse(c_ok["is_incomplete"])
+        self.assertEqual(c_ok["eval_coverage"], "complete")
+        self.assertEqual(c_ok["failed_components"], [])
+
+        # 2. r534 structured partial with failed_components
+        c_part = extract_attribution_result(
+            {
+                "case_key": "eq_00001",
+                "turns": [
+                    {
+                        "meta": {"trace_id": "t1"},
+                        "summary": "回答准确但缺增速拆解",
+                        "eval_coverage": "partial",
+                        "failed_components": ["web_search", "finquery.py", "web_search"],
+                        "problem": [],
+                    }
+                ],
+            }
+        )
+        self.assertTrue(c_part["is_incomplete_coverage"])
+        self.assertEqual(c_part["eval_coverage"], "partial")
+        self.assertEqual(c_part["failed_components"], ["web_search", "finquery.py"])
+
+        # 3. r533 legacy text fallback (both markers)
+        for marker_txt in (
+            "评测覆盖不完整：部分组件调查未完成；主回答无明显错误",
+            "本次存在评测覆盖不全情况，跳过该子模块",
+        ):
+            c_leg = inspect_eval_coverage({"turns": [{"summary": marker_txt}]})
+            self.assertTrue(c_leg["is_incomplete"])
+            self.assertEqual(c_leg["eval_coverage"], "partial")
+
+        # 4. r533 legacy clean summary (no structured field)
+        c_clean = inspect_eval_coverage({"turns": [{"summary": "回答清晰准确"}]})
+        self.assertFalse(c_clean["is_incomplete"])
+        self.assertIsNone(c_clean["eval_coverage"])
+
 
 class TestMinimalContractValidation(unittest.TestCase):
     def setUp(self) -> None:

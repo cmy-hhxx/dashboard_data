@@ -2491,6 +2491,8 @@ class PgRunStore(RunStore):
                 }
                 if c.get("human_read_summary"):
                     extra["human_read_summary"] = str(c["human_read_summary"])
+                eval_cov = c.get("eval_coverage")
+                failed_comps = c.get("failed_components")
 
                 cc_row = conn.execute(
                     """
@@ -2504,7 +2506,7 @@ class PgRunStore(RunStore):
                         hr_file_id, hr_offset, hr_len,
                         is_gold, problem_count, max_severity,
                         p0_cnt, p1_cnt, p2_cnt, p3_cnt, p4_cnt,
-                        is_correct, change_seq, extra
+                        is_correct, eval_coverage, failed_components, change_seq, extra
                     )
                     VALUES (
                         %s,%s,%s,%s,'ready',%s,
@@ -2516,7 +2518,7 @@ class PgRunStore(RunStore):
                         %s,%s,%s,
                         %s,%s,%s,
                         %s,%s,%s,%s,%s,
-                        %s,%s,%s
+                        %s,%s,%s,%s,%s
                     )
                     ON CONFLICT (round_id, candidate_id, target_id) DO UPDATE SET
                         status = 'ready',
@@ -2546,9 +2548,11 @@ class PgRunStore(RunStore):
                         p0_cnt = EXCLUDED.p0_cnt, p1_cnt = EXCLUDED.p1_cnt, p2_cnt = EXCLUDED.p2_cnt,
                         p3_cnt = EXCLUDED.p3_cnt, p4_cnt = EXCLUDED.p4_cnt,
                         is_correct = EXCLUDED.is_correct,
+                        eval_coverage = EXCLUDED.eval_coverage,
+                        failed_components = EXCLUDED.failed_components,
                         change_seq = EXCLUDED.change_seq,
                         updated_at = now(),
-                        extra = public.ab_candidate_cases.extra || EXCLUDED.extra
+                        extra = (public.ab_candidate_cases.extra - 'error_message' - 'eval_coverage' - 'failed_components') || EXCLUDED.extra
                     RETURNING case_id
                     """,
                     (
@@ -2571,6 +2575,8 @@ class PgRunStore(RunStore):
                         max_sev,
                         sev_counts["P0"], sev_counts["P1"], sev_counts["P2"], sev_counts["P3"], sev_counts["P4"],
                         self._parse_tri_bool(c.get("is_correct")),
+                        eval_cov,
+                        self._Jsonb(failed_comps) if failed_comps is not None else None,
                         seq,
                         self._Jsonb(extra),
                     ),

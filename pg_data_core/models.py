@@ -665,6 +665,56 @@ def extract_input_fields(
     }
 
 
+def extract_eval_coverage(record: dict[str, Any]) -> tuple[str | None, list[str] | None]:
+    """Derive `(eval_coverage, failed_components)` from an attribution record's `turns[]`.
+
+    Follows eval_harness r534+ contract:
+      - If any turn has `eval_coverage == 'partial'` or non-empty `failed_components`:
+        returns `('partial', deduped_failed_components)`.
+      - Else if any turn has `eval_coverage == 'complete'`:
+        returns `('complete', [])`.
+      - Else (legacy `< r534` rows lacking `eval_coverage`):
+        returns `(None, None)`.
+    """
+    turns = record.get("turns") if isinstance(record.get("turns"), list) else []
+    seen_any_cov = False
+    is_partial = False
+    failed_union: list[str] = []
+    seen_fc: set[str] = set()
+
+    def _collect_turn(obj: dict[str, Any]) -> None:
+        nonlocal seen_any_cov, is_partial
+        raw_cov = obj.get("eval_coverage")
+        if isinstance(raw_cov, str) and raw_cov.strip():
+            cov = raw_cov.strip().lower()
+            if cov in ("complete", "partial"):
+                seen_any_cov = True
+                if cov == "partial":
+                    is_partial = True
+        raw_fc = obj.get("failed_components")
+        if isinstance(raw_fc, list):
+            for entry in raw_fc:
+                name = clean_str(entry)
+                if name:
+                    seen_any_cov = True
+                    is_partial = True
+                    if name not in seen_fc:
+                        seen_fc.add(name)
+                        failed_union.append(name)
+
+    for turn in turns:
+        if isinstance(turn, dict):
+            _collect_turn(turn)
+    if not turns and isinstance(record, dict):
+        _collect_turn(record)
+
+    if is_partial:
+        return "partial", failed_union
+    if seen_any_cov:
+        return "complete", []
+    return None, None
+
+
 def extract_attribution_fields(
     record: dict[str, Any],
     model: str,
@@ -682,6 +732,7 @@ def extract_attribution_fields(
     session_problems = record.get("session_problem") if isinstance(record.get("session_problem"), list) else []
     sess_id = clean_str(smeta.get("session_id") or smeta.get("thread_id")) or ""
     question = decode_question(smeta.get("question") or smeta.get("question_text"))
+    rec_eval_coverage, rec_failed_components = extract_eval_coverage(record)
     results: list[dict[str, Any]] = []
 
     for turn_index, turn in enumerate(turns):
@@ -777,6 +828,8 @@ def extract_attribution_fields(
                 "is_correct": parse_tri_bool(turn.get("is_correct")),
                 "summary": clean_str(turn.get("summary")),
                 "session_summary": clean_str(record.get("session_summary")),
+                "eval_coverage": rec_eval_coverage,
+                "failed_components": rec_failed_components,
                 "n_messages": to_int_or_none(meta.get("n_messages")) or to_int_or_none(smeta.get("n_messages")) or 0,
                 "task_category": task_cat,
                 "subtask_category": sub_cat,

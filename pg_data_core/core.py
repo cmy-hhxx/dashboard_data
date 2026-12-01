@@ -1075,17 +1075,30 @@ class DataCore:
         *,
         items: list[dict[str, Any]] | None = None,
         input_ids: list[int] | None = None,
+        eval_coverage: str | None = None,
+        models: list[str] | None = None,
+        biz_day_from: date | str | None = None,
+        biz_day_to: date | str | None = None,
+        limit: int = 1000,
         only_statuses: list[str] | None = None,
         require_blob: bool = True,
         reset_attempts: bool = True,
         reason: str = "",
         dry_run: bool = False,
     ) -> dict[str, Any]:
-        """Re-enqueue existing `eval_inputs` back to `pending` without touching `eval_outputs`."""
+        """Re-enqueue existing `eval_inputs` back to `pending` without touching `eval_outputs`.
+
+        Accepts exactly one selection mode: `items`, `input_ids`, or `eval_coverage`
+        (`'partial' | 'complete' | 'unknown'`, optionally scoped by `models` / `biz_day_from` / `biz_day_to` / `limit`).
+        """
         has_items = items is not None
         has_ids = input_ids is not None
-        if has_items == has_ids:
-            raise ValueError("exactly one of items or input_ids is required")
+        cov_filter = str(eval_coverage).strip().lower() if eval_coverage is not None and str(eval_coverage).strip() else None
+        has_cov = cov_filter is not None
+        if int(has_items) + int(has_ids) + int(has_cov) != 1:
+            raise ValueError("exactly one of items, input_ids, or eval_coverage is required")
+        if has_cov and cov_filter not in ("partial", "complete", "unknown"):
+            raise ValueError(f"Unsupported eval_coverage={eval_coverage!r}; allowed=['partial', 'complete', 'unknown']")
 
         unique_ids: list[int] = []
         unique_keys: list[tuple[str, str]] = []
@@ -1094,12 +1107,17 @@ class DataCore:
             if not parsed_ids:
                 raise ValueError("input_ids must be a non-empty list of integers")
             unique_ids = list(dict.fromkeys(parsed_ids))
-        else:
+        elif has_items:
             unique_keys = _normalize_trace_items(items, max_len=5000)
+
+        cov_limit = max(1, min(_strict_int(limit, "limit"), 5000))
+        d_from = _parse_iso_day(biz_day_from, "biz_day_from") if has_cov else None
+        d_to = _parse_iso_day(biz_day_to, "biz_day_to") if has_cov else None
+        filter_models = list(dict.fromkeys(str(m).strip() for m in (models or []) if str(m).strip())) or None
 
         allowed_statuses = {"pending", "evaluated", "failed", "skipped", "retrying"}
         if only_statuses is None:
-            norm_statuses = ["evaluated", "failed", "skipped"]
+            norm_statuses = ["evaluated"] if has_cov else ["evaluated", "failed", "skipped"]
         else:
             if not isinstance(only_statuses, list) or not only_statuses:
                 raise ValueError("only_statuses must be a non-empty list of status names")
@@ -1129,23 +1147,23 @@ class DataCore:
                 return True
             return False
 
-        lock_sql = "" if is_dry else " FOR UPDATE"
+        lock_sql = "" if is_dry else " FOR UPDATE OF i"
         ctx = self.db.connection() if is_dry else self.db.transaction()
         with ctx as conn:
             if has_ids:
                 rows = conn.execute(
                     f"""
-                    SELECT input_id, model, trace_id, eval_status, claimed_by, has_input_blob, is_deleted
-                    FROM public.eval_inputs
-                    WHERE input_id = ANY(%s)
-                    ORDER BY input_id ASC{lock_sql}
+                    SELECT i.input_id, i.model, i.trace_id, i.eval_status, i.claimed_by, i.has_input_blob, i.is_deleted
+                    FROM public.eval_inputs i
+                    WHERE i.input_id = ANY(%s)
+                    ORDER BY i.input_id ASC{lock_sql}
                     """,
                     (unique_ids,),
                 ).fetchall()
                 by_id = {int(r["input_id"]): r for r in rows}
                 requested_count = len(unique_ids)
                 lookup_seq = [by_id.get(iid) for iid in unique_ids]
-            else:
+            elif has_items:
                 key_payload = [{"model": m, "trace_id": t} for m, t in unique_keys]
                 rows = conn.execute(
                     f"""
@@ -1163,6 +1181,36 @@ class DataCore:
                 by_key = {(r["model"], r["trace_id"]): r for r in rows}
                 requested_count = len(unique_keys)
                 lookup_seq = [by_key.get(k) for k in unique_keys]
+            else:
+                clauses = ["i.product = %s", "NOT i.is_deleted", "o.is_latest = TRUE"]
+                qparams: list[Any] = [self.cfg.product]
+                if cov_filter == "unknown":
+                    clauses.append("o.eval_coverage IS NULL")
+                else:
+                    clauses.append("o.eval_coverage = %s")
+                    qparams.append(cov_filter)
+                if filter_models:
+                    clauses.append("i.model = ANY(%s)")
+                    qparams.append(filter_models)
+                if d_from is not None:
+                    clauses.append("i.biz_day >= %s")
+                    qparams.append(d_from)
+                if d_to is not None:
+                    clauses.append("i.biz_day <= %s")
+                    qparams.append(d_to)
+                rows = conn.execute(
+                    f"""
+                    SELECT i.input_id, i.model, i.trace_id, i.eval_status, i.claimed_by, i.has_input_blob, i.is_deleted
+                    FROM public.eval_outputs o
+                    JOIN public.eval_inputs i ON i.input_id = o.input_id
+                    WHERE {' AND '.join(clauses)}
+                    ORDER BY i.biz_day DESC, i.input_id DESC
+                    LIMIT %s{lock_sql}
+                    """,
+                    [*qparams, cov_limit],
+                ).fetchall()
+                requested_count = len(rows)
+                lookup_seq = list(rows)
 
             skipped_missing = 0
             skipped_deleted = 0
@@ -1576,6 +1624,7 @@ class DataCore:
                         evaluator_version, judge_model, evaluated_at, eval_duration_ms, eval_cost_usd,
                         is_latest, max_severity, p0_cnt, p1_cnt, p2_cnt, p3_cnt, p4_cnt,
                         problem_count, is_gold, is_correct, summary, session_summary,
+                        eval_coverage, failed_components,
                         attr_file_id, attr_offset, attr_len,
                         compact_file_id, compact_offset, compact_len
                     )
@@ -1584,6 +1633,7 @@ class DataCore:
                         %s, %s, COALESCE(%s, now()), %s, %s,
                         TRUE, %s, %s, %s, %s, %s, %s,
                         %s, %s, %s, %s, %s,
+                        %s, %s,
                         %s, %s, %s,
                         %s, %s, %s
                     )
@@ -1611,6 +1661,8 @@ class DataCore:
                         item["is_correct"],
                         item["summary"],
                         item["session_summary"],
+                        item.get("eval_coverage"),
+                        Jsonb(item["failed_components"]) if item.get("failed_components") is not None else None,
                         attr_pack["file_id"],
                         attr_off,
                         attr_len,
@@ -1964,6 +2016,7 @@ class DataCore:
                     COUNT(DISTINCT COALESCE(NULLIF(i.session_id, ''), i.trace_id))
                         FILTER (WHERE o.output_id IS NOT NULL)::BIGINT AS evaluated_sessions,
                     COUNT(o.output_id) FILTER (WHERE o.compact_file_id IS NOT NULL)::BIGINT AS compact_traces,
+                    COUNT(o.output_id) FILTER (WHERE o.eval_coverage = 'partial')::BIGINT AS partial_coverage_traces,
                     COALESCE(SUM(o.problem_count), 0)::BIGINT AS problem_count,
                     COUNT(*) FILTER (WHERE i.has_input_blob)::BIGINT AS q_total,
                     COUNT(*) FILTER (WHERE i.has_input_blob AND i.eval_status = 'evaluated')::BIGINT AS q_evaluated,
@@ -2070,6 +2123,7 @@ class DataCore:
                 "evaluated_traces": int(row.get("evaluated_traces", 0)),
                 "evaluated_sessions": int(row.get("evaluated_sessions", 0)),
                 "compact_traces": int(row.get("compact_traces", 0)),
+                "partial_coverage_traces": int(row.get("partial_coverage_traces", 0)),
             }
 
         grand: dict[str, Any] = {}
@@ -2815,6 +2869,8 @@ class DataCore:
             "judge_model": r.get("judge_model"),
             "evaluated_at": r["evaluated_at"].isoformat() if isinstance(r.get("evaluated_at"), datetime) else r.get("evaluated_at"),
             "max_severity": r.get("max_severity"),
+            "eval_coverage": r.get("eval_coverage"),
+            "failed_components": r.get("failed_components"),
             "problem_count": total_probs,
             "clustered_problems": clustered_probs,
             "unclustered_problems": max(0, total_probs - clustered_probs),
@@ -2834,6 +2890,7 @@ class DataCore:
         biz_day_from: date | str | None = None,
         biz_day_to: date | str | None = None,
         eval_status: str | None = None,
+        eval_coverage: str | None = None,
         is_attributed: bool | None = None,
         is_clustered: bool | None = None,
         has_human_read: bool | None = None,
@@ -2848,6 +2905,9 @@ class DataCore:
         d_from = _parse_iso_day(biz_day_from, "biz_day_from")
         d_to = _parse_iso_day(biz_day_to, "biz_day_to")
         filter_models = list(dict.fromkeys(str(m).strip() for m in (models or []) if str(m).strip())) or None
+        cov_filter = str(eval_coverage).strip().lower() if eval_coverage is not None and str(eval_coverage).strip() else None
+        if cov_filter is not None and cov_filter not in ("complete", "partial", "unknown"):
+            raise ValueError(f"Unsupported eval_coverage={eval_coverage!r}; allowed=['complete', 'partial', 'unknown']")
 
         clauses = ["i.product = %s"]
         params: list[Any] = [self.cfg.product]
@@ -2865,6 +2925,11 @@ class DataCore:
         if eval_status:
             clauses.append("i.eval_status = %s")
             params.append(str(eval_status).strip())
+        if cov_filter == "unknown":
+            clauses.append("o.output_id IS NOT NULL AND o.eval_coverage IS NULL")
+        elif cov_filter is not None:
+            clauses.append("o.eval_coverage = %s")
+            params.append(cov_filter)
         if category_status:
             clauses.append("i.category_status = %s")
             params.append(str(category_status).strip())
@@ -2907,7 +2972,7 @@ class DataCore:
                     i.eval_status, i.eval_attempts, i.eval_error, i.is_deleted,
                     i.category_status, i.task_category, i.subtask_category, i.taxonomy_version,
                     o.output_id AS latest_output_id, o.evaluator_version, o.judge_model,
-                    o.evaluated_at, o.max_severity, o.problem_count,
+                    o.evaluated_at, o.max_severity, o.eval_coverage, o.failed_components, o.problem_count,
                     COALESCE(pc.clustered_problems, 0) AS clustered_problems,
                     COALESCE(hr.has_hr_attr, FALSE) AS has_hr_attr,
                     COALESCE(hr.has_hr_compact, FALSE) AS has_hr_compact
@@ -2946,7 +3011,7 @@ class DataCore:
                 i.eval_status, i.eval_attempts, i.eval_error, i.is_deleted,
                 i.category_status, i.task_category, i.subtask_category, i.taxonomy_version,
                 o.output_id AS latest_output_id, o.evaluator_version, o.judge_model,
-                o.evaluated_at, o.max_severity, o.problem_count,
+                o.evaluated_at, o.max_severity, o.eval_coverage, o.failed_components, o.problem_count,
                 COALESCE(pc.clustered_problems, 0) AS clustered_problems,
                 COALESCE(hr.has_hr_attr, FALSE) AS has_hr_attr,
                 COALESCE(hr.has_hr_compact, FALSE) AS has_hr_compact

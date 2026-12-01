@@ -38,6 +38,7 @@ from .config import (
 _CASE_KEY_RE = re.compile(r"(eq_\d{4,6})")
 _EVAL_FAIL_RE = re.compile(r"\[eval\]\s+case=(\S+)\s+(failed|error):\s*(.+)$")
 _HR_PROBLEM_FIELDS = ("label", "problem_phenomena", "reason", "severity_reason")
+INCOMPLETE_COVERAGE_MARKERS = ("评测覆盖不完整", "评测覆盖不全")
 
 
 def _hr_qt(val: Any) -> str:
@@ -160,8 +161,101 @@ def extract_trace_identity(record: dict[str, Any]) -> tuple[str, str, str]:
     return trace_id, session_id, request_time
 
 
+def inspect_eval_coverage(row: dict[str, Any]) -> dict[str, Any]:
+    """Inspect whether an attribution row has complete component coverage.
+
+    Priority:
+      1. Structured `eval_coverage` (`'complete' | 'partial'`) & `failed_components` on `turns[]` (or top-level).
+      2. Legacy `r533` text fallback: `turns[].summary` / `session_summary` containing
+         「评测覆盖不完整」 or 「评测覆盖不全」.
+    """
+    turns = row.get("turns") if isinstance(row.get("turns"), list) else []
+    seen_structured = False
+    is_partial = False
+    failed_components: list[str] = []
+    seen_fc: set[str] = set()
+    reasons: list[str] = []
+
+    def _scan_obj(obj: dict[str, Any]) -> None:
+        nonlocal seen_structured, is_partial
+        raw_cov = obj.get("eval_coverage")
+        if isinstance(raw_cov, str) and raw_cov.strip():
+            cov = raw_cov.strip().lower()
+            if cov in ("complete", "partial"):
+                seen_structured = True
+                if cov == "partial":
+                    is_partial = True
+        raw_fc = obj.get("failed_components")
+        if isinstance(raw_fc, list):
+            for entry in raw_fc:
+                name = str(entry or "").strip()
+                if name:
+                    seen_structured = True
+                    is_partial = True
+                    if name not in seen_fc:
+                        seen_fc.add(name)
+                        failed_components.append(name)
+
+    for turn in turns:
+        if isinstance(turn, dict):
+            _scan_obj(turn)
+    if not turns and isinstance(row, dict):
+        _scan_obj(row)
+
+    if is_partial:
+        if failed_components:
+            reasons.append(f"eval_coverage=partial (failed_components={', '.join(failed_components)})")
+        else:
+            reasons.append("eval_coverage=partial")
+
+    # Legacy fallback: scan turn summaries and session_summary for known incomplete-coverage markers
+    text_candidates: list[str] = []
+    if isinstance(row.get("session_summary"), str) and row["session_summary"].strip():
+        text_candidates.append(row["session_summary"])
+    for turn in turns:
+        if isinstance(turn, dict) and isinstance(turn.get("summary"), str) and turn["summary"].strip():
+            text_candidates.append(turn["summary"])
+    if not turns and isinstance(row.get("summary"), str) and row["summary"].strip():
+        text_candidates.append(row["summary"])
+
+    matched_marker: str | None = None
+    for txt in text_candidates:
+        for marker in INCOMPLETE_COVERAGE_MARKERS:
+            if marker in txt:
+                matched_marker = marker
+                break
+        if matched_marker:
+            break
+
+    if matched_marker:
+        is_partial = True
+        if not reasons:
+            reasons.append(f"summary 含覆盖不全提示（{matched_marker}）")
+
+    if is_partial:
+        return {
+            "eval_coverage": "partial",
+            "failed_components": failed_components,
+            "is_incomplete": True,
+            "reason": "; ".join(reasons) or "评测覆盖不完整",
+        }
+    if seen_structured:
+        return {
+            "eval_coverage": "complete",
+            "failed_components": [],
+            "is_incomplete": False,
+            "reason": "",
+        }
+    return {
+        "eval_coverage": None,
+        "failed_components": None,
+        "is_incomplete": False,
+        "reason": "",
+    }
+
+
 def extract_attribution_result(row: dict[str, Any]) -> dict[str, Any]:
-    """Extract normalized problems, summary, is_correct, trace_id, session_id from attribution row."""
+    """Extract normalized problems, summary, is_correct, coverage, trace_id, session_id from attribution row."""
     trace_id, session_id, request_time = extract_trace_identity(row)
     case_key = extract_case_key(row)
     turns = row.get("turns") if isinstance(row.get("turns"), list) else []
@@ -186,6 +280,7 @@ def extract_attribution_result(row: dict[str, Any]) -> dict[str, Any]:
     if not turns and isinstance(row.get("problem"), list):
         problems = [p for p in row["problem"] if isinstance(p, dict)]
 
+    cov = inspect_eval_coverage(row)
     return {
         "case_key": case_key,
         "trace_id": trace_id,
@@ -194,6 +289,10 @@ def extract_attribution_result(row: dict[str, Any]) -> dict[str, Any]:
         "problems": problems,
         "summary": "\n".join(summaries).strip(),
         "is_correct": is_correct,
+        "eval_coverage": cov["eval_coverage"],
+        "failed_components": cov["failed_components"],
+        "is_incomplete_coverage": cov["is_incomplete"],
+        "incomplete_coverage_reason": cov["reason"],
     }
 
 

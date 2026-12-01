@@ -1065,16 +1065,25 @@ class PipelineManager:
                     self.store.mark_case_stage(run_id, ckey, ck, status="evaluating")
 
                 if prep_p.is_file() and prep_p.stat().st_size > 0:
-                    batch_compacts: dict[str, dict[str, Any]] = {}
-                    missing_compact_keys: set[str] = set()
+                    prepared_lines_by_ck: dict[str, str] = {}
+                    for raw_ln in prep_p.read_text(encoding="utf-8", errors="replace").splitlines():
+                        if not raw_ln.strip():
+                            continue
+                        try:
+                            prec = json.loads(raw_ln)
+                        except ValueError:
+                            continue
+                        if isinstance(prec, dict):
+                            pck = extract_case_key(prec)
+                            if pck:
+                                prepared_lines_by_ck[pck] = raw_ln
 
-                    def _on_compact_row(crow: dict[str, Any]) -> None:
-                        cck = extract_case_key(crow)
-                        if cck:
-                            batch_compacts[cck] = crow
-
-                    def _on_eval_row(row: dict[str, Any]) -> None:
-                        parsed = extract_attribution_result(row)
+                    def _accept_complete_eval_row(
+                        row: dict[str, Any],
+                        parsed: dict[str, Any],
+                        cur_compacts: dict[str, dict[str, Any]],
+                        cur_missing_compacts: set[str],
+                    ) -> None:
                         ck = parsed.get("case_key")
                         if not ck:
                             return
@@ -1092,9 +1101,9 @@ class PipelineManager:
                             afh.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
 
                         raw_tr = raw_record_cache.get((ckey, ck))
-                        comp_rec = batch_compacts.get(ck)
+                        comp_rec = cur_compacts.get(ck)
                         if comp_rec is None:
-                            missing_compact_keys.add(ck)
+                            cur_missing_compacts.add(ck)
                         hr_rec, hr_status, hr_summary = _translate_single(ck, raw_tr, row, compact_rec=comp_rec)
                         self.store.mark_case_stage(run_id, ckey, ck, status="translated")
 
@@ -1121,6 +1130,8 @@ class PipelineManager:
                             "request_time": parsed["request_time"],
                             "attribution_summary": parsed["summary"],
                             "is_correct": parsed["is_correct"],
+                            "eval_coverage": parsed.get("eval_coverage"),
+                            "failed_components": parsed.get("failed_components"),
                             "problems": probs,
                             "human_read_status": hr_status,
                             "human_read_summary": hr_summary,
@@ -1137,60 +1148,175 @@ class PipelineManager:
                             pending_cluster_cases.append(case_payload)
                             _flush_cluster_batch(force=False)
 
-                    def _on_eval_err(case_ref: str, err_msg: str) -> None:
-                        ck = extract_case_key({"case_id": case_ref})
-                        if ck:
-                            self.store.mark_case_stage(
-                                run_id,
-                                ckey,
-                                ck,
-                                status="failed",
-                                failed_stage="eval",
-                                error_code="EVAL_ERROR",
-                                error_message=err_msg,
-                            )
+                    def _reconcile_compacts(
+                        cur_comp_p: Path,
+                        cur_compacts: dict[str, dict[str, Any]],
+                        cur_missing_compacts: set[str],
+                    ) -> None:
+                        if cur_missing_compacts and cur_comp_p.is_file() and cur_comp_p.stat().st_size > 0:
+                            for raw_line in cur_comp_p.read_text(encoding="utf-8", errors="replace").splitlines():
+                                if not raw_line.strip():
+                                    continue
+                                try:
+                                    crow = json.loads(raw_line)
+                                except ValueError:
+                                    continue
+                                if isinstance(crow, dict):
+                                    cck = extract_case_key(crow)
+                                    if cck and cck not in cur_compacts:
+                                        cur_compacts[cck] = crow
+                        if cur_missing_compacts and cur_compacts:
+                            pending_by_ck = {
+                                item["case_key"]: item for item in pending_cluster_cases if isinstance(item, dict)
+                            }
+                            late_committed: dict[str, dict[str, Any]] = {}
+                            for mck in cur_missing_compacts:
+                                crec = cur_compacts.get(mck)
+                                if not isinstance(crec, dict):
+                                    continue
+                                if mck in pending_by_ck:
+                                    pending_by_ck[mck]["compact_record"] = crec
+                                else:
+                                    late_committed[mck] = crec
+                            if late_committed:
+                                self.store.backfill_case_compacts(run_id, ckey, late_committed)
 
-                    self.engine.evaluate_streaming(
-                        input_path=prep_p,
-                        output_path=attr_p,
-                        audit_path=eval_audit,
-                        batch_id=_safe_ident(run_id, "run"),
-                        version=eval_ver,
-                        on_row=_on_eval_row,
-                        on_case_error=_on_eval_err,
-                        cancel_check=lambda: self._is_cancelled(run_id),
-                        compact_output=comp_p,
-                        on_compact_row=_on_compact_row,
-                    )
+                    def _run_eval_pass(
+                        cur_prep_p: Path,
+                        cur_attr_p: Path,
+                        cur_comp_p: Path,
+                        cur_audit_p: Path,
+                    ) -> tuple[dict[str, dict[str, Any]], set[str]]:
+                        cur_compacts: dict[str, dict[str, Any]] = {}
+                        cur_missing_compacts: set[str] = set()
+                        pass_incomplete: dict[str, dict[str, Any]] = {}
+                        pass_errored: set[str] = set()
 
-                    # Reconcile any compact rows flushed after their attribution row
-                    if missing_compact_keys and comp_p.is_file() and comp_p.stat().st_size > 0:
-                        for raw_line in comp_p.read_text(encoding="utf-8", errors="replace").splitlines():
-                            if not raw_line.strip():
-                                continue
-                            try:
-                                crow = json.loads(raw_line)
-                            except ValueError:
-                                continue
-                            if isinstance(crow, dict):
-                                cck = extract_case_key(crow)
-                                if cck and cck not in batch_compacts:
-                                    batch_compacts[cck] = crow
-                    if missing_compact_keys and batch_compacts:
-                        pending_by_ck = {
-                            item["case_key"]: item for item in pending_cluster_cases if isinstance(item, dict)
-                        }
-                        late_committed: dict[str, dict[str, Any]] = {}
-                        for mck in missing_compact_keys:
-                            crec = batch_compacts.get(mck)
-                            if not isinstance(crec, dict):
-                                continue
-                            if mck in pending_by_ck:
-                                pending_by_ck[mck]["compact_record"] = crec
-                            else:
-                                late_committed[mck] = crec
-                        if late_committed:
-                            self.store.backfill_case_compacts(run_id, ckey, late_committed)
+                        def _on_compact_row(crow: dict[str, Any]) -> None:
+                            cck = extract_case_key(crow)
+                            if cck:
+                                cur_compacts[cck] = crow
+
+                        def _on_eval_row(row: dict[str, Any]) -> None:
+                            parsed = extract_attribution_result(row)
+                            ck = parsed.get("case_key")
+                            if not ck:
+                                return
+                            if parsed.get("is_incomplete_coverage"):
+                                # Guardrail: NEVER enter human_read / ready when eval coverage is partial
+                                pass_incomplete[ck] = parsed
+                                return
+                            _accept_complete_eval_row(row, parsed, cur_compacts, cur_missing_compacts)
+
+                        def _on_eval_err(case_ref: str, err_msg: str) -> None:
+                            ck = extract_case_key({"case_id": case_ref})
+                            if ck:
+                                pass_errored.add(ck)
+                                self.store.mark_case_stage(
+                                    run_id,
+                                    ckey,
+                                    ck,
+                                    status="failed",
+                                    failed_stage="eval",
+                                    error_code="EVAL_ERROR",
+                                    error_message=err_msg,
+                                )
+
+                        self.engine.evaluate_streaming(
+                            input_path=cur_prep_p,
+                            output_path=cur_attr_p,
+                            audit_path=cur_audit_p,
+                            batch_id=_safe_ident(run_id, "run"),
+                            version=eval_ver,
+                            on_row=_on_eval_row,
+                            on_case_error=_on_eval_err,
+                            cancel_check=lambda: self._is_cancelled(run_id),
+                            compact_output=cur_comp_p,
+                            on_compact_row=_on_compact_row,
+                        )
+                        _reconcile_compacts(cur_comp_p, cur_compacts, cur_missing_compacts)
+                        return pass_incomplete, pass_errored
+
+                    incomplete_cases, _ = _run_eval_pass(prep_p, attr_p, comp_p, eval_audit)
+
+                    # Isolated single/micro-batch retry for incomplete-coverage cases
+                    max_cov_retries = max(0, int(self.cfg.eval_coverage_retries))
+                    attempts_used = 0
+                    while incomplete_cases and attempts_used < max_cov_retries and not self._is_cancelled(run_id):
+                        retryable = [ck for ck in incomplete_cases if ck in prepared_lines_by_ck]
+                        if not retryable:
+                            break
+                        attempts_used += 1
+                        self.store.add_event(
+                            run_id,
+                            "eval",
+                            "eval_coverage_retry",
+                            f"检测到 {len(retryable)} 条样本评测覆盖不全，触发第 {attempts_used}/{max_cov_retries} 次隔离重评",
+                            level="warn",
+                            candidate_key=ckey,
+                            details={"attempt": attempts_used, "case_keys": retryable},
+                        )
+                        rdir = bdir / f"retry_cov_{attempts_used}"
+                        rdir.mkdir(parents=True, exist_ok=True)
+                        r_prep = rdir / "prepared.jsonl"
+                        r_prep.write_text(
+                            "\n".join(prepared_lines_by_ck[ck] for ck in retryable) + "\n",
+                            encoding="utf-8",
+                        )
+                        retry_incomplete, retry_errored = _run_eval_pass(
+                            r_prep,
+                            rdir / "attribution.jsonl",
+                            rdir / "compact.jsonl",
+                            rdir / "eval_audit.jsonl",
+                        )
+                        next_incomplete: dict[str, dict[str, Any]] = {}
+                        for ck, prev_parsed in incomplete_cases.items():
+                            if ck not in prepared_lines_by_ck:
+                                next_incomplete[ck] = prev_parsed
+                            elif ck in retry_incomplete:
+                                next_incomplete[ck] = retry_incomplete[ck]
+                            elif ck in retry_errored:
+                                continue  # already marked EVAL_ERROR
+                        incomplete_cases = next_incomplete
+
+                    # Any cases still incomplete after retries -> mark failed (INCOMPLETE_EVAL_COVERAGE)
+                    for ck, parsed in incomplete_cases.items():
+                        tid = parsed.get("trace_id") or f"{run_id}_{ckey}_{ck}"
+                        reason = parsed.get("incomplete_coverage_reason") or "评测覆盖不完整"
+                        err_msg = f"评测覆盖不全（已重试 {attempts_used} 次仍未完整覆盖）：{reason}"
+                        fcomps = parsed.get("failed_components") or []
+                        self.store.mark_case_stage(
+                            run_id,
+                            ckey,
+                            ck,
+                            status="failed",
+                            trace_id=tid,
+                            session_id=parsed.get("session_id"),
+                            request_time=parsed.get("request_time"),
+                            failed_stage="eval",
+                            error_code="INCOMPLETE_EVAL_COVERAGE",
+                            error_message=err_msg,
+                            extra_patch={
+                                "eval_coverage": "partial",
+                                "failed_components": fcomps,
+                            },
+                        )
+                        self.store.add_event(
+                            run_id,
+                            "eval",
+                            "incomplete_eval_coverage",
+                            f"样本 {ck} {err_msg}，已拦截禁止进入 ready",
+                            level="error",
+                            candidate_key=ckey,
+                            case_key=ck,
+                            error_code="INCOMPLETE_EVAL_COVERAGE",
+                            details={
+                                "eval_coverage": "partial",
+                                "failed_components": fcomps,
+                                "retries": attempts_used,
+                                "reason": reason,
+                            },
+                        )
 
             _flush_cluster_batch(force=is_done)
             if is_done and not pending_raw[ckey]:

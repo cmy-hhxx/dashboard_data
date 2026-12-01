@@ -21,10 +21,10 @@
 └── .pg_backup/       # 近 3 天压缩 pg_basebackup（base/）+ 60s 压缩 WAL（wal/）
 ```
 
-## 2. 数据库对象（`public`：26 表 + 3 物化视图；迁移 `0001..0008`）
+## 2. 数据库对象（`public`：26 表 + 3 物化视图；迁移 `0001..0009`）
 
 - **公共底座（3）**：`pack_files`、`users`、`changes`（单调 `seq` + `db_epoch`，驱动 5003 `/changes`）。
-- **日常主干（4）**：`eval_inputs`（`pending|claimed|retrying|evaluated|failed|skipped` + 意图回填列）、`eval_outputs`（`is_latest` 保留重评历史）、`eval_problems`（L1–L4 + `cluster_status` 租约状态机）、`human_read_overlays`。
+- **日常主干（4）**：`eval_inputs`（`pending|claimed|retrying|evaluated|failed|skipped` + 意图回填列）、`eval_outputs`（`is_latest` 保留重评历史 + `eval_coverage`/`failed_components` 局部索引）、`eval_problems`（L1–L4 + `cluster_status` 租约状态机）、`human_read_overlays`。
 - **聚类 / Bench / 标答（5）**：`cluster_trees`、`cluster_nodes`、`bench_sets`、`bench_items`、`bench_references`。
 - **多权重 AB（6）**：`ab_rounds`（动态模型校验）、`ab_candidates`、`ab_targets`、`ab_candidate_cases`、`ab_candidate_problems`、`ab_run_events`。
 - **评测评测（5）**：`evaluator_versions`、`eval_regression_sets`、`eval_regression_cases`、`eval_eval_runs`、`eval_eval_trials`。

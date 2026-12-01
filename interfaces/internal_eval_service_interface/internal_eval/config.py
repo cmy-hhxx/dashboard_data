@@ -278,6 +278,7 @@ class ServiceConfig:
     eval_timeout_seconds: int = 900
     eval_idle_timeout_seconds: int = 120
     eval_retries: int = 3
+    eval_coverage_retries: int = 1
 
     # Cluster engine defaults
     cluster_model: str = "deepseek-v4.1-flash"
@@ -444,6 +445,7 @@ class ServiceConfig:
             "task_manager_recovery_interval_sec": self.task_manager_recovery_interval_sec,
             "max_concurrent_runs": self.max_concurrent_runs,
             "max_queued_runs": self.max_queued_runs,
+            "eval_coverage_retries": self.eval_coverage_retries,
             "auth_scheme": "DATA_CORE_API_TOKENS",
             "auth_enabled": bool(self.auth_tokens),
             "auth_token_count": len(self.auth_tokens),
@@ -591,6 +593,7 @@ def load_config(
         eval_timeout_seconds=_as_int(merged.get("INTERNAL_EVAL_TIMEOUT_SECONDS"), 900, minimum=30),
         eval_idle_timeout_seconds=_as_int(merged.get("INTERNAL_EVAL_IDLE_TIMEOUT_SECONDS"), 120, minimum=10),
         eval_retries=_as_int(merged.get("INTERNAL_EVAL_RETRIES"), 3, minimum=0),
+        eval_coverage_retries=min(5, _as_int(merged.get("INTERNAL_EVAL_COVERAGE_RETRIES"), 1, minimum=0)),
         cluster_model=get("INTERNAL_EVAL_CLUSTER_MODEL", "deepseek-v4.1-flash"),
         cluster_reasoning_effort=get("INTERNAL_EVAL_CLUSTER_REASONING", "none"),
         cluster_concurrency=_as_int(merged.get("INTERNAL_EVAL_CLUSTER_CONCURRENCY"), 8, minimum=1),
