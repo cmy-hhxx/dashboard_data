@@ -903,6 +903,52 @@ class SpeedMonitorTests(unittest.TestCase):
         self.assertEqual(data["summary"]["ready_cases_7d"], 400)
         self.assertEqual(data["summary"]["success_rate_7d"], 1.0)
 
+    def test_closed_loop_display_state_and_dispatch_timing_fallback(self):
+        # 1. TM 10/10 completed, 9/10 evaluated, 1 pending drop -> must NOT say waiting_inference!
+        disp, steps, inf_done = speed_monitor._derive_display_state(
+            status="waiting_inference", has_live=True, tm_status="completed",
+            tm_done_cnt=10, tm_total=10, live_total=10, live_pending=1, live_done=9, live_in_progress=0,
+        )
+        self.assertEqual(disp, "waiting_drop")
+        self.assertEqual(steps, [5])
+        self.assertTrue(inf_done)
+
+        # 2. TM still running (621/662), 530/662 already evaluated -> streaming ([4, 5])
+        disp2, steps2, inf_done2 = speed_monitor._derive_display_state(
+            status="waiting_inference", has_live=True, tm_status="running",
+            tm_done_cnt=621, tm_total=662, live_total=662, live_pending=61, live_done=530, live_in_progress=71,
+        )
+        self.assertEqual(disp2, "streaming")
+        self.assertEqual(steps2, [4, 5])
+        self.assertFalse(inf_done2)
+
+        # 3. TM running, 0 evaluated, 0 in_progress -> waiting_inference ([4])
+        disp3, steps3, inf_done3 = speed_monitor._derive_display_state(
+            status="waiting_inference", has_live=True, tm_status="running",
+            tm_done_cnt=5, tm_total=100, live_total=100, live_pending=100, live_done=0, live_in_progress=0,
+        )
+        self.assertEqual(disp3, "waiting_inference")
+        self.assertEqual(steps3, [4])
+        self.assertFalse(inf_done3)
+
+        # 4. Stage timing when pipeline only logged dispatching (task_manager_started) and no waiting_inference event
+        t0 = 10000.0
+        timings = speed_monitor._compute_stage_timings(
+            created_ts=t0,
+            started_ts=t0,
+            finished_ts=None,
+            status="waiting_inference",
+            stage_starts={"queued": t0, "preparing_bench": t0, "dispatching": t0},
+            now=t0 + 3600,
+            first_eval_ts=t0 + 600,
+            last_case_ts=t0 + 1800,
+            inf_complete=True,
+        )
+        st_map = {x["stage"]: x["seconds"] for x in timings}
+        self.assertEqual(st_map["dispatching"], 0)
+        self.assertEqual(st_map["waiting_inference"], 600)
+        self.assertEqual(st_map["evaluating"], 3000)
+
 
 if __name__ == "__main__":
     unittest.main()

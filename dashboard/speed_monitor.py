@@ -2724,20 +2724,43 @@ def _compute_stage_timings(
     status: str,
     stage_starts: dict[str, float],
     now: float,
+    first_eval_ts: float | None = None,
+    last_case_ts: float | None = None,
+    inf_complete: bool = False,
 ) -> list[dict]:
-    """Reconstruct monotonic 6-stage durations from round timestamps + ab_run_events."""
+    """Reconstruct monotonic 6-stage durations from round timestamps + ab_run_events + case timestamps."""
     end_ts = finished_ts if (status in _IE_TERMINAL_STATUSES and finished_ts) else now
     if created_ts is None:
         return [{"stage": k, "label": lbl, "seconds": 0} for k, lbl in _IE_STAGE_ORDER]
     if end_ts < created_ts:
         end_ts = created_ts
 
+    # Legacy migrated runs without any ab_run_events have no stage breakdown
+    if not stage_starts and status in _IE_TERMINAL_STATUSES:
+        return [{"stage": k, "label": lbl, "seconds": 0} for k, lbl in _IE_STAGE_ORDER]
+
+    past_dispatch = status in ("waiting_inference", "evaluating", "finalizing", "cancelling") or status in _IE_TERMINAL_STATUSES
+    eff_starts = dict(stage_starts)
+
+    # pipeline.py emits stage='dispatching' (task_manager_started) right when dispatching finishes
+    # and immediately transitions DB status to waiting_inference without emitting a waiting_inference event.
+    if past_dispatch and "waiting_inference" not in eff_starts and "dispatching" in eff_starts:
+        eff_starts["waiting_inference"] = eff_starts["dispatching"]
+
+    # If streaming evaluation has already produced cases (or inference finished) without an explicit
+    # 'evaluating' event yet, anchor evaluating at first_eval_ts (or last_case_ts when inf_complete).
+    if past_dispatch and "evaluating" not in eff_starts:
+        if first_eval_ts is not None:
+            eff_starts["evaluating"] = first_eval_ts
+        elif inf_complete and last_case_ts is not None:
+            eff_starts["evaluating"] = last_case_ts
+
     anchors: list[tuple[str, float]] = [("queued", created_ts)]
-    prep_ts = stage_starts.get("preparing_bench") or started_ts
+    prep_ts = eff_starts.get("preparing_bench") or started_ts
     if prep_ts is not None and prep_ts >= created_ts:
         anchors.append(("preparing_bench", prep_ts))
     for st_key in ("dispatching", "waiting_inference", "evaluating", "finalizing"):
-        ts = stage_starts.get(st_key)
+        ts = eff_starts.get(st_key)
         if ts is not None:
             anchors.append((st_key, ts))
 
@@ -2756,6 +2779,50 @@ def _compute_stage_timings(
         {"stage": k, "label": lbl, "seconds": int(round(durations[k]))}
         for k, lbl in _IE_STAGE_ORDER
     ]
+
+
+def _derive_display_state(
+    *,
+    status: str,
+    has_live: bool,
+    tm_status: str,
+    tm_done_cnt: int,
+    tm_total: int,
+    live_total: int,
+    live_pending: int,
+    live_done: int,
+    live_in_progress: int,
+) -> tuple[str, list[int], bool]:
+    """Derive a logically closed-loop (display_status, active_steps, inf_complete) tuple."""
+    inf_complete = (
+        (not has_live)
+        or (tm_status in ("completed", "done", "not_needed"))
+        or (tm_total > 0 and tm_done_cnt >= tm_total)
+        or (live_total > 0 and live_pending == 0)
+    )
+    if status == "queued":
+        return "queued", [1], False
+    if status == "preparing_bench":
+        return "preparing_bench", [2], False
+    if status == "dispatching":
+        return "dispatching", [3], False
+    if status == "waiting_inference":
+        if live_total > 0 and live_done >= live_total:
+            return "finalizing", [6], True
+        if inf_complete:
+            if live_in_progress > 0 or live_pending == 0:
+                return "evaluating", [5], True
+            return "waiting_drop", [5], True
+        if live_done > 0 or live_in_progress > 0:
+            return "streaming", [4, 5], False
+        return "waiting_inference", [4], False
+    if status == "evaluating":
+        return "evaluating", [5], True
+    if status == "finalizing":
+        return "finalizing", [6], True
+    if status == "cancelling":
+        return "cancelling", [6], inf_complete
+    return status, [6], True
 
 
 def _record_and_rate_inference(
@@ -2839,15 +2906,15 @@ def _pg_internal_payload() -> dict:
                     recent_r AS (
                         SELECT round_id FROM public.ab_rounds
                         WHERE status NOT IN ('queued','preparing_bench','dispatching','waiting_inference','evaluating','finalizing','cancelling')
-                          AND COALESCE(finished_at, updated_at, created_at) >= now() - interval '7 days'
+                          AND COALESCE(finished_at, updated_at, created_at) >= now() - interval '30 days'
                         ORDER BY COALESCE(finished_at, updated_at, created_at) DESC, round_id DESC
-                        LIMIT 30
+                        LIMIT 100
                     ),
                     fallback_r AS (
                         SELECT round_id FROM public.ab_rounds
                         WHERE status NOT IN ('queued','preparing_bench','dispatching','waiting_inference','evaluating','finalizing','cancelling')
                         ORDER BY COALESCE(finished_at, updated_at, created_at) DESC, round_id DESC
-                        LIMIT 10
+                        LIMIT 40
                     ),
                     picked AS (
                         SELECT round_id FROM active_r
@@ -2905,6 +2972,7 @@ def _pg_internal_payload() -> dict:
                             COUNT(*) FILTER (WHERE cc.status = 'rejected')::BIGINT AS rejected_cnt,
                             COUNT(*) FILTER (WHERE cc.status = 'ready' AND cc.updated_at >= now() - interval '5 minutes')::BIGINT AS ready_5m,
                             COUNT(*) FILTER (WHERE cc.status = 'ready' AND cc.updated_at >= now() - interval '1 hour')::BIGINT AS ready_1h,
+                            MIN(cc.updated_at) FILTER (WHERE cc.status IN ('evaluating', 'evaluated', 'translated', 'ready')) AS first_eval_at,
                             MAX(cc.updated_at) AS last_case_at
                         FROM public.ab_candidates c
                         LEFT JOIN public.ab_candidate_cases cc
@@ -3075,11 +3143,14 @@ def _pg_internal_payload() -> dict:
         started_ts = _parse_iso_ts(runtime.get("started_at")) or created_ts
 
         raw_cands = cands_by_round.get(rid, [])
+        is_terminal = status in _IE_TERMINAL_STATUSES
         candidates = []
         tot_cases = tot_pending = tot_fetched = tot_prepared = 0
         tot_evaluating = tot_evaluated = tot_translated = tot_ready = tot_failed = tot_rejected = 0
-        live_total = live_ready = live_done = live_ready_5m = live_ready_1h = live_fetched_or_past = 0
+        live_total = live_pending = live_ready = live_done = live_in_progress = 0
+        live_ready_5m = live_ready_1h = live_fetched_or_past = 0
         has_live = False
+        first_eval_ts: float | None = None
         last_case_ts: float | None = None
 
         for cr in raw_cands:
@@ -3091,11 +3162,23 @@ def _pg_internal_payload() -> dict:
             c_evaling = int(cr.get("evaluating_cnt") or 0)
             c_evaled = int(cr.get("evaluated_cnt") or 0)
             c_trans = int(cr.get("translated_cnt") or 0)
-            c_ready = int(cr.get("ready_cnt") or 0)
+            c_ready_raw = int(cr.get("ready_cnt") or 0)
             c_fail = int(cr.get("failed_cnt") or 0)
             c_rej = int(cr.get("rejected_cnt") or 0)
-            c_done = c_ready + c_fail + c_rej
-            c_in_prog = max(0, c_tot - c_pend - c_done)
+            # Legacy ETL terminal rounds store completed cases with status='evaluated'/'translated' (or answer_only)
+            if is_terminal:
+                c_ready = c_ready_raw + c_evaled + c_trans
+                if smode == "answer_only" and c_ready == 0:
+                    c_ready = max(0, c_tot - c_fail - c_rej - c_pend)
+                c_done = min(c_tot, c_ready + c_fail + c_rej)
+                c_in_prog = 0
+            else:
+                c_ready = c_ready_raw
+                c_done = c_ready + c_fail + c_rej
+                c_in_prog = max(0, c_tot - c_pend - c_done)
+            c_first = _dt_to_epoch(cr.get("first_eval_at"))
+            if c_first and (first_eval_ts is None or c_first < first_eval_ts):
+                first_eval_ts = c_first
             c_last = _dt_to_epoch(cr.get("last_case_at"))
             if c_last and (last_case_ts is None or c_last > last_case_ts):
                 last_case_ts = c_last
@@ -3114,8 +3197,10 @@ def _pg_internal_payload() -> dict:
             if smode != "slice":
                 has_live = True
                 live_total += c_tot
+                live_pending += c_pend
                 live_ready += c_ready
                 live_done += c_done
+                live_in_progress += c_in_prog
                 live_ready_5m += int(cr.get("ready_5m") or 0)
                 live_ready_1h += int(cr.get("ready_1h") or 0)
                 live_fetched_or_past += max(0, c_tot - c_pend)
@@ -3142,8 +3227,8 @@ def _pg_internal_payload() -> dict:
         total_targets = int(rr.get("actual_count") or rr.get("requested_count") or 0)
         if total_targets <= 0 and candidates:
             total_targets = max(c["total"] for c in candidates)
-        done_cases = tot_ready + tot_failed + tot_rejected
-        in_progress_cases = max(0, tot_cases - tot_pending - done_cases)
+        done_cases = min(tot_cases, tot_ready + tot_failed + tot_rejected)
+        in_progress_cases = 0 if is_terminal else max(0, tot_cases - tot_pending - done_cases)
 
         tm_total = int(inf_raw.get("total_count") or total_targets)
         tm_completed = int(inf_raw.get("completed_count") or 0)
@@ -3151,6 +3236,19 @@ def _pg_internal_payload() -> dict:
         tm_failed = int(inf_raw.get("failed_count") or 0)
         tm_active = int(inf_raw.get("active_count") or 0)
         tm_status = str(inf_raw.get("tm_status") or ("not_needed" if not has_live else "pending"))
+        tm_done_cnt = tm_completed + tm_partial + tm_failed
+
+        display_status, active_steps, inf_complete = _derive_display_state(
+            status=status,
+            has_live=has_live,
+            tm_status=tm_status,
+            tm_done_cnt=tm_done_cnt,
+            tm_total=tm_total,
+            live_total=live_total,
+            live_pending=live_pending,
+            live_done=live_done,
+            live_in_progress=live_in_progress,
+        )
 
         if status in ("succeeded", "completed_with_errors"):
             inf_pct = 100.0
@@ -3159,7 +3257,6 @@ def _pg_internal_payload() -> dict:
             inf_pct = 100.0 if status != "queued" else 0.0
             eval_pct = round(done_cases / tot_cases * 100.0, 1) if tot_cases else 0.0
         else:
-            tm_done_cnt = tm_completed + tm_partial + tm_failed
             tm_ratio = min(1.0, tm_done_cnt / tm_total) if tm_total > 0 else 0.0
             fetch_ratio = (live_fetched_or_past / live_total) if live_total > 0 else 0.0
             inf_pct = round(max(tm_ratio, fetch_ratio) * 100.0, 1)
@@ -3173,25 +3270,31 @@ def _pg_internal_payload() -> dict:
             status=status,
             stage_starts=stage_starts,
             now=now,
+            first_eval_ts=first_eval_ts,
+            last_case_ts=last_case_ts,
+            inf_complete=inf_complete,
         )
-        end_ref = finished_ts if (status in _IE_TERMINAL_STATUSES and finished_ts) else now
+        end_ref = finished_ts if (is_terminal and finished_ts) else now
         total_duration_s = int(round(max(0.0, end_ref - created_ts))) if created_ts else None
         exec_duration_s = int(round(max(0.0, end_ref - started_ts))) if started_ts else total_duration_s
 
-        # Rate & ETA
+        # Rate & ETA (no phantom rate/ETA when inference finished or stream has been idle >10m)
         eval_rate_per_min: float | None = None
         inf_rate_per_min: float | None = None
         eta_seconds: int | None = None
         if status in _IE_RUNNING_STATUSES:
             active_round_keys.add(rkey)
+            stale_eval = last_case_ts is None or (now - last_case_ts) > 600.0
             if live_ready_5m > 0:
                 eval_rate_per_min = round(live_ready_5m / 5.0, 2)
             elif live_ready_1h > 0:
                 eval_rate_per_min = round(live_ready_1h / 60.0, 2)
-            elif live_done > 0 and exec_duration_s and exec_duration_s >= 15:
+            elif live_done > 0 and not stale_eval and exec_duration_s and exec_duration_s >= 15:
                 eval_rate_per_min = round(live_done / exec_duration_s * 60.0, 2)
+            elif live_done > 0:
+                eval_rate_per_min = 0.0
 
-            if has_live:
+            if has_live and not inf_complete:
                 inf_progress_units = max(tm_completed + tm_partial, live_fetched_or_past)
                 inf_start = stage_starts.get("waiting_inference") or stage_starts.get("dispatching") or started_ts
                 inf_rate_per_min = _record_and_rate_inference(
@@ -3201,9 +3304,9 @@ def _pg_internal_payload() -> dict:
             rem_live = max(0, live_total - live_done)
             if rem_live == 0:
                 eta_seconds = 0
-            elif eval_rate_per_min and eval_rate_per_min > 0.02:
+            elif eval_rate_per_min and eval_rate_per_min > 0.02 and not stale_eval:
                 eta_seconds = int(round(rem_live / eval_rate_per_min * 60.0))
-        elif status in _IE_TERMINAL_STATUSES and exec_duration_s and exec_duration_s > 0:
+        elif is_terminal and exec_duration_s and exec_duration_s > 0:
             denom_done = live_ready if live_total > 0 else tot_ready
             if denom_done > 0:
                 eval_rate_per_min = round(denom_done / exec_duration_s * 60.0, 2)
@@ -3220,8 +3323,11 @@ def _pg_internal_payload() -> dict:
             "version_tag": str(rr.get("version_tag") or ""),
             "title": str(rr.get("title") or rr.get("version_tag") or rkey),
             "status": status,
+            "display_status": display_status,
             "stage": stage,
-            "current_step": _IE_STEP_NUM.get(status, 1),
+            "current_step": max(active_steps) if active_steps else _IE_STEP_NUM.get(status, 1),
+            "active_steps": active_steps,
+            "inf_complete": inf_complete,
             "queue_position": queue_pos_map.get(rid, 0),
             "created_at": _to_iso(created_ts),
             "started_at": _to_iso(started_ts),

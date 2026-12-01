@@ -615,17 +615,36 @@ button.sp-bar-col:hover .sp-bar-track { transform: scaleY(1.02); transform-origi
   filter: drop-shadow(0 0 3px color-mix(in oklab, var(--sev-0) 35%, transparent));
 }
 
-/* 活跃任务卡片与空闲收折 */
-.spi-active-card.is-idle .card-head { margin-bottom: 0; }
-.spi-active-card.is-idle .spi-active-body { display: none; }
-.spi-idle-inline {
-  display: inline-flex; align-items: center; gap: 12px; flex-wrap: wrap;
-  margin-left: 8px; min-width: 0;
+/* 合并评测记录卡片与分页 */
+.spi-runs-body { display: grid; gap: var(--sp-3); }
+.spi-table.has-active-above {
+  margin-top: var(--sp-2); padding-top: var(--sp-4);
+  border-top: 1px solid color-mix(in oklab, var(--ink) 7%, transparent);
 }
-.spi-idle-inline[hidden] { display: none; }
-.spi-idle-last { color: var(--muted); font-size: var(--fs-meta); white-space: nowrap; }
+.spi-pager {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+  margin-top: var(--sp-4); padding-top: var(--sp-3);
+  border-top: 1px solid color-mix(in oklab, var(--ink) 6%, transparent);
+}
+.spi-pager[hidden] { display: none; }
+.spi-pg-info { font-size: var(--fs-meta); color: var(--muted); }
+.spi-pg-nav { display: inline-flex; align-items: center; gap: 4px; }
+.spi-pg-btn {
+  display: inline-flex; align-items: center; justify-content: center;
+  min-width: 28px; height: 28px; padding: 0 9px; border-radius: 7px;
+  background: transparent; color: var(--ink-2);
+  font-size: var(--fs-meta); font-weight: var(--w-medium); cursor: pointer;
+  transition: background var(--snap), color var(--snap), transform var(--snap);
+}
+.spi-pg-btn:hover:not(:disabled) { background: var(--well); color: var(--ink); }
+.spi-pg-btn:active:not(:disabled) { transform: scale(0.96); }
+.spi-pg-btn.is-active {
+  background: color-mix(in oklab, var(--accent) 12%, transparent);
+  color: var(--accent);
+}
+.spi-pg-btn:disabled { opacity: 0.36; cursor: default; }
+.spi-pg-dots { padding: 0 4px; color: var(--faint); font-size: var(--fs-meta); }
 
-.spi-active-body { display: grid; gap: var(--sp-3); }
 .spi-run-list { display: grid; gap: var(--sp-3); }
 .spi-run {
   display: grid; gap: var(--sp-3); padding: var(--sp-4);
@@ -688,7 +707,9 @@ button.sp-bar-col:hover .sp-bar-track { transform: scaleY(1.02); transform-origi
 .spi-step:last-child::after { display: none; }
 .spi-step.is-done::before,
 .spi-step.is-done::after,
-.spi-step.is-now::before { background: color-mix(in oklab, var(--loc-ulq) 55%, transparent); }
+.spi-step.is-now::before,
+.spi-step.is-warn::before,
+.spi-step.has-active-after::after { background: color-mix(in oklab, var(--loc-ulq) 55%, transparent); }
 .spi-step i {
   position: relative; z-index: 1; display: block;
   width: 9px; height: 9px; border-radius: 50%;
@@ -706,6 +727,11 @@ button.sp-bar-col:hover .sp-bar-track { transform: scaleY(1.02); transform-origi
   box-shadow: 0 0 0 3px color-mix(in oklab, var(--accent) 22%, transparent);
 }
 .spi-step.is-now em { color: var(--accent); font-weight: var(--w-medium); }
+.spi-step.is-warn i {
+  background: var(--sev-2);
+  box-shadow: 0 0 0 3px color-mix(in oklab, var(--sev-2) 22%, transparent);
+}
+.spi-step.is-warn em { color: var(--sev-2); font-weight: var(--w-medium); }
 .spi-step.is-bad i {
   background: var(--sev-0);
   box-shadow: 0 0 0 3px color-mix(in oklab, var(--sev-0) 20%, transparent);

@@ -1,10 +1,11 @@
-/* 内部评估速度与状态反面视图: 并发槽位总览、4 速率 KPI、活跃任务步进与环形进度、48h 趋势、近期记录与单轮下钻。 */
+/* 内部评估速度与状态反面视图: 并发槽位总览、4 速率 KPI、合并分页评测记录（活跃+历史）、48h 趋势。 */
 import { $, esc, fmt, segmented, showTip, hideTip } from "./core.js";
 
 const CHART_PAD = { L: 48, R: 24, T: 18, B: 32 };
 const RING_OUT_C = 2 * Math.PI * 64;
 const RING_IN_C = 2 * Math.PI * 49;
 const MINI_RING_C = 2 * Math.PI * 10;
+const PAGE_SIZE = 6;
 
 const STEPS = [
   { key: "queued", label: "排队" },
@@ -20,6 +21,8 @@ const STATUS_META = {
   preparing_bench: { label: "抽题中", tone: "live" },
   dispatching: { label: "下发中", tone: "live" },
   waiting_inference: { label: "推理中", tone: "live" },
+  streaming: { label: "推评并行", tone: "live" },
+  waiting_drop: { label: "待落盘", tone: "warn" },
   evaluating: { label: "评测中", tone: "live" },
   finalizing: { label: "收尾中", tone: "live" },
   cancelling: { label: "取消中", tone: "warn" },
@@ -37,6 +40,7 @@ const STAGE_LABEL = {
   evaluating: "评测",
   finalizing: "收尾",
   recovery: "恢复",
+  prepare: "准备",
   cancel: "取消",
 };
 
@@ -115,6 +119,33 @@ function miniRingSVG(pctVal, tone) {
       <circle class="spi-mring-arc" cx="12" cy="12" r="10" stroke-dasharray="${MINI_RING_C.toFixed(2)}" stroke-dashoffset="${off}"/>
     </g>
   </svg>`;
+}
+
+export function resolveRunDisplay(run) {
+  const rawStatus = String(run?.status || "");
+  if (run?.display_status && Array.isArray(run?.active_steps) && run.active_steps.length) {
+    return { status: String(run.display_status), activeSteps: run.active_steps.map(Number) };
+  }
+  const infObj = run?.inference || {};
+  const tmStatus = String(infObj.tm_status || "");
+  const tmTot = Number(infObj.total_count) || Number(run?.total_targets) || 0;
+  const tmDone = (Number(infObj.completed_count) || 0) + (Number(infObj.partial_count) || 0) + (Number(infObj.failed_count) || 0);
+  const liveTot = Number(run?.live_cases) || 0;
+  const liveDone = run?.live_done != null ? Number(run.live_done) : (Number(run?.ready) || 0);
+  const livePend = Number(run?.pending) || 0;
+  const liveInProg = Number(run?.in_progress) || 0;
+  const infComplete = tmStatus === "completed" || tmStatus === "not_needed" || (tmTot > 0 && tmDone >= tmTot) || (Number(run?.inf_pct) >= 100);
+
+  if (rawStatus === "waiting_inference") {
+    if (liveTot > 0 && liveDone >= liveTot) return { status: "finalizing", activeSteps: [6] };
+    if (infComplete) {
+      return { status: (liveInProg > 0 || livePend === 0) ? "evaluating" : "waiting_drop", activeSteps: [5] };
+    }
+    if (liveDone > 0 || liveInProg > 0) return { status: "streaming", activeSteps: [4, 5] };
+    return { status: "waiting_inference", activeSteps: [4] };
+  }
+  const stepNum = Number(run?.current_step) || (rawStatus === "queued" ? 1 : rawStatus === "preparing_bench" ? 2 : rawStatus === "dispatching" ? 3 : rawStatus === "evaluating" ? 5 : 6);
+  return { status: rawStatus, activeSteps: [stepNum] };
 }
 
 function statusMeta(status) {
@@ -217,13 +248,14 @@ export function internalShellHTML() {
       <p class="sp-rate-sub num" id="spiEtaSub">剩余 —</p>
     </article>
 
-    <article class="card spi-active-card" id="spiActiveCard" style="--span:12">
-      <header class="card-head">
-        <h2>活跃任务</h2>
-        <div class="spi-idle-inline" id="spiIdleInline" hidden></div>
-        <span class="sp-conn is-quiet end num" id="spiActiveBadge">—</span>
+    <article class="card spi-runs-card" id="spiRunsCard" style="--span:12">
+      <header class="card-head sp-date-card-head">
+        <h2>评测记录</h2>
+        <div class="sp-model-pills" id="spiRunFilters" role="group" aria-label="记录筛选"></div>
+        <span class="sp-conn is-quiet end num" id="spiRunsBadge">—</span>
       </header>
-      <div class="spi-active-body" id="spiActiveBody"></div>
+      <div class="spi-runs-body" id="spiRunsBody"><div class="spi-ev-empty">读取中…</div></div>
+      <div class="spi-pager" id="spiPager" hidden></div>
     </article>
 
     <article class="card" style="--span:12">
@@ -257,48 +289,25 @@ export function internalShellHTML() {
         <div class="sp-chart-empty" id="spiChartEmpty" hidden>暂无趋势数据</div>
       </div>
     </article>
-
-    <article class="card spi-hist-card" style="--span:12">
-      <header class="card-head sp-date-card-head">
-        <h2>近期记录</h2>
-        <div class="sp-model-pills" id="spiHistFilters" role="group" aria-label="记录筛选"></div>
-        <span class="sp-conn is-quiet end num" id="spiHistCount">—</span>
-      </header>
-      <div class="md-table sp-table spi-table">
-        <table>
-          <thead>
-            <tr>
-              <th>版本</th>
-              <th>轨道</th>
-              <th>模型</th>
-              <th>状态</th>
-              <th class="num">规模</th>
-              <th class="num">总耗时</th>
-              <th class="num">推理 / 评测</th>
-              <th class="num">均速</th>
-              <th class="num">失败</th>
-              <th class="num">完成时间</th>
-              <th class="num">操作</th>
-            </tr>
-          </thead>
-          <tbody id="spiHistoryBody"><tr><td colspan="11" class="empty">读取中…</td></tr></tbody>
-        </table>
-      </div>
-    </article>
   </div>`;
 }
 
 function stepperHTML(run) {
-  const cur = Number(run.current_step) || 1;
-  const st = String(run.status || "");
-  const isErr = st === "failed" || st === "cancelled";
+  const { status: dispStatus, activeSteps } = resolveRunDisplay(run);
+  const activeSet = new Set(activeSteps);
+  const minActive = activeSteps.length ? Math.min(...activeSteps) : 1;
+  const maxActive = activeSteps.length ? Math.max(...activeSteps) : 1;
+  const rawSt = String(run.status || "");
+  const isErr = rawSt === "failed" || rawSt === "cancelled";
+  const isWarn = dispStatus === "waiting_drop" || dispStatus === "cancelling";
   return `<div class="spi-stepper" role="list" aria-label="流水线阶段">${STEPS.map((step, idx) => {
     const n = idx + 1;
     let cls = "is-todo";
-    if (st === "succeeded" || st === "completed_with_errors") cls = "is-done";
-    else if (n < cur) cls = "is-done";
-    else if (n === cur) cls = isErr ? "is-bad" : "is-now";
-    return `<span class="spi-step ${cls}" role="listitem"><i aria-hidden="true"></i><em>${esc(step.label)}</em></span>`;
+    if (rawSt === "succeeded" || rawSt === "completed_with_errors") cls = "is-done";
+    else if (activeSet.has(n)) cls = isErr ? "is-bad" : (isWarn ? "is-warn" : "is-now");
+    else if (n < minActive) cls = "is-done";
+    const linkAfter = n < maxActive ? " has-active-after" : "";
+    return `<span class="spi-step ${cls}${linkAfter}" role="listitem"><i aria-hidden="true"></i><em>${esc(step.label)}</em></span>`;
   }).join("")}</div>`;
 }
 
@@ -362,13 +371,15 @@ export function drillHTML(run) {
 }
 
 export function runCardHTML(run, { expanded = false } = {}) {
-  const meta = statusMeta(run.status);
+  const { status: dispStatus } = resolveRunDisplay(run);
+  const meta = statusMeta(dispStatus);
   const infPct = Math.max(0, Math.min(100, Number(run.inf_pct) || 0));
   const evalPct = Math.max(0, Math.min(100, Number(run.eval_pct) || 0));
   const failCnt = (Number(run.failed) || 0) + (Number(run.rejected) || 0);
   const infObj = run.inference || {};
-  const infDone = (Number(infObj.completed_count) || 0) + (Number(infObj.partial_count) || 0);
   const infTot = Number(infObj.total_count) || Number(run.total_targets) || 0;
+  const infDoneRaw = (Number(infObj.completed_count) || 0) + (Number(infObj.partial_count) || 0) + (Number(infObj.failed_count) || 0);
+  const infDone = infTot > 0 ? Math.min(infTot, infDoneRaw) : infDoneRaw;
   const evalDenom = Number(run.live_cases) || Number(run.total_cases) || 0;
   const liveCands = Array.isArray(run.candidates) ? run.candidates.filter((c) => c.source_mode !== "slice") : [];
   const evalNum = Number(run.live_cases) > 0
@@ -457,6 +468,29 @@ export function historyRowsHTML(runs, expandedKeys = new Set()) {
     const sub = open ? `<tr class="spi-drill-row"><td colspan="11">${drillHTML(r)}</td></tr>` : "";
     return row + sub;
   }).join("");
+}
+
+export function pagerHTML(page, totalPages, totalItems) {
+  if (totalItems <= 0) return "";
+  const pages = [];
+  if (totalPages <= 7) {
+    for (let i = 1; i <= totalPages; i++) pages.push(i);
+  } else {
+    pages.push(1);
+    if (page > 3) pages.push("…");
+    for (let i = Math.max(2, page - 1); i <= Math.min(totalPages - 1, page + 1); i++) pages.push(i);
+    if (page < totalPages - 2) pages.push("…");
+    pages.push(totalPages);
+  }
+  const btns = pages.map((p) => (p === "…"
+    ? `<span class="spi-pg-dots">…</span>`
+    : `<button type="button" class="spi-pg-btn num ${p === page ? "is-active" : ""}" data-spi-page="${p}" ${p === page ? 'aria-current="page"' : ""}>${p}</button>`)).join("");
+  return `<span class="spi-pg-info num">第 ${page} / ${totalPages} 页 · 共 ${num(totalItems)} 条</span>
+    <div class="spi-pg-nav">
+      <button type="button" class="spi-pg-btn" data-spi-page="${Math.max(1, page - 1)}" ${page <= 1 ? "disabled" : ""}>上一页</button>
+      ${btns}
+      <button type="button" class="spi-pg-btn" data-spi-page="${Math.min(totalPages, page + 1)}" ${page >= totalPages ? "disabled" : ""}>下一页</button>
+    </div>`;
 }
 
 export function buildInternalSpeedSamples(series, range, nowTs) {
@@ -638,8 +672,10 @@ export function createInternalState() {
   return {
     data: null,
     selectedTrack: "__all__",
-    histModel: "__all__",
-    histStatus: "__all__",
+    filterModel: "__all__",
+    filterStatus: "__all__",
+    page: 1,
+    pageSize: PAGE_SIZE,
     range: 3600,
     rangeSeg: null,
     expanded: new Set(),
@@ -777,62 +813,94 @@ export function applyInternalData(root, data, state) {
   setText(root, "spiEta", maxEta === 0 ? "空闲" : fmtDuration(maxEta));
   setText(root, "spiEtaSub", `剩余 ${num(remCases)} case`);
 
-  // Active runs card
-  const actCard = $("#spiActiveCard", root);
-  const actBody = $("#spiActiveBody", root);
-  const idleInline = $("#spiIdleInline", root);
-  const isIdle = runningCnt === 0 && queuedCnt === 0;
-  actCard?.classList?.toggle("is-idle", isIdle);
-  if (isIdle) {
-    const latest = history[0] || allHistory[0] || null;
-    if (idleInline) {
-      idleInline.hidden = false;
-      idleInline.innerHTML = `<span class="spi-pill is-ok"><i></i>空闲 · ${gRun}/${maxConc}</span>${
-        latest
-          ? `<span class="spi-idle-last num">最近 ${esc(latest.title || latest.version_tag)} · ${fmtDuration(latest.total_duration_s)} · ${esc(shortDateTime(latest.finished_at || latest.updated_at))}</span>`
-          : ""
-      }`;
-    }
-    setText(root, "spiActiveBadge", "");
-    if (actBody) actBody.innerHTML = "";
-  } else {
-    if (idleInline) { idleInline.hidden = true; idleInline.innerHTML = ""; }
-    setText(root, "spiActiveBadge", `${runningCnt} 运行 · ${queuedCnt} 排队`);
-    const parts = [];
-    if (active.length) {
-      parts.push(`<div class="spi-run-list">${active.map((r) => runCardHTML(r, { expanded: state.expanded.has(r.round_key) })).join("")}</div>`);
-    }
-    if (queued.length) {
-      parts.push(`<div class="spi-qlist">${queued.map(queuedRowHTML).join("")}</div>`);
-    }
-    if (actBody) actBody.innerHTML = parts.join("");
-  }
-
-  // Trend chart
-  drawInternalChart(root, state);
-
-  // History table & filters
-  const models = Array.from(new Set(history.map((r) => r.model).filter(Boolean))).sort();
+  // Merged runs card (active + queued + history, filtered & paginated)
+  const merged = [
+    ...active.map((r) => ({ kind: "active", run: r })),
+    ...queued.map((r) => ({ kind: "queued", run: r })),
+    ...history.map((r) => ({ kind: "history", run: r })),
+  ];
+  const models = Array.from(new Set(merged.map((x) => x.run.model).filter(Boolean))).sort();
   const filterHTML = [
-    `<button type="button" class="sp-model-pill ${state.histModel === "__all__" ? "is-active" : ""}" data-spi-hmodel="__all__">全部模型</button>`,
-    ...models.map((m) => `<button type="button" class="sp-model-pill ${state.histModel === m ? "is-active" : ""}" data-spi-hmodel="${esc(m)}">${esc(modelLabel(m))}</button>`),
+    `<button type="button" class="sp-model-pill ${state.filterModel === "__all__" ? "is-active" : ""}" data-spi-rmodel="__all__">全部模型</button>`,
+    ...models.map((m) => `<button type="button" class="sp-model-pill ${state.filterModel === m ? "is-active" : ""}" data-spi-rmodel="${esc(m)}">${esc(modelLabel(m))}</button>`),
     `<span class="spi-fsep" aria-hidden="true"></span>`,
     ...([
       ["__all__", "全部状态"],
+      ["__active__", "进行中"],
       ["succeeded", "已完成"],
       ["completed_with_errors", "部分失败"],
       ["failed", "已失败"],
-    ].map(([k, lbl]) => `<button type="button" class="sp-model-pill ${state.histStatus === k ? "is-active" : ""}" data-spi-hstatus="${esc(k)}">${esc(lbl)}</button>`)),
+    ].map(([k, lbl]) => `<button type="button" class="sp-model-pill ${state.filterStatus === k ? "is-active" : ""}" data-spi-rstatus="${esc(k)}">${esc(lbl)}</button>`)),
   ].join("");
-  setHTML(root, "spiHistFilters", filterHTML);
+  setHTML(root, "spiRunFilters", filterHTML);
 
-  const filteredHist = history.filter((r) => {
-    if (state.histModel !== "__all__" && r.model !== state.histModel) return false;
-    if (state.histStatus !== "__all__" && r.status !== state.histStatus) return false;
+  const filtered = merged.filter(({ kind, run }) => {
+    if (state.filterModel !== "__all__" && run.model !== state.filterModel) return false;
+    if (state.filterStatus === "__active__") return kind === "active" || kind === "queued";
+    if (state.filterStatus !== "__all__") return run.status === state.filterStatus;
     return true;
   });
-  setText(root, "spiHistCount", `${num(filteredHist.length)} 条`);
-  setHTML(root, "spiHistoryBody", historyRowsHTML(filteredHist, state.expanded));
+
+  const pageSize = Math.max(1, Number(state.pageSize) || PAGE_SIZE);
+  const totalItems = filtered.length;
+  const totalPages = Math.max(1, Math.ceil(totalItems / pageSize));
+  state.page = Math.max(1, Math.min(totalPages, Number(state.page) || 1));
+  const startIdx = (state.page - 1) * pageSize;
+  const pageSlice = filtered.slice(startIdx, startIdx + pageSize);
+
+  const badgeParts = [];
+  if (runningCnt > 0) badgeParts.push(`${runningCnt} 运行`);
+  if (queuedCnt > 0) badgeParts.push(`${queuedCnt} 排队`);
+  if (!badgeParts.length) badgeParts.push("空闲");
+  badgeParts.push(`共 ${num(totalItems)} 条`);
+  setText(root, "spiRunsBadge", badgeParts.join(" · "));
+
+  const pageActive = pageSlice.filter((x) => x.kind === "active").map((x) => x.run);
+  const pageQueued = pageSlice.filter((x) => x.kind === "queued").map((x) => x.run);
+  const pageHistory = pageSlice.filter((x) => x.kind === "history").map((x) => x.run);
+
+  const bodyParts = [];
+  if (pageActive.length) {
+    bodyParts.push(`<div class="spi-run-list">${pageActive.map((r) => runCardHTML(r, { expanded: state.expanded.has(r.round_key) })).join("")}</div>`);
+  }
+  if (pageQueued.length) {
+    bodyParts.push(`<div class="spi-qlist">${pageQueued.map(queuedRowHTML).join("")}</div>`);
+  }
+  if (pageHistory.length) {
+    bodyParts.push(`<div class="md-table sp-table spi-table ${pageActive.length || pageQueued.length ? "has-active-above" : ""}">
+      <table>
+        <thead>
+          <tr>
+            <th>版本</th>
+            <th>轨道</th>
+            <th>模型</th>
+            <th>状态</th>
+            <th class="num">规模</th>
+            <th class="num">总耗时</th>
+            <th class="num">推理 / 评测</th>
+            <th class="num">均速</th>
+            <th class="num">失败</th>
+            <th class="num">完成时间</th>
+            <th class="num">操作</th>
+          </tr>
+        </thead>
+        <tbody>${historyRowsHTML(pageHistory, state.expanded)}</tbody>
+      </table>
+    </div>`);
+  }
+  if (!bodyParts.length) {
+    bodyParts.push(`<div class="spi-ev-empty">暂无记录</div>`);
+  }
+  setHTML(root, "spiRunsBody", bodyParts.join(""));
+
+  const pagerEl = $("#spiPager", root);
+  if (pagerEl) {
+    pagerEl.hidden = totalItems <= 0;
+    pagerEl.innerHTML = pagerHTML(state.page, totalPages, totalItems);
+  }
+
+  // Trend chart (bottom)
+  drawInternalChart(root, state);
 }
 
 export function wireInternalControls(root, state, { onRefresh, onOpenCompare } = {}) {
@@ -881,19 +949,32 @@ export function wireInternalControls(root, state, { onRefresh, onOpenCompare } =
       const trackBtn = e.target.closest("[data-spi-track]");
       if (trackBtn && state.data) {
         state.selectedTrack = trackBtn.dataset.spiTrack || "__all__";
+        state.page = 1;
         applyInternalData(root, state.data, state);
         return;
       }
-      const hmBtn = e.target.closest("[data-spi-hmodel]");
-      if (hmBtn && state.data) {
-        state.histModel = hmBtn.dataset.spiHmodel || "__all__";
+      const rmBtn = e.target.closest("[data-spi-rmodel]");
+      if (rmBtn && state.data) {
+        state.filterModel = rmBtn.dataset.spiRmodel || "__all__";
+        state.page = 1;
         applyInternalData(root, state.data, state);
         return;
       }
-      const hsBtn = e.target.closest("[data-spi-hstatus]");
-      if (hsBtn && state.data) {
-        state.histStatus = hsBtn.dataset.spiHstatus || "__all__";
+      const rsBtn = e.target.closest("[data-spi-rstatus]");
+      if (rsBtn && state.data) {
+        state.filterStatus = rsBtn.dataset.spiRstatus || "__all__";
+        state.page = 1;
         applyInternalData(root, state.data, state);
+        return;
+      }
+      const pgBtn = e.target.closest("[data-spi-page]");
+      if (pgBtn && !pgBtn.disabled && state.data) {
+        const nextPage = Number(pgBtn.dataset.spiPage);
+        if (Number.isFinite(nextPage) && nextPage >= 1 && nextPage !== state.page) {
+          state.page = nextPage;
+          hideTip();
+          applyInternalData(root, state.data, state);
+        }
         return;
       }
       const togEl = e.target.closest("[data-spi-toggle]");

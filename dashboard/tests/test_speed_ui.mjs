@@ -5,7 +5,7 @@ import test from "node:test";
 globalThis.location = { search: "" };
 globalThis.window = {};
 const { deriveEvalStatus, shellHTML, stageHTML, flipToFace, modelRowsHTML, buildMonthlySeries, monthBarHTML, dateChartHTML, dateDetailHTML, applyData, buildPgSpeedSamples, buildPgRpmSamples } = await import("../static/js/speed.js");
-const { internalShellHTML, createInternalState, applyInternalData, buildInternalSpeedSamples, runCardHTML, historyRowsHTML } = await import("../static/js/speed_internal.js");
+const { internalShellHTML, createInternalState, applyInternalData, buildInternalSpeedSamples, runCardHTML, historyRowsHTML, resolveRunDisplay, pagerHTML } = await import("../static/js/speed_internal.js");
 const speedCss = fs.readFileSync(new URL("../static/css/speed.css", import.meta.url), "utf8");
 const systemCss = fs.readFileSync(new URL("../static/css/system.css", import.meta.url), "utf8");
 const speedJs = fs.readFileSync(new URL("../static/js/speed.js", import.meta.url), "utf8");
@@ -529,9 +529,11 @@ test("3D flip stage and internal_eval back-face enforce zero subheadings/meta cl
   assert.ok(!/<h[3-6]\b/i.test(backHtml), "internal_eval view must not contain secondary headings (h3-h6)");
   assert.ok(!backHtml.includes('class="meta'), "internal_eval view must not contain explanatory .meta text");
   assert.ok(!/chunk/i.test(backHtml));
-  for (const title of ["内部评估", "评测速率", "推理速率", "在途异常", "预计完成", "活跃任务", "速度趋势", "近期记录"]) {
+  for (const title of ["内部评估", "评测速率", "推理速率", "在途异常", "预计完成", "评测记录", "速度趋势"]) {
     assert.ok(backHtml.includes(`<h2>${title}</h2>`), `missing card heading ${title}`);
   }
+  assert.ok(backHtml.indexOf("<h2>评测记录</h2>") < backHtml.indexOf("<h2>速度趋势</h2>"), "评测记录 must sit above 速度趋势");
+  assert.ok(backHtml.lastIndexOf("<article") < backHtml.indexOf("<h2>速度趋势</h2>"), "速度趋势 must be the bottom card");
 
   const nowTs = Math.floor(Date.now() / 1000);
   const samplePayload = {
@@ -644,16 +646,43 @@ test("3D flip stage and internal_eval back-face enforce zero subheadings/meta cl
   assert.equal(byId.get("spiEvalRate").textContent, "6.4");
   assert.equal(byId.get("spiInfRate").textContent, "12.5");
   assert.equal(byId.get("spiErrCount").textContent, "2");
-  assert.equal(byId.get("spiActiveCard").classList.contains("is-idle"), false);
-  assert.ok(byId.get("spiActiveBody").innerHTML.includes("run_live_1"));
-  assert.ok(byId.get("spiActiveBody").innerHTML.includes("#1"));
+  assert.ok(byId.get("spiRunsBody").innerHTML.includes("run_live_1"));
+  assert.ok(byId.get("spiRunsBody").innerHTML.includes("#1"));
+  assert.ok(byId.get("spiRunsBody").innerHTML.includes("v1130"));
+  assert.equal(byId.get("spiPager").hidden, false);
+  assert.ok(byId.get("spiPager").innerHTML.includes("第 1 / 1 页"));
 
-  // Idle auto-collapse
-  const idlePayload = { ...samplePayload, slots: { running: 0, max_concurrent: 3, queued: 0, max_queued: 20 }, active_runs: [], queued_runs: [] };
-  applyInternalData(root, idlePayload, ist);
-  assert.equal(byId.get("spiActiveCard").classList.contains("is-idle"), true);
-  assert.equal(byId.get("spiIdleInline").hidden, false);
-  assert.equal(byId.get("spiActiveBody").innerHTML, "");
+  // Closed-loop state derivation (TM 10/10 completed + 9/10 evaluated must NOT show 推理中)
+  const dropRun = {
+    status: "waiting_inference",
+    total_targets: 10,
+    live_cases: 10,
+    live_done: 9,
+    pending: 1,
+    in_progress: 0,
+    inf_pct: 100.0,
+    eval_pct: 90.0,
+    inference: { tm_status: "completed", total_count: 10, completed_count: 10, partial_count: 0, failed_count: 0 },
+  };
+  const resolved = resolveRunDisplay(dropRun);
+  assert.equal(resolved.status, "waiting_drop");
+  assert.deepEqual(resolved.activeSteps, [5]);
+  const dropCard = runCardHTML({ ...samplePayload.active_runs[0], ...dropRun });
+  assert.ok(dropCard.includes("待落盘") && !dropCard.includes("推理中"));
+
+  // Pagination across > pageSize runs
+  const manyHistory = Array.from({ length: 8 }, (_, i) => ({
+    ...samplePayload.history_runs[0],
+    round_id: 300 + i,
+    round_key: `run_hist_${i}`,
+    title: `Hist ${i}`,
+  }));
+  const pagedPayload = { ...samplePayload, active_runs: [], queued_runs: [], history_runs: manyHistory };
+  ist.page = 2;
+  applyInternalData(root, pagedPayload, ist);
+  assert.ok(byId.get("spiPager").innerHTML.includes("第 2 / 2 页 · 共 8 条"));
+  assert.ok(byId.get("spiRunsBody").innerHTML.includes("Hist 6") && !byId.get("spiRunsBody").innerHTML.includes("Hist 0"));
+  assert.ok(pagerHTML(1, 3, 18).includes('data-spi-page="3"'));
 
   // 3D flip face state switch
   globalThis.document = {
