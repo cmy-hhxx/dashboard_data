@@ -957,13 +957,14 @@ class DataCoreHTTPApp:
             if tail == "/inputs/requeue":
                 if not self._require_role(handler, req_id, "rw"):
                     return
+                biz_day = body.get("biz_day")
                 res = self.dc.requeue_inputs(
                     items=body.get("items"),
                     input_ids=body.get("input_ids"),
                     eval_coverage=body.get("eval_coverage"),
                     models=body.get("models"),
-                    biz_day_from=body.get("biz_day_from"),
-                    biz_day_to=body.get("biz_day_to"),
+                    biz_day_from=body.get("biz_day_from") or biz_day,
+                    biz_day_to=body.get("biz_day_to") or biz_day,
                     limit=_parse_int(body.get("limit"), 1000, lo=1, hi=5000, name="limit"),
                     only_statuses=body.get("only_statuses"),
                     require_blob=_parse_bool(body.get("require_blob"), True),
