@@ -568,12 +568,11 @@
   overflow: hidden; transition: background var(--snap), border-color var(--snap);
 }
 .hist-head {
-  display: flex; align-items: center; gap: 8px; width: 100%; min-height: 34px; padding: 7px 12px;
+  display: flex; align-items: center; gap: 8px; width: 100%; min-height: 34px; padding: 6px 12px;
   text-align: left; font-size: var(--fs-small); color: var(--ink-2);
   transition: background var(--snap), color var(--snap);
 }
 .hist-head:hover { background: var(--hover); color: var(--ink); }
-.hist-head[aria-expanded="true"] .fold-caret { transform: rotate(90deg); }
 .hist-title { font-weight: var(--w-medium); color: var(--ink-2); white-space: nowrap; }
 .hist-badge {
   display: inline-flex; align-items: center; height: 18px; padding: 0 7px; border-radius: var(--r-chip);
@@ -677,13 +676,11 @@
   transition: background var(--snap), box-shadow var(--snap);
 }
 .uctx-head {
-  display: flex; align-items: center; gap: 8px; width: 100%; padding: 7px 12px;
+  display: flex; align-items: center; gap: 8px; width: 100%; min-height: 34px; padding: 6px 12px;
   text-align: left; font-size: var(--fs-small); color: var(--ink-2);
   transition: background var(--snap), color var(--snap);
 }
 .uctx-head:hover { background: var(--hover); color: var(--ink); }
-.uctx-head[aria-expanded="true"] .fold-caret,
-.uctx-sub-head[aria-expanded="true"] .fold-caret { transform: rotate(90deg); }
 .uctx-title { font-weight: var(--w-medium); color: var(--ink-2); white-space: nowrap; }
 .uctx-badge.is-att {
   display: inline-flex; align-items: center; height: 18px; padding: 0 6px; border-radius: var(--r-chip);
@@ -716,9 +713,34 @@
 .chain-k { font-weight: var(--w-medium); color: var(--ink-2); }
 .chain-body { display: grid; gap: 5px; }
 
-/* ---------------------------------------------------------------- compact folds (compare) */
-/* 版本对比的半屏详情：轨迹、中间链路、最终答案各有一条极简的折叠头。
-   只保留 muted 小字 + 三角，沿用看板现有字号和过渡，不引入新的卡片/边框。 */
+/* ---------------------------------------------------------------- compact folds (unified) */
+/* 版本对比与多轮上下文共用统一折叠条与圆角徽章箭头：状态一致、视觉轻盈。 */
+.fold-card {
+  width: 100%; border-radius: var(--r-well); background: var(--well);
+  border: 1px solid color-mix(in oklab, var(--ink) 7%, transparent);
+  overflow: hidden; transition: background var(--snap), border-color var(--snap);
+}
+.fold-card.is-empty {
+  background: color-mix(in oklab, var(--well) 65%, transparent);
+  border-color: color-mix(in oklab, var(--ink) 5%, transparent);
+}
+.fold-bar {
+  display: flex; align-items: center; gap: 8px; width: 100%; min-height: 34px; padding: 6px 12px;
+  border: 0; background: none; text-align: left; font: inherit; font-size: var(--fs-small); color: var(--ink-2);
+  cursor: pointer; transition: background var(--snap), color var(--snap);
+}
+.fold-bar:hover:not(.is-static) { background: var(--hover); color: var(--ink); }
+.fold-bar.is-static { cursor: default; color: var(--muted); }
+.fold-bar-title { font-weight: var(--w-medium); color: var(--ink-2); white-space: nowrap; }
+.fold-bar.is-static .fold-bar-title { color: var(--muted); }
+.fold-bar-badge {
+  display: inline-flex; align-items: center; height: 18px; padding: 0 7px; border-radius: var(--r-chip);
+  background: var(--well-2); color: var(--muted); font-size: var(--fs-micro); font-weight: var(--w-medium); white-space: nowrap;
+}
+.fold-bar .evs { display: inline-flex; gap: 4px; align-items: center; }
+.fold-bar .evs i { width: 10px; height: 10px; border-radius: 2px; background: var(--c); }
+.fold-bar-act { margin-left: auto; font-size: var(--fs-meta); color: var(--muted); white-space: nowrap; }
+.fold-bar:hover:not(.is-static) .fold-bar-act { color: var(--accent); }
 .fold-head {
   display: inline-flex; align-items: center; gap: 6px; width: fit-content;
   padding: 2px 0; border: 0; background: none; color: var(--muted);
@@ -727,14 +749,48 @@
 }
 .fold-head:hover { color: var(--ink); }
 .fold-caret {
-  width: 0; height: 0; flex: none;
-  border-left: 5px solid currentColor; border-top: 4px solid transparent; border-bottom: 4px solid transparent;
+  position: relative; flex: none; width: 18px; height: 18px; border-radius: 5px;
+  display: inline-flex; align-items: center; justify-content: center;
+  color: var(--muted); background: color-mix(in oklab, var(--ink) 5%, transparent);
+  transition: background var(--snap), color var(--snap);
+}
+.fold-caret::before {
+  content: ""; width: 5px; height: 5px;
+  border-right: 1.6px solid currentColor; border-bottom: 1.6px solid currentColor;
+  transform: translateX(-1px) rotate(-45deg);
   transition: transform var(--snap);
 }
-.fold-head[aria-expanded="true"] .fold-caret { transform: rotate(90deg); }
+.fold-caret.is-disabled::before {
+  width: 6px; height: 1.5px; border: 0; background: currentColor; transform: none; opacity: 0.45;
+}
+.fold-bar:hover:not(.is-static) .fold-caret,
+.uctx-head:hover .fold-caret,
+.uctx-sub-head:hover .fold-caret,
+.fold-head:hover .fold-caret {
+  color: var(--accent); background: var(--accent-soft);
+}
+.fold-bar[aria-expanded="true"] .fold-caret,
+.fold-head[aria-expanded="true"] .fold-caret,
+.uctx-head[aria-expanded="true"] .fold-caret,
+.uctx-sub-head[aria-expanded="true"] .fold-caret {
+  color: var(--accent); background: var(--accent-soft);
+}
+.fold-bar[aria-expanded="true"] .fold-caret::before,
+.fold-head[aria-expanded="true"] .fold-caret::before,
+.uctx-head[aria-expanded="true"] .fold-caret::before,
+.uctx-sub-head[aria-expanded="true"] .fold-caret::before {
+  transform: translateY(-1px) rotate(45deg);
+}
 .traj-fold { gap: 6px; }
 .traj-fold-head { margin: 0; }
 .traj-fold.is-collapsed .traj-fold-body { display: none; }
+.traj-fold-body {
+  padding: 10px 12px 12px; border-top: 1px solid color-mix(in oklab, var(--ink) 7%, transparent);
+  background: var(--card);
+}
+.chain-box.is-collapsible > .chain-head { padding: 0 0 0 28px; align-items: center; }
+.chain-box.is-collapsible > .chain-head > .fold-card { flex: 1 1 auto; min-width: 0; }
+.chain-box.is-collapsible:not(.is-collapsed) > .chain-head .chain-acts { right: 52px; }
 /* 中间链路默认收起：只留标题行，回答紧跟其后；链路里的批量展开按钮在收起态没有意义。 */
 .chain-box.is-collapsed > .chain-body,
 .chain-box.is-collapsed > .band-more[data-band],

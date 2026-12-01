@@ -1246,13 +1246,13 @@ function historyBoxHTML(t, historyTurns) {
       ${historyTurnAHTML(t, turn)}
     </div>`).join("");
   return `<div class="hist-box${open ? " is-open" : ""}" id="${prefix}hist-${t}">
-    <div class="hist-card">
-      <button type="button" class="hist-head" data-hist-toggle aria-expanded="${open}">
+    <div class="hist-card fold-card">
+      <button type="button" class="hist-head fold-bar" data-hist-toggle aria-expanded="${open}">
         <span class="fold-caret" aria-hidden="true"></span>
-        <span class="hist-title">前 ${historyTurns.length} 轮对话上下文</span>
-        <span class="hist-badge num">${historyTurns.length} 轮 QA</span>
+        <span class="fold-bar-title hist-title">前 ${historyTurns.length} 轮对话上下文</span>
+        <span class="fold-bar-badge hist-badge num">${historyTurns.length} 轮 QA</span>
         <span class="evs">${sevs.map((s) => `<i style="--c:${sevColor(s)}" title="${s} 证据"></i>`).join("")}</span>
-        <span class="hist-act">${open ? "收起" : "展开"}</span>
+        <span class="fold-bar-act hist-act">${open ? "收起" : "展开"}</span>
       </button>
       <div class="hist-body"><div class="hist-list">${itemsHTML}</div></div>
     </div>
@@ -1273,11 +1273,19 @@ function timelineHTML(t, messages, ui = {}) {
   let sawActiveChain = false;
   const flush = () => {
     if (!run.length) return;
+    const chainSevs = ui.chainFold
+      ? evSevs(run.flatMap((idx) => (messages[idx]?.ev || [])))
+      : [];
     const head = ui.chainFold
-      ? `<button type="button" class="fold-head chain-fold" data-chain-fold aria-expanded="${!ui.chainCollapsed}">
-          <span class="fold-caret" aria-hidden="true"></span><span class="chain-k">中间链路</span>
-          <span class="num faint">${run.length} 步</span>
-        </button>`
+      ? `<div class="fold-card">
+          <button type="button" class="fold-bar chain-fold" data-chain-fold aria-expanded="${!ui.chainCollapsed}">
+            <span class="fold-caret" aria-hidden="true"></span>
+            <span class="fold-bar-title chain-k">中间链路</span>
+            <span class="fold-bar-badge num">${run.length} 步</span>
+            <span class="evs">${chainSevs.map((s) => `<i style="--c:${sevColor(s)}" title="${s} 证据"></i>`).join("")}</span>
+            <span class="fold-bar-act">${ui.chainCollapsed ? "展开" : "收起"}</span>
+          </button>
+        </div>`
       : `<span class="chain-k">中间链路</span><span class="num faint">${run.length} 步</span>`;
     out.push(`<div class="chain-box${ui.chainFold ? " is-collapsible" : ""}${ui.chainFold && ui.chainCollapsed ? " is-collapsed" : ""}">
       <div class="chain-head">${head}
@@ -1727,6 +1735,8 @@ function onInputClick(e) {
     const box = chainFold.closest(".chain-box");
     box?.classList.toggle("is-collapsed", !S.folds.chain);
     chainFold.setAttribute("aria-expanded", String(S.folds.chain));
+    const act = $(".fold-bar-act", chainFold);
+    if (act) act.textContent = S.folds.chain ? "收起" : "展开";
     scheduleThreadsCompensate();
     return;
   }
@@ -2256,14 +2266,28 @@ function renderOut() {
   const flow = compactHTML(D);
   $(`#${prefix}sout`, root).innerHTML = !hasCompact
     ? (compareFolds
-      ? `<div class="out traj-empty-note"><span class="faint">轨迹 · 暂无 compact 输出</span></div>`
+      ? `<div class="out traj-empty-note">
+          <div class="fold-card is-empty">
+            <div class="fold-bar is-static">
+              <span class="fold-caret is-disabled" aria-hidden="true"></span>
+              <span class="fold-bar-title fold-k">轨迹</span>
+              <span class="fold-bar-badge">暂无 compact 输出</span>
+              <span class="fold-bar-act">—</span>
+            </div>
+          </div>
+        </div>`
       : `<div class="out">${flow}</div>`)
     : compareFolds
       ? `<div class="out traj-fold${S.folds.traj ? "" : " is-collapsed"}">
-          <button type="button" class="fold-head traj-fold-head" data-traj-fold aria-expanded="${S.folds.traj}">
-            <span class="fold-caret" aria-hidden="true"></span><span class="fold-k">轨迹</span>
-          </button>
-          <div class="traj-fold-body">${flow}</div>
+          <div class="fold-card">
+            <button type="button" class="fold-bar traj-fold-head" data-traj-fold aria-expanded="${S.folds.traj}">
+              <span class="fold-caret" aria-hidden="true"></span>
+              <span class="fold-bar-title fold-k">轨迹</span>
+              <span class="fold-bar-badge">链路概览</span>
+              <span class="fold-bar-act">${S.folds.traj ? "收起" : "展开"}</span>
+            </button>
+            <div class="traj-fold-body">${flow}</div>
+          </div>
         </div>`
       : `<div class="out">${flow}</div>`;
   $(`#${prefix}sattr`, root).innerHTML = `<div class="out">${attrHTML(D)}</div>`;
@@ -2462,6 +2486,8 @@ function onOutClick(e) {
     S.folds.traj = !S.folds.traj;
     trajFold.closest(".traj-fold")?.classList.toggle("is-collapsed", !S.folds.traj);
     trajFold.setAttribute("aria-expanded", String(S.folds.traj));
+    const act = $(".fold-bar-act", trajFold);
+    if (act) act.textContent = S.folds.traj ? "收起" : "展开";
     $(`#${prefix}sanatomy`, root)?.classList.toggle("is-traj-collapsed", !S.folds.traj);
     scheduleThreadsCompensate();
     return;
